@@ -1,0 +1,8 @@
+﻿exe=target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe
+exe_bytes=2400256
+cpu state=silent-controller-only percent_of_one_core=0.000 sample_seconds=3 cpu_ms=0.0
+cpu state=light-window-open percent_of_one_core=0.000 sample_seconds=3 cpu_ms=0.0
+cpu state=controller-only-after-close percent_of_one_core=0.000 sample_seconds=3 cpu_ms=0.0
+state=silent-controller-only working_set_bytes=9666560 private_bytes=1593344 private_ws_bytes=1126400 peak_ws_bytes=9666560 gdi=0 user=3 handles=114 threads=4
+state=light-window-open working_set_bytes=16687104 private_bytes=3895296 private_ws_bytes=3035136 peak_ws_bytes=16793600 gdi=43 user=18 handles=141 threads=4
+state=controller-only-after-close working_set_bytes=15511552 private_bytes=2650112 private_ws_bytes=1802240 peak_ws_bytes=16793600 gdi=12 user=14 handles=140 threads=4

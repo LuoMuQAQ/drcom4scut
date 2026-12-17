@@ -1,9 +1,13 @@
-# 构建 Rust 安装版：GUI + uninstall + 嵌入二者的 Setup。
+# 构建 Rust 安装版：原生 Win32 GUI + uninstall + 嵌入二者的 Setup。
+# 主程序不含内嵌字体；安装器/卸载器启用 embedded-fonts 保留原有 Noto Sans SC。
 # 三个必踩坑：显式 nightly-gnu、--target gnu、CARGO_TARGET_DIR 纯 ASCII。
 
 param(
     [string]$BuildDirectory = (Join-Path ([System.IO.Path]::GetTempPath()) 'drcom4scut-rs-target'),
-    [string]$PayloadDirectory = (Join-Path ([System.IO.Path]::GetTempPath()) 'drcom4scut-rs-payload')
+    [string]$PayloadDirectory = (Join-Path ([System.IO.Path]::GetTempPath()) 'drcom4scut-rs-payload'),
+    # The unversioned release\drcom4scutGUI.exe may be the copy a user is running.
+    # Refresh it only when explicitly requested; the versioned artifact is canonical.
+    [switch]$UpdateUnversioned
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,11 +26,15 @@ $version = $Matches[1]
 $payload = $PayloadDirectory
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
 
-Write-Host 'Building GUI and uninstall...'
+Write-Host 'Building GUI (system fonts, no embedded font payload)...'
 Remove-Item Env:DRCOM_GUI_EXE -ErrorAction SilentlyContinue
 Remove-Item Env:DRCOM_UNINSTALL_EXE -ErrorAction SilentlyContinue
-& cargo "+$toolchain" build --release --target $target --bin drcom4scutGUI --bin uninstall
-if ($LASTEXITCODE -ne 0) { throw 'cargo build GUI/uninstall failed' }
+& cargo "+$toolchain" build --locked --release --target $target --bin drcom4scutGUI
+if ($LASTEXITCODE -ne 0) { throw 'cargo build GUI failed' }
+
+Write-Host 'Building uninstall (embedded installer fonts)...'
+& cargo "+$toolchain" build --locked --release --features embedded-fonts --target $target --bin uninstall
+if ($LASTEXITCODE -ne 0) { throw 'cargo build uninstall failed' }
 
 $out = Join-Path $env:CARGO_TARGET_DIR "$target\release"
 Copy-Item (Join-Path $out 'drcom4scutGUI.exe') (Join-Path $payload 'drcom4scutGUI.exe') -Force
@@ -36,7 +44,7 @@ $env:DRCOM_GUI_EXE = (Join-Path $payload 'drcom4scutGUI.exe')
 $env:DRCOM_UNINSTALL_EXE = (Join-Path $payload 'uninstall.exe')
 
 Write-Host 'Building setup with embedded payload...'
-& cargo "+$toolchain" build --release --target $target --bin drcom4scut-Setup
+& cargo "+$toolchain" build --locked --release --features embedded-fonts --target $target --bin drcom4scut-Setup
 if ($LASTEXITCODE -ne 0) { throw 'cargo build setup failed' }
 
 $rel = Join-Path $root 'release'
@@ -45,10 +53,15 @@ New-Item -ItemType Directory -Force -Path $rel | Out-Null
 New-Item -ItemType Directory -Force -Path $relSetup | Out-Null
 $gui = Join-Path $rel "drcom4scutGUI-$version.exe"
 Copy-Item (Join-Path $payload 'drcom4scutGUI.exe') $gui -Force
-try {
-    Copy-Item $gui (Join-Path $rel 'drcom4scutGUI.exe') -Force
-} catch {
-    Write-Host "Could not replace release\drcom4scutGUI.exe; published $gui"
+if ($UpdateUnversioned) {
+    try {
+        Copy-Item $gui (Join-Path $rel 'drcom4scutGUI.exe') -Force
+        Write-Host "Updated release\drcom4scutGUI.exe"
+    } catch {
+        Write-Host "Could not replace release\drcom4scutGUI.exe (it may be running); published $gui"
+    }
+} else {
+    Write-Host "Kept release\drcom4scutGUI.exe untouched; canonical artifact: $gui"
 }
 $setup = Join-Path $relSetup "drcom4scut-Setup-$version.exe"
 Copy-Item (Join-Path $out 'drcom4scut-Setup.exe') $setup -Force
@@ -56,7 +69,18 @@ Remove-Item Env:DRCOM_GUI_EXE
 Remove-Item Env:DRCOM_UNINSTALL_EXE
 
 function Sha256Of([string]$path) {
-    (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
+    # Windows PowerShell in this environment may not expose Get-FileHash.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($path)
+        try {
+            ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
 }
 
 Write-Host ("GUI     {0}  {1}" -f (Get-Item $gui).Length, (Sha256Of $gui))

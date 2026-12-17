@@ -1,6 +1,8 @@
 # drcom4scut Windows GUI 0.3.10
 
-基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 原生图形客户端，使用 Rust / Win32 编写。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
+基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 图形客户端。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
+
+工作区已完成原生 Win32 / GDI / GDI+ 紧凑界面重构，沿用 0.3.10 的认证核心和设置格式。本次本地构建尚未发布；已发布的 `windows-v0.3.10` 标记早于本次 UI 重构，不能把本地产物当作该 Release。
 
 ## 下载和安装
 
@@ -39,14 +41,14 @@ Get-Content .\install-result.json
 
 ## 功能
 
-- HeroUI v3 风格的原生中文界面，保留原版 logo；主窗口、安装/卸载统一内嵌 Noto Sans SC 字体。
-- 仅账号、密码输入框显示蓝色焦点框，点击空白处取消；连接按钮和输入框统一 12 DIP 圆角。
+- 原生 Win32 主窗口固定为 352 × 392 DIP，支持浅色和深色。登录、连接状态、偏好设置共用同一窗口尺寸，已连接时隐藏凭据输入框。
+- 账号和密码由 Windows 原生 EDIT 处理，自绘界面只负责布局和焦点；网卡使用系统原生弹出菜单。安装、卸载同样使用 Win32。
+- 隐藏控制器与按需主窗口分离：静默自启只运行后台控制器；关闭到托盘会销毁主窗口、字体、DIB、SVG 缓存和 GDI+ 会话，认证继续，重新打开时重建并恢复状态。
+- 事件驱动绘制，无空闲动画或持续渲染；仅连接中运行轻量 spinner，并遵循系统“减少动画”设置。
 - EAP/UDP 主循环在空闲时阻塞等待事件，收到报文或通知即唤醒；保留现有处理优先级和 10 ms 的工作线程检查兜底。
 - Windows 接收通道在 Npcap 内核安装外层 EAPOL/目的 MAC cBPF，并等待驱动读事件；无报文时不再执行空读。驱动拒绝 cBPF、缺少读事件或 -1 超时不可用时自动回退到 250 ms 直接读，应用层仍保留外层 0x888e 过滤。
 - UDP 每代独立接收认证通知，失效状态清除成功缓存，修复重连消息竞争。
-- 开关滑动与网卡菜单淡入/滑入动画，采用局部重绘和菜单缓存，支持连续切换及高 DPI。
-- 运行时切换分辨率、系统缩放或显示器时，窗口、字体、输入框、图标和点击区域同步适配；小工作区整体缩放，恢复后回到正常尺寸。
-- 首次打开、托盘打开和恢复窗口时，先完成布局、主界面及原生子控件绘制，再统一显示，避免组件逐步出现。
+- 静默自启不创建窗口，也不加载字体、位图、DC 或 GDI+；启用“保留系统托盘”后关闭窗口会释放全部 UI 资源。最小化保留窗口。
 - 客户端默认申请管理员权限，可配置以最高权限运行的登录自启计划任务；自启时静默后台运行，任务栏尚未就绪时持续重试托盘，不弹出主窗口或启动提示。双击托盘或手动打开程序后显示窗口。
 - 核心内部自动恢复，外层提供停滞检测和退避；只有 UDP 心跳成功才判定完整连接健康，EAP 心跳无法掩盖 UDP 停滞。EAP 认证成功后界面显示已连接。正常心跳和夜间定时等待不会被周期重启。
 - 关闭、断开或结束 GUI 进程时，核心先发送 EAPOL-Logoff 再退出；核心崩溃不会连带退出 GUI。
@@ -57,23 +59,34 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI / 安装包的公开版本号从 **0.3.1** 开始，与上游最新 Release 编号对齐。本次 Release 标记使用 **windows-v0.3.10**，避免与保留的上游 `v0.3.1` 标记混淆。
+Windows GUI / 安装包的公开版本号从 **0.3.1** 开始，与上游最新 Release 编号对齐；本次本地构建保持 **0.3.10**，与上游 `v0.3.1` 标记区分。本次构建尚未发布。
 
 内嵌认证核心基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），在上游之外加入环境变量凭据、移除密码日志，以及 GUI 退出时发送 EAPOL-Logoff 并随 GUI 结束。核心保持真实版本号，与 GUI 的发行版本独立；见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`。
 
-本次 0.3.10 更新后的安装包对应 [windows-v0.3.10](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.10)，也可使用该 Release 的 `drcom4scut-Source-0.3.10.zip` 附件。原 `windows-v0.3.9` 与 `windows-v0.3.9-appfilter` 标签保持不变；GitHub 自动生成的 Source code 仍对应初版。
+本次本地构建保持版本号 0.3.10，但尚未发布。已发布的 [windows-v0.3.10](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.10) 标记早于本次原生 UI 重构；原 `windows-v0.3.9` 与 `windows-v0.3.9-appfilter` 标签保持不变。界面验证、资源测量和 100 次开关压力测试见 [`drcom4scut-rs/NATIVE_UI_REPORT.md`](drcom4scut-rs/NATIVE_UI_REPORT.md)。
 
 ## 构建
 
-要求 Windows x64、Rust `nightly-2026-09-06-x86_64-pc-windows-gnu`、GNU MinGW `windres` / `ar` 在 PATH 中。构建输出目录需使用纯 ASCII 路径。
+主窗口、安装器和卸载器统一使用 Rust `nightly-2026-09-06-x86_64-pc-windows-gnu` 和 `x86_64-pc-windows-gnu` 目标；PATH 中需要 GNU windres / ar。主 GUI 默认使用系统字体，无内嵌字体；安装器和卸载器通过 `embedded-fonts` 保留 Noto Sans SC。构建输出目录需使用纯 ASCII 路径。
 
 ```powershell
 cd drcom4scut-rs
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'drcom4scut-rs-target'
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --lib --bin drcom4scut-Setup --bin uninstall
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu fmt --all -- --check
-powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-setup.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-portable.ps1
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --lib
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --features embedded-fonts --bin drcom4scut-Setup --bin uninstall
+powershell -NoProfile -File .\publish-setup.ps1
+powershell -NoProfile -File .\publish-portable.ps1
+```
+
+在非管理员会话中可用发布预览 harness 检查 UI（使用示例凭据，跳过认证、真实设置和托盘）：
+
+```powershell
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --example ui_preview
+powershell -NoProfile -File scripts/capture-states.ps1
+powershell -NoProfile -File scripts/ui-smoke.ps1
+powershell -NoProfile -File scripts/ui-dpi.ps1
+powershell -NoProfile -File scripts/measure-footprint.ps1
+powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 ```
 
 临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。内嵌核心的对应源码和可复现构建说明见 `drcom4scut-rs/BUILD.txt`。
@@ -82,4 +95,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-portable.ps1
 
 ## 许可证
 
-GUI / 安装器按 GPL-3.0-or-later 分发，见 `drcom4scut-rs/LICENSE`。保留上游原始 LICENSE；上游 Cargo 声明 GPL-3.0-or-later，而 LICENSE 文件为 LGPL-3.0，原始声明与文件均保留，当前组合发行按 GPL-3.0-or-later 处理。Noto Sans SC 字体使用 SIL OFL 1.1，Lucide 图标使用 ISC；详见 `drcom4scut-rs/resources/licenses/NOTICE.txt`。
+GUI / 安装器按 GPL-3.0-or-later 分发，见 `drcom4scut-rs/LICENSE`。保留上游原始 LICENSE；上游 Cargo 声明 GPL-3.0-or-later，而 LICENSE 文件为 LGPL-3.0，原始声明与文件均保留，当前组合发行按 GPL-3.0-or-later 处理。主程序不内嵌字体；安装器和卸载器内嵌的 Noto Sans SC 使用 SIL OFL 1.1，Lucide 图标使用 ISC；详见 `drcom4scut-rs/resources/licenses/NOTICE.txt`。

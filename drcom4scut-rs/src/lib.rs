@@ -18,6 +18,8 @@ pub mod settings;
 pub mod ui;
 
 // Preserve native-control test activation/DPI while the actual GUI requires admin.
+#[cfg(all(test, target_os = "windows", target_env = "msvc"))]
+include!(concat!(env!("OUT_DIR"), "/test_resources.rs"));
 #[cfg(all(test, target_os = "windows", target_env = "gnu"))]
 #[link(name = "test_resources", kind = "static", modifiers = "+whole-archive")]
 extern "C" {}

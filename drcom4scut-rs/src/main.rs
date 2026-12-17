@@ -1,15 +1,13 @@
 #![windows_subsystem = "windows"]
 
-//! 入口：单实例 → 主窗口 → 消息循环。
-//! 业务初始化（设置迁移、Npcap、核心释放、托盘、自动连接）在窗口创建后完成。
+//! Entry point: single instance → hidden controller → on-demand main window.
+//! The controller owns background initialization and authentication lifetime.
 
 use drcom4scut_gui::platform;
 use drcom4scut_gui::ui;
 use windows::core::w;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MessageBoxW, TranslateMessage, MB_ICONERROR, MB_OK, MSG,
-};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 fn main() {
     let autostart = platform::is_autostart_launch();
@@ -38,12 +36,12 @@ fn main() {
         }
     };
 
-    let Some(hwnd) = ui::window::create_main_window() else {
+    let Some(controller) = ui::compact::create_controller() else {
         if !autostart {
             unsafe {
                 let _ = MessageBoxW(
                     None,
-                    w!("无法创建主窗口。"),
+                    w!("无法创建后台控制器。"),
                     w!("校园网"),
                     MB_OK | MB_ICONERROR,
                 );
@@ -51,33 +49,20 @@ fn main() {
         }
         return;
     };
-
-    let hwnd_addr = hwnd.0 as usize;
+    let hwnd_addr = controller.hwnd().0 as usize;
     guard.on_wake(move || unsafe {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         let hwnd = HWND(hwnd_addr as *mut _);
-        let _ = PostMessageW(Some(hwnd), ui::window::WM_APP_OPEN, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), ui::compact::WM_APP_OPEN, WPARAM(0), LPARAM(0));
     });
-    let hwnd_exit = hwnd.0 as usize;
+    let hwnd_exit = hwnd_addr;
     guard.on_exit(move || unsafe {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         let hwnd = HWND(hwnd_exit as *mut _);
-        let _ = PostMessageW(Some(hwnd), ui::window::WM_APP_EXIT, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), ui::compact::WM_APP_EXIT, WPARAM(0), LPARAM(0));
     });
 
-    unsafe {
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-                && msg.wParam.0 == 9
-                && windows::Win32::UI::WindowsAndMessaging::IsDialogMessageW(hwnd, &msg).as_bool()
-            {
-                continue;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    ui::compact::run(controller);
 }

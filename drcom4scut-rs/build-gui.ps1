@@ -18,7 +18,7 @@ try {
     
     # Build release version
     Write-Host "`nCompiling release build..." -ForegroundColor Cyan
-    cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu
+    cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --bin drcom4scutGUI
     
     if ($LASTEXITCODE -ne 0) {
         throw "GUI build failed with exit code $LASTEXITCODE"
@@ -33,8 +33,13 @@ try {
         $fileInfo = Get-Item $exePath
         Write-Host "`nBinary size: $($fileInfo.Length) bytes" -ForegroundColor Yellow
         
-        # Calculate SHA-256
-        $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash
+        # Calculate SHA-256 (Get-FileHash is unavailable in some PowerShell hosts).
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [IO.File]::OpenRead($exePath)
+            try { $hash = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }
+            finally { $stream.Dispose() }
+        } finally { $sha.Dispose() }
         Write-Host "SHA-256: $hash" -ForegroundColor Yellow
     }
     

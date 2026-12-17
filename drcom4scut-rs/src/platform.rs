@@ -13,7 +13,7 @@
 //! - Npcap 检测按任务契约区分 Missing / FoundButNotX64（.NET 版只返回布尔的 IsInstalled）。
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
@@ -518,11 +518,6 @@ pub fn npcap_registry_present() -> bool {
         || registry_key_exists(HKEY_LOCAL_MACHINE, WINPCAP_REG_KEY, REG_SAM_FLAGS(0))
 }
 
-/// `%SystemRoot%` 目录（默认 `C:\Windows`）。独立成函数便于替换。
-fn system_root() -> PathBuf {
-    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from)
-}
-
 /// [`npcap_status`] 的可注入版本：系统根目录由参数给定，便于单元测试。
 pub fn npcap_status_with(system_root: &Path) -> NpcapStatus {
     let has_x64_dll = npcap_dll_present(system_root);
@@ -575,6 +570,7 @@ fn registry_key_exists(hive: HKEY, subkey: &str, extra: REG_SAM_FLAGS) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 

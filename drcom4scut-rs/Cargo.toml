@@ -2,7 +2,7 @@
 name = "drcom4scut-gui"
 version = "0.3.10"
 edition = "2021"
-description = "校园网认证客户端 GUI（Rust / Win32 原生重写）"
+description = "校园网认证客户端 GUI（Rust / Win32 原生界面）"
 license = "GPL-3.0-or-later"
 
 [[bin]]
@@ -18,6 +18,13 @@ path = "src/bin/setup.rs"
 [[bin]]
 name = "uninstall"
 path = "src/bin/uninstall.rs"
+
+[features]
+default = []
+# Setup and uninstall keep the bundled Noto Sans SC fonts. The main client uses
+# system fonts and is built without this feature so the font bytes are absent
+# from its executable.
+embedded-fonts = ["dep:flate2"]
 
 [dependencies]
 windows = { version = "0.61", features = [
@@ -55,7 +62,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 resvg = "0.45"
-flate2 = "1"
+flate2 = { version = "1", optional = true }
 
 [profile.release]
 opt-level = "z"

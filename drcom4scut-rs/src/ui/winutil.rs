@@ -318,6 +318,9 @@ pub unsafe fn paint_buffered(hdc: HDC, r: RECT, paint: impl FnOnce(HDC)) {
         }
     }
     let _surface = Surface(mem, bmp, old);
+    // Batch every rounded component painted by this callback under one GDI+
+    // session; individual fill_round calls then just add a canvas guard.
+    let _gdiplus = crate::ui::gdiplus::SessionGuard::acquire();
     let _ = SetViewportOrgEx(mem, -r.left, -r.top, None);
     paint(mem);
     let _ = SetViewportOrgEx(mem, 0, 0, None);
@@ -467,89 +470,122 @@ fn font_installed(face: &[u16]) -> bool {
 struct FontFamilies {
     regular: Vec<u16>,
     emphasis: Vec<u16>,
-    emphasis_weight: i32,
 }
 
 static FONT_FAMILIES: std::sync::OnceLock<FontFamilies> = std::sync::OnceLock::new();
 
+fn system_font_families() -> FontFamilies {
+    let family = [
+        "Microsoft YaHei UI",
+        "Segoe UI Variable Text",
+        "Segoe UI",
+        "MS Shell Dlg 2",
+    ]
+    .into_iter()
+    .map(wide)
+    .find(|name| font_installed(name))
+    .unwrap_or_else(|| wide("MS Shell Dlg 2"));
+    FontFamilies {
+        regular: family.clone(),
+        emphasis: family,
+    }
+}
+
 fn font_families() -> &'static FontFamilies {
     FONT_FAMILIES.get_or_init(|| {
-        fn load(compressed: &[u8]) -> bool {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            if flate2::read::ZlibDecoder::new(compressed)
-                .read_to_end(&mut bytes)
-                .is_err()
-            {
-                return false;
+        #[cfg(feature = "embedded-fonts")]
+        {
+            fn load(compressed: &[u8]) -> bool {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                if flate2::read::ZlibDecoder::new(compressed)
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                {
+                    return false;
+                }
+                let mut count = 0;
+                // GDI copies the bytes. The private font lives for this process;
+                // Windows releases it at exit, without a system font installation.
+                let handle = unsafe {
+                    windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
+                        bytes.as_ptr().cast(),
+                        bytes.len() as u32,
+                        None,
+                        &mut count,
+                    )
+                };
+                !handle.is_invalid() && count > 0
             }
-            let mut count = 0;
-            // GDI copies the bytes. The private font lives for this process;
-            // Windows releases it at exit, without a system font installation.
-            let handle = unsafe {
-                windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
-                    bytes.as_ptr().cast(),
-                    bytes.len() as u32,
-                    None,
-                    &mut count,
-                )
-            };
-            !handle.is_invalid() && count > 0
+            let regular = load(include_bytes!(
+                "../../resources/fonts/NotoSansSC-Regular.ttf.zlib"
+            ));
+            let medium = load(include_bytes!(
+                "../../resources/fonts/NotoSansSC-Medium.ttf.zlib"
+            ));
+            if regular && medium {
+                // Memory fonts are not enumerable; select their actual family names
+                // directly, using the supplied weight instead of synthetic bold.
+                return FontFamilies {
+                    regular: wide("Noto Sans SC"),
+                    emphasis: wide("Noto Sans SC Medium"),
+                };
+            }
         }
-        let regular = load(include_bytes!(
-            "../../resources/fonts/NotoSansSC-Regular.ttf.zlib"
-        ));
-        let medium = load(include_bytes!(
-            "../../resources/fonts/NotoSansSC-Medium.ttf.zlib"
-        ));
-        if regular && medium {
-            // Memory fonts are not enumerable; select their actual family names
-            // directly, using the supplied weight instead of synthetic bold.
-            return FontFamilies {
-                regular: wide("Noto Sans SC"),
-                emphasis: wide("Noto Sans SC Medium"),
-                emphasis_weight: 500,
-            };
-        }
-        let family = [
-            "Microsoft YaHei UI",
-            "Segoe UI Variable Text",
-            "Segoe UI",
-            "MS Shell Dlg 2",
-        ]
-        .into_iter()
-        .map(wide)
-        .find(|name| font_installed(name))
-        .unwrap_or_else(|| wide("MS Shell Dlg 2"));
-        FontFamilies {
-            regular: family.clone(),
-            emphasis: family,
-            emphasis_weight: 600,
-        }
+        system_font_families()
     })
 }
 
-/// 创建 UI 字体。`px_size` 为 96 DPI 下的像素高度。
+/// 创建安装器/卸载器 UI 字体。`px_size` 为 96 DPI 下的像素高度。
 ///
-/// 统一使用内嵌 Noto Sans SC 常规/中等字重；私有字体加载失败时才回退系统字体。
+/// 启用 `embedded-fonts` 时使用内嵌 Noto Sans SC，否则使用系统字体。
 pub fn create_font(px_size: i32, dpi: u32, semibold: bool) -> HFONT {
     create_font_weight(px_size, dpi, if semibold { 500 } else { 400 })
 }
 
 /// 指定字重创建 UI 字体（>400 选中等字重家族，GDI 可合成更重字重）。
 pub fn create_font_weight(px_size: i32, dpi: u32, weight: i32) -> HFONT {
-    use windows::core::PCWSTR;
-    use windows::Win32::Graphics::Gdi::{
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-    };
-    // Round the requested em height (as MulDiv does) instead of truncating it:
-    // 14 DIP at 125% is 17.5 px, so a 17 px font loses a pixel of CJK detail.
-    let height = -((px_size as i64 * dpi as i64 + 48) / 96).max(1) as i32;
     let families = font_families();
     let family = if weight > 400 {
         &families.emphasis
     } else {
         &families.regular
+    };
+    create_font_face(px_size, dpi, weight, family)
+}
+
+/// 从候选列表中选择第一个已安装的系统字体族，用于主窗口（不加载内嵌字体）。
+pub fn resolve_system_family(candidates: &[&str]) -> Vec<u16> {
+    candidates
+        .iter()
+        .map(|name| wide(name))
+        .find(|name| font_installed(name))
+        .unwrap_or_else(|| wide("Segoe UI"))
+}
+
+/// Like `create_font_face`, but truncates the em height instead of rounding.
+/// The approved compact screenshots used integer DIP scaling for native EDIT
+/// text; matching that avoids a one-pixel-wide digit advance at 125%.
+pub fn create_font_face_floor(px_size: i32, dpi: u32, weight: i32, family: &[u16]) -> HFONT {
+    create_font_face_height(
+        -((px_size as i64 * dpi as i64) / 96).max(1) as i32,
+        weight,
+        family,
+    )
+}
+
+/// 使用指定已安装字体族创建字体，不触发任何内嵌字体加载。
+pub fn create_font_face(px_size: i32, dpi: u32, weight: i32, family: &[u16]) -> HFONT {
+    // Round the requested em height (as MulDiv does) instead of truncating it:
+    // 14 DIP at 125% is 17.5 px, so a 17 px font loses a pixel of CJK detail.
+    let height = -((px_size as i64 * dpi as i64 + 48) / 96).max(1) as i32;
+    create_font_face_height(height, weight, family)
+}
+
+fn create_font_face_height(height: i32, weight: i32, family: &[u16]) -> HFONT {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
     };
     let weight = weight.clamp(400, 900);
     unsafe {
@@ -911,7 +947,28 @@ pub fn rasterize_svg(svg: &[u8], px: u32) -> Option<SvgBmp> {
     rgba_to_dib(pixmap.data(), w as i32, h as i32)
 }
 
-fn rgba_to_dib(rgba: &[u8], w: i32, h: i32) -> Option<SvgBmp> {
+/// Rasterize an SVG into an exact pixel size (used by the fixed-size campus art).
+pub fn rasterize_svg_exact(svg: &[u8], target_w: u32, target_h: u32) -> Option<SvgBmp> {
+    if target_w == 0 || target_h == 0 {
+        return None;
+    }
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    if size.width() <= 0.0 || size.height() <= 0.0 {
+        return None;
+    }
+    let sx = target_w as f32 / size.width();
+    let sy = target_h as f32 / size.height();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+    rgba_to_dib(pixmap.data(), target_w as i32, target_h as i32)
+}
+
+pub(super) fn rgba_to_dib(rgba: &[u8], w: i32, h: i32) -> Option<SvgBmp> {
     use windows::Win32::Graphics::Gdi::{
         CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
     };
@@ -1196,6 +1253,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "embedded-fonts")]
     #[test]
     fn bundled_fonts_are_selected_with_real_weights_and_cjk_coverage() {
         use windows::core::PCWSTR;

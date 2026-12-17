@@ -153,7 +153,7 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             let mouse = lparam.0 as u32;
             match mouse {
                 WM_LBUTTONDBLCLK => {
-                    post_main(super::window::WM_APP_OPEN);
+                    post_main(super::compact::WM_APP_OPEN);
                 }
                 WM_RBUTTONUP => {
                     let mut point = Default::default();
@@ -176,18 +176,18 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                             hwnd,
                             None,
                         );
-                        let _ = PostMessageW_compat(hwnd, WM_NULL);
+                        let _ = post_message_w_compat(hwnd, WM_NULL);
                         if cmd.as_bool() {
                             let cmd_id = cmd.0 as u32;
                             match cmd_id {
-                                ID_OPEN => post_main(super::window::WM_APP_OPEN),
+                                ID_OPEN => post_main(super::compact::WM_APP_OPEN),
                                 ID_CONNECT => {
                                     // 对齐 .NET：菜单里的连接先显示窗口再连。
-                                    post_main(super::window::WM_APP_OPEN);
-                                    post_main(super::window::WM_APP_CONNECT);
+                                    post_main(super::compact::WM_APP_OPEN);
+                                    post_main(super::compact::WM_APP_CONNECT);
                                 }
-                                ID_DISCONNECT => post_main(super::window::WM_APP_DISCONNECT),
-                                ID_EXIT => post_main(super::window::WM_APP_EXIT),
+                                ID_DISCONNECT => post_main(super::compact::WM_APP_DISCONNECT),
+                                ID_EXIT => post_main(super::compact::WM_APP_EXIT),
                                 _ => {}
                             }
                         }
@@ -204,7 +204,7 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 }
 
 /// PostMessageW 的窄封装（避免在闭包里重复 import）。
-unsafe fn PostMessageW_compat(hwnd: HWND, msg: u32) {
+unsafe fn post_message_w_compat(hwnd: HWND, msg: u32) {
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
 }

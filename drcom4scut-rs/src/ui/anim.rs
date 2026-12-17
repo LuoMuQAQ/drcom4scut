@@ -1,9 +1,13 @@
 //! Short UI tweens for toggles and the adapter menu.
 
+#[cfg(test)]
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::COLORREF;
 
+#[cfg(test)]
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct Anim {
     from: f32,
@@ -14,6 +18,8 @@ pub struct Anim {
     running: bool,
 }
 
+#[cfg(test)]
+#[cfg(test)]
 impl Anim {
     pub fn snap(value: f32) -> Self {
         Self {
@@ -72,6 +78,8 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+#[cfg(test)]
+#[cfg(test)]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
@@ -84,14 +92,6 @@ pub fn lerp_color(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
         (x + (y - x) * t).round() as u32
     };
     COLORREF(mix(0) | (mix(8) << 8) | (mix(16) << 16))
-}
-
-pub fn bool01(v: bool) -> f32 {
-    if v {
-        1.0
-    } else {
-        0.0
-    }
 }
 
 #[cfg(test)]

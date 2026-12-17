@@ -98,15 +98,9 @@ fn embed_manifest(binary: &str, level: &str) {
     let manifest_path = std::path::Path::new(&out_dir).join(format!("{binary}.manifest"));
     std::fs::write(&manifest_path, manifest).expect("无法写入 manifest");
 
-    // 使用 embed-resource crate 嵌入 manifest
-    #[cfg(target_env = "gnu")]
-    {
-        // GNU 工具链使用 windres
-        embed_with_windres(binary, &manifest_path);
-    }
+    embed_with_windres(binary, &manifest_path);
 }
 
-#[cfg(target_env = "gnu")]
 fn embed_with_windres(binary: &str, manifest_path: &std::path::Path) {
     use std::io::Write;
 
@@ -137,7 +131,9 @@ fn embed_with_windres(binary: &str, manifest_path: &std::path::Path) {
         .expect("无法写入 .rc 文件");
 
     // 调用 windres 编译资源
-    let obj_path = std::path::Path::new(&out_dir).join(format!("{binary}.o"));
+    let gnu = std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "gnu";
+    let ext = if gnu { "o" } else { "res" };
+    let obj_path = std::path::Path::new(&out_dir).join(format!("{binary}.{ext}"));
     let status = std::process::Command::new("windres")
         .arg(&rc_path)
         .arg(&obj_path)
@@ -148,8 +144,25 @@ fn embed_with_windres(binary: &str, manifest_path: &std::path::Path) {
             // 链接生成的 .o 文件
             println!("cargo:rustc-link-arg-bin={binary}={}", obj_path.display());
             if binary == "uninstall" {
+                // The uninstall/setup UI uses comctl32 v6 task dialogs. Give
+                // the non-elevated test/measurement targets the same activation
+                // context while keeping their asInvoker manifest.
+                println!("cargo:rustc-link-arg-examples={}", obj_path.display());
                 // Unit tests need the same visual styles/DPI resources, but must
                 // remain asInvoker. Only the cfg(test) library links this archive.
+                if !gnu {
+                    // link.exe accepts .res as a direct linker input. The
+                    // GNU resource archive has no symbols for MSVC to pull.
+                    std::fs::write(
+                        std::path::Path::new(&out_dir).join("test_resources.rs"),
+                        format!(
+                            r#"#[link(name = {:?}, modifiers = "+verbatim")] extern "C" {{}}"#,
+                            obj_path
+                        ),
+                    )
+                    .unwrap();
+                    return;
+                }
                 let archive = std::path::Path::new(&out_dir).join("libtest_resources.a");
                 let status = std::process::Command::new("ar")
                     .arg("crs")

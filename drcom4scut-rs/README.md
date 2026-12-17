@@ -39,12 +39,14 @@ Get-Content .\install-result.json
 
 ## 功能
 
-- HeroUI v3 风格的原生中文界面，保留原版 logo；主窗口、安装/卸载统一内嵌 Noto Sans SC 字体。
+- 按确认稿重绘的原生 Win32 中文界面：固定 352 × 392 DIP，保留原版 logo；主窗口使用 Microsoft YaHei UI / Segoe UI 系统字体，安装器和卸载器单独内嵌 Noto Sans SC。
+- 隐藏控制器与按需主窗口分离：静默自启只运行后台控制器；关闭到托盘会销毁主窗口及字体、DIB、SVG 缓存和 GDI+ 会话，认证继续，重新打开时重建并恢复状态。
+- 事件驱动绘制，无空闲动画或持续渲染；只有连接中运行轻量 spinner 定时器，并尊重系统“减少动画”设置。
 - 仅账号、密码输入框显示蓝色焦点框，点击空白处取消；连接按钮和输入框统一 12 DIP 圆角。
 - EAP/UDP 主循环在空闲时阻塞等待事件，收到报文或通知即唤醒；保留现有处理优先级和 10 ms 的工作线程检查兜底。
 - Windows 接收通道在 Npcap 内核安装外层 EAPOL/目的 MAC cBPF，并等待驱动读事件；无报文时不再执行空读。驱动拒绝 cBPF、缺少读事件或 -1 超时不可用时自动回退到 250 ms 直接读，应用层仍保留外层 0x888e 过滤。
 - UDP 每代独立接收认证通知，失效状态清除成功缓存，修复重连消息竞争。
-- 开关滑动与网卡菜单淡入/滑入动画，采用局部重绘和菜单缓存，支持连续切换及高 DPI。
+- 偏好开关使用轻量局部动画并遵循系统减少动画设置；网卡选择使用系统原生弹出菜单；静态界面只重建脏帧，不进行持续合成。
 - 运行时切换分辨率、系统缩放或显示器时，窗口、字体、输入框、图标和点击区域同步适配；小工作区整体缩放，恢复后回到正常尺寸。
 - 首次打开、托盘打开和恢复窗口时，先完成布局、主界面及原生子控件绘制，再统一显示，避免组件逐步出现。
 - 客户端默认申请管理员权限，可配置以最高权限运行的登录自启计划任务；自启时静默后台运行，任务栏尚未就绪时持续重试托盘，不弹出主窗口或启动提示。双击托盘或手动打开程序后显示窗口。
@@ -55,13 +57,17 @@ Get-Content .\install-result.json
 - 原生卸载器、Windows 卸载入口和开始菜单快捷方式；卸载清理本安装的数据，保留共享驱动。
 - 安装与卸载共用维护锁；校验产品身份、清理路径和重解析点；清理失败保留重试入口。
 
+## 原生 UI 验证
+
+2026-12-17 在 Windows 11 125% 缩放下完成视觉、交互、多 DPI、资源和 100 次窗口开关压力测试。发布 GUI 为 5.31 MiB（旧构建 22.98 MiB）；静默控制器工作集约 9.22 MiB，浅色窗口打开约 15.91 MiB，关闭到托盘后约 14.79 MiB 且 GDI 对象从 43 降到 12；空闲 CPU 采样为 0。完整数据、截图、复现脚本和未验证事项见 [`NATIVE_UI_REPORT.md`](NATIVE_UI_REPORT.md)。
+
 ## 版本与来源
 
-Windows GUI / 安装包的公开版本号从 **0.3.1** 开始，与上游最新 Release 编号对齐。本次 Release 标记使用 **windows-v0.3.10**，避免与保留的上游 `v0.3.1` 标记混淆。
+Windows GUI / 安装包的公开版本号从 **0.3.1** 开始，与上游最新 Release 编号对齐；本次本地构建保持 **0.3.10**，与上游 `v0.3.1` 标记区分。本次构建尚未发布。
 
 内嵌认证核心基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），在上游之外加入环境变量凭据、移除密码日志，以及 GUI 退出时发送 EAPOL-Logoff 并随 GUI 结束。核心保持真实版本号，与 GUI 的发行版本独立；见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`。
 
-本次 0.3.10 更新后的安装包对应 [windows-v0.3.10](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.10)，也可使用该 Release 的 `drcom4scut-Source-0.3.10.zip` 附件。原 `windows-v0.3.9` 与 `windows-v0.3.9-appfilter` 标签保持不变；GitHub 自动生成的 Source code 仍对应初版。
+已发布的 [windows-v0.3.10](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.10) 标记早于本次原生 UI 重构；原 `windows-v0.3.9` 与 `windows-v0.3.9-appfilter` 标签保持不变。请勿把本次本地构建当作已发布的 `windows-v0.3.10` 产物。
 
 ## 构建
 
@@ -70,16 +76,27 @@ Windows GUI / 安装包的公开版本号从 **0.3.1** 开始，与上游最新 
 ```powershell
 cd drcom4scut-rs
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'drcom4scut-rs-target'
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --lib --bin drcom4scut-Setup --bin uninstall
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu fmt --all -- --check
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --lib
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --features embedded-fonts --bin drcom4scut-Setup --bin uninstall
 powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-setup.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-portable.ps1
 ```
 
-临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。内嵌核心的对应源码和可复现构建说明见 `drcom4scut-rs/BUILD.txt`。
+临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。发布脚本默认不覆盖 `release/drcom4scutGUI.exe`（它可能是用户正在运行的副本），带版本号的 GUI 才是本次产物。内嵌核心的对应源码和可复现构建说明见 `drcom4scut-rs/BUILD.txt`。
+
+UI 验证脚本：
+
+```powershell
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --example ui_preview
+powershell -NoProfile -File scripts/capture-states.ps1
+powershell -NoProfile -File scripts/ui-smoke.ps1
+powershell -NoProfile -File scripts/ui-dpi.ps1
+powershell -NoProfile -File scripts/measure-footprint.ps1
+powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
+```
 
 除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
 
 ## 许可证
 
-GUI / 安装器按 GPL-3.0-or-later 分发，见 `drcom4scut-rs/LICENSE`。保留上游原始 LICENSE；上游 Cargo 声明 GPL-3.0-or-later，而 LICENSE 文件为 LGPL-3.0，原始声明与文件均保留，当前组合发行按 GPL-3.0-or-later 处理。Noto Sans SC 字体使用 SIL OFL 1.1，Lucide 图标使用 ISC；详见 `drcom4scut-rs/resources/licenses/NOTICE.txt`。
+GUI / 安装器按 GPL-3.0-or-later 分发，见 `drcom4scut-rs/LICENSE`。保留上游原始 LICENSE；上游 Cargo 声明 GPL-3.0-or-later，而 LICENSE 文件为 LGPL-3.0，原始声明与文件均保留，当前组合发行按 GPL-3.0-or-later 处理。主程序不内嵌字体；安装器和卸载器内嵌的 Noto Sans SC 使用 SIL OFL 1.1，Lucide 图标使用 ISC；详见 `drcom4scut-rs/resources/licenses/NOTICE.txt`。

@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'">
+<title>drcom4scut · 校园网客户端设计预览</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--desk:#e9eff7;--paper:#fff;--sky:#e4efff;--text:#15233e;--sub:#52647f;--line:#d4deec;--dim:#62738b;--blue:#265fec;--on:#fff;--soft:#eff5ff;--hover:#1637600d;--good:#06805c;--warn:#9e5c04;--bad:#c0383b;--space:22px;--width:352px;--height:392px;--caption:36px;--bottom:20px;--button:42px}
+:root.dark{color-scheme:dark;--desk:#101625;--paper:#1b2334;--sky:#263a60;--text:#eff5ff;--sub:#bdcbe2;--line:#414d65;--dim:#a5b7d3;--blue:#8ab3ff;--on:#0e2446;--soft:#263550;--hover:#adc6ff1c;--good:#61e6bd;--warn:#ffc676;--bad:#ff999e}
+body{margin:0;font:14px/1.5 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;color:var(--text);background:radial-gradient(ellipse at 50% 47%,var(--paper),transparent 75%),var(--desk);min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px 12px;font-variant-numeric:tabular-nums}
+button,input,select{color:inherit;font:inherit;caret-color:var(--blue)}
+button,select,input[type=checkbox],label:has(input[type=checkbox]){cursor:pointer}
+button,select{border:0;background:none;padding:0}
+button,button span,.row,.field,.title,.tools,.choice,.switch,.meta,.box,.check{display:flex;align-items:center}
+button{justify-content:center;transition:background-color .15s,filter .15s}
+button:hover{background:var(--hover)}
+button:active{filter:brightness(.91)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+::selection{color:var(--on);background:var(--blue)}
+[hidden]{display:none!important}
+svg{flex:none;display:block}
+.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+main{width:var(--width);min-width:0;position:relative}
+.window{width:100%;height:var(--height);background:var(--paper);position:relative;border-radius:13px;box-shadow:0 26px 68px -18px #20396538,0 6px 15px -6px #22457418,0 0 0 1px #6f86ae30;overflow:hidden;isolation:isolate}
+.title{height:var(--caption);padding-left:13px;color:var(--sub)}
+.brand{width:21px;height:21px;margin-right:7px}
+.dark .brand{filter:brightness(1.8)}
+.title strong{margin-right:auto;font-size:13px;font-weight:600;color:var(--text)}
+.title button{width:36px;height:100%;border-radius:0}
+.title .i{width:16px;height:16px}
+#prefs .i{width:18px;height:18px}
+#close:hover{background:#c42b1c;color:white}
+#close:focus-visible,.title button:focus-visible{outline-offset:-4px}
+.banner{position:absolute;z-index:-1;inset:0 0 auto;height:130px;background:linear-gradient(156deg,var(--paper) -12%,var(--sky) 70%);overflow:hidden}
+.scenery{height:144px;width:auto;position:absolute;right:0;bottom:0;mask-image:linear-gradient(90deg,transparent 32%,black 62%)}
+.banner:after{content:"";position:absolute;inset:0;background:linear-gradient(0deg,var(--paper),transparent 21%),linear-gradient(90deg,var(--paper) -38%,transparent 72%)}
+.dark .scenery{filter:saturate(.88) brightness(.88);opacity:.68}
+.dark .cloud{opacity:.2}
+.dark .day,.moon{display:none}
+.dark .moon{display:block}
+section{padding:0 var(--space) var(--bottom)}
+#connect,#settings{height:calc(100% - var(--caption));display:flex;flex-direction:column}
+#login{flex:1;display:grid;grid-template-rows:1fr var(--button);padding-top:6px}
+#credentials{display:grid;grid-template-rows:repeat(3,40px) 26px;gap:10px}
+.hero{height:94px;display:flex;flex-direction:column;justify-content:center;padding-bottom:8px}
+h1{font-size:23px;letter-spacing:.01em;line-height:1.36;margin:0;font-weight:700}
+.meta{margin-top:5px;color:var(--sub);font-size:13px;gap:8px;line-height:20px;max-width:54%}
+#dot{width:8px;height:8px;flex:none;background:var(--state,var(--dim));border-radius:100%}
+[data-state=online]{--state:var(--good)}
+[data-state=error]{--state:var(--bad)}
+[data-state=waiting],[data-state=degraded]{--state:var(--warn)}
+[data-state=busy]{--state:var(--blue)}
+[data-state=busy] #dot{background:none;border:2px solid var(--blue);border-right-color:transparent;width:13px;height:13px;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+[data-state=error] .meta{color:var(--bad)}
+.row{gap:24px;padding-left:1px}
+.field{border:1px solid var(--line);border-radius:8px;padding:0 12px;gap:8px;color:var(--dim);position:relative}
+.field label{color:var(--sub);flex:none;font-size:13px;margin-right:8px;cursor:text}
+.field .i{width:17px;height:17px}
+.field:hover{border-color:var(--dim)}
+.field:focus-within{border-color:var(--blue);box-shadow:inset 0 0 0 1px var(--blue);color:var(--blue)}
+.field input,.field select{background:none;border:0;outline:none;min-width:0;width:100%;height:100%;color:var(--text);padding:0;font-size:14px}
+.field input::placeholder{color:var(--dim);font-size:14px}
+input::-ms-reveal{display:none}
+#eye{border-radius:6px;flex:none;margin-right:-8px;width:34px;height:34px;color:var(--dim)}
+.check{gap:7px;font-size:13px;font-weight:400;color:var(--sub)}
+.check input,.switch input{appearance:none;margin:0}
+.check input{width:15px;height:15px;border:1px solid var(--dim);border-radius:4px}
+.check input:checked{background:var(--blue);border-color:var(--blue)}
+.check .i{width:13px;height:13px;color:var(--on);stroke-width:2.6;position:absolute;margin-left:1px;pointer-events:none}
+.check input:not(:checked)+svg{opacity:0}
+.field select{appearance:none;position:absolute;inset:0;padding:0 33px 0 79px;font-size:14px;text-overflow:ellipsis}
+option{color:var(--text);background:var(--paper)}
+.field .i:last-child:not(:first-child){margin-left:auto;pointer-events:none}
+#action,.restore{height:var(--button);border-radius:8px;width:100%;background:var(--blue);color:var(--on);font-size:15px;font-weight:600;gap:10px;box-shadow:0 3px 7px -3px #1255cc40}
+#action:hover,.restore:hover{filter:brightness(.94)}
+#action.stop{background:var(--paper);border:1px solid var(--line);color:var(--text);box-shadow:none}
+#action.stop:hover{background:var(--hover)}
+#action:active{filter:brightness(.87)}
+#summary{display:flex;flex-direction:column;justify-content:center;min-height:0;padding-bottom:10px}
+.info{display:flex;align-items:center;gap:9px;padding:17px 0;color:var(--sub)}
+.info+.info{border-top:1px solid var(--line)}
+.info b{margin-left:auto;font-size:14px;color:var(--text);font-weight:500;text-align:right;max-width:65%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#settings{padding-top:14px}
+#settings h1{font-size:21px;margin-bottom:6px}
+.switch{justify-content:space-between;gap:12px;min-height:63px;border-bottom:1px solid var(--line);padding:7px 0}
+.switch b{font-weight:600}
+small{display:block;font-size:12px;color:var(--sub);margin-top:3px}
+.switch input{width:40px;height:22px;padding:3px;flex:none;border-radius:20px;background:var(--dim);transition:background-color .18s}
+.switch input:before{content:"";display:block;width:16px;height:16px;background:var(--paper);border-radius:50%;transition:transform .18s ease-out}
+.switch input:checked{background:var(--blue)}
+.switch input:checked:before{transform:translateX(18px)}
+.version{display:flex;justify-content:space-between;margin-top:auto;color:var(--sub);font-size:12px}
+.setting .banner{display:none}
+.setting .title{background:var(--soft)}
+.setting .title{padding-left:0}
+.setting #prefs{order:-1;margin-right:4px}
+.tools{justify-content:center;margin:24px auto 0;color:var(--sub);font-size:13px;gap:6px}
+.tools button,.choice{height:32px;border-radius:7px}
+.tools button{width:32px}
+.tools .i{width:16px;height:16px}
+.choice{position:relative;gap:8px;padding:0 8px}
+.choice:hover{background:var(--hover)}
+.choice select{appearance:none;padding-right:19px;height:100%;font-weight:600;color:var(--text)}
+.choice .i{position:absolute;right:7px;pointer-events:none}
+.tools:before{content:"";order:1;width:1px;height:15px;background:var(--dim);opacity:.38;margin:0 6px}
+.tools button{order:2}
+#rest{text-align:center;display:flex;flex-direction:column;justify-content:center;padding-bottom:var(--bottom)}
+#rest h1{font-size:21px;margin-top:auto}
+#rest small{margin:9px 0 auto}
+#restore{flex:none}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="m10 2-.6 2.3-2.5 1.4-2.3-.6-2 3.5 1.6 1.7v3.4l-1.6 1.7 2 3.5 2.3-.6 2.5 1.4L10 22h4l.6-2.3 2.5-1.4 2.3.6 2-3.5-1.6-1.7v-3.4l1.6-1.7-2-3.5-2.3.6-2.5-1.4L14 2z"/><circle cx="12" cy="12" r="3.6"/></symbol>
+<symbol id="i-minus" viewBox="0 0 24 24"><path d="M4 12h16"/></symbol>
+<symbol id="i-cross" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+<symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+<symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 6 0 0 1 16 0v1"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></symbol>
+<symbol id="i-show" viewBox="0 0 24 24"><path d="M2 12q10-15 20 0-10 15-20 0Z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-hide" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5.4Q16 3 22 12l-2 3m-3 3q-8 5-15-6l3-4m4 1a4 4 0 0 0 6 6"/></symbol>
+<symbol id="i-net" viewBox="0 0 24 24"><path d="M4 4h16a1 1 0 0 1 1 1v12h-5v3H8v-3H3V5a1 1 0 0 1 1-1ZM7.5 8v3m3-3v3m3-3v3m3-3v3"/></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m10 8h-2m-8 10v-2M2 12h2M5 5l1.5 1.5M19 19l-1.5-1.5M5 19l1.5-1.5M19 5l-1.5 1.5"/></symbol>
+<symbol id="i-reset" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></symbol>
+</svg>
+<main>
+<div class="window" id="app">
+<div class="banner" aria-hidden="true">
+<svg class="scenery" viewBox="0 0 416 184" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <linearGradient id="roof" x2="0" y2="1"><stop stop-color="#447ae5"/><stop offset="1" stop-color="#729ef4"/></linearGradient>
+ <linearGradient id="trees" x2="0" y2="1"><stop stop-color="#78a6fb"/><stop offset="1" stop-color="#265fc8"/></linearGradient>
+ <pattern id="windows" width="9" height="15" patternUnits="userSpaceOnUse"><path fill="#75a4fb" d="M2 1h5v11H2z"/><path stroke="#d4e7ff" stroke-width=".7" d="M4.5 1v11M2 5h5"/></pattern>
+ <g id="tree">
+  <path fill="currentColor" d="M-14 -4q-10 -6 -4 -14 -6 -10 4 -15 -3 -9 6 -10 3 -9 11 -5 9 -1 10 9 9 2 6 13 6 7 -1 13 4 10 -8 10Q-1 2 -14 -4"/>
+  <path d="M0 10V-34m0 16 11-11M0-12l-12-13m12 2-6-8" fill="none" stroke="#376ace" opacity=".6" stroke-width="1.3"/>
+ </g>
+ <g id="wing">
+  <path fill="#d5e7ff" d="M0 0h97v42H0z"/>
+  <path fill="url(#windows)" d="M0 3h97v32H0z"/>
+  <path stroke="#f7fbff" stroke-width="3" d="M0 17H97M12 0v32M48 0v32M84 0v32"/>
+  <path fill="#83aff7" d="M0 0h97v4H0z"/>
+  <path fill="url(#roof)" d="M-6 0q9-3 15-12h79q5 9 15 12z"/>
+  <path d="M-6 0H103M5-12h87" stroke="#427ce7" stroke-width="2"/>
+ </g>
+ <g id="tower">
+  <path d="M-30 0h60v48h-60z" fill="#bcd6ff"/>
+  <path d="M-26 0h52v48h-52z" fill="#f4f9ff"/>
+  <path d="M-22 6h44v35h-44z" fill="#80aafa"/>
+  <path d="M-10 41V21a10 10 0 0 1 20 0v20" fill="#3470df" stroke="#daeaff" stroke-width="2"/>
+  <path d="M-18 6v37M18 6v37" stroke="#fff" stroke-width="4"/>
+  <path d="M-30 1h60" stroke="#729cee" stroke-width="4"/>
+  <path fill="url(#roof)" d="M-38 -3q12 3 22-14h32Q26 0 38-3l-6 4h-64z"/>
+  <path d="M-38-3q5 3 13 2h50q8 1 13-2" fill="none" stroke="#3265c6" stroke-width="2"/>
+  <path fill="#f2f9ff" d="M-16 -14v-23h32v23z"/>
+  <path fill="#99bef9" d="M-16-35h4v21h-4zm28 0h4v21h-4z"/>
+  <circle cy="-24" r="7.4" fill="#fff" stroke="#5586e4" stroke-width="1.5"/>
+  <path d="M0-29v5l3 2" fill="none" stroke="#457ae1" stroke-linecap="round" stroke-width="1.6"/>
+  <path fill="url(#roof)" d="M-23-37q11 0 15-11H8q4 11 15 11l-4 3h-38z"/>
+  <path d="M-23-37q4 2 12 2h22q8 0 12-2M-10-48h20M0-48v-7" fill="none" stroke="#3971d8" stroke-width="1.8"/>
+ </g>
+</defs>
+<circle class="day" cx="350" cy="92" r="33" fill="#fffdf4"/>
+<path class="moon" d="M355 61a25 25 0 1 0 29 32q-32 6-29-32" fill="#fff1be"/>
+<g fill="white" class="cloud">
+ <path d="M160 98h115q-6-7-17-5-6-13-18-8-10-14-22 1-11-2-16 7-24-1-42 5"/>
+ <path d="M330 83h100V56q-20-4-26 12-12-4-20 6-16-4-24 6z"/>
+ <path d="M210 57h78q-8-5-20-4-11-13-21-1-22 0-37 5" opacity=".74"/>
+</g>
+<path d="M129 147Q170 133 203 117t61-2q11 7 34-14t51 3q12 5 32-10t40-7v88H129" fill="#c6defe"/>
+<path d="M159 152q22-8 46-22t49-6q46 5 80-7t48-5q18-14 41-10v69H159" fill="#abcdfd"/>
+<g stroke="#5486de" stroke-width="1.5" fill="none" stroke-linecap="round">
+ <path d="M250 71q5 0 7 4 1-5 6-7m10 13q3 0 5 3 1-4 4-5m4-18q3 0 5 3 2-4 5-5"/>
+</g>
+<use href="#tree" transform="translate(389 135) scale(.76)" color="#89b3f4"/>
+<use href="#tree" transform="translate(244 145) scale(.66)" color="#8fbaff"/>
+<use href="#wing" transform="translate(234 129)"/>
+<use href="#wing" transform="translate(334 129)"/>
+<use href="#tower" transform="translate(327 120)"/>
+<path d="M294 162h66m-70 4h74m-78 4h82" stroke="#6996e8" stroke-width="3"/>
+<use href="#tree" transform="translate(226 158) scale(.86)" color="#79a9f6"/>
+<use href="#tree" transform="translate(407 158) scale(1.18)" color="#6496ed"/>
+<use href="#tree" transform="translate(260 164) scale(.65)" color="#578ae8"/>
+<use href="#tree" transform="translate(379 165) scale(.72)" color="#467ddd"/>
+<path d="M151 171q4-14 21-13 2-9 13-9 9-12 20 0 12-3 17 6 14-5 20 6 9-8 18-2 8-12 20-3 12 0 15 15h55q4-13 16-11 12-13 20-6 6-10 18-7 6-10 17-7v49H151" fill="url(#trees)"/>
+</svg>
+</div>
+<header class="title">
+<svg class="brand" xmlns="http://www.w3.org/2000/svg" viewBox="30 31.5 180 180" width="256" height="256" role="img" aria-label="校园网客户端标志-三环互联">
+  <defs>
+
+    <mask id="cut0t" maskUnits="userSpaceOnUse" x="-20" y="-20" width="280" height="280">
+      <rect x="-20" y="-20" width="280" height="280" fill="#fff"/>
+      <g fill="none" stroke="#000" stroke-width="24">
+        <path d="M 133.26 115.08 A 46 46 0 0 1 137.12 146.31"/>
+        <path d="M 60.94 102.33 A 46 46 0 0 1 89.92 90.06"/>
+      </g>
+    </mask>
+    <mask id="cut1t" maskUnits="userSpaceOnUse" x="-20" y="-20" width="280" height="280">
+      <rect x="-20" y="-20" width="280" height="280" fill="#fff"/>
+      <g fill="none" stroke="#000" stroke-width="24">
+        <path d="M 117.63 133.94 A 46 46 0 0 1 88.65 121.67"/>
+        <path d="M 164.83 77.69 A 46 46 0 0 1 160.97 108.92"/>
+      </g>
+    </mask>
+    <mask id="cut2t" maskUnits="userSpaceOnUse" x="-20" y="-20" width="280" height="280">
+      <rect x="-20" y="-20" width="280" height="280" fill="#fff"/>
+      <g fill="none" stroke="#000" stroke-width="24">
+        <path d="M 109.11 110.98 A 46 46 0 0 1 134.23 92.02"/>
+        <path d="M 134.23 179.98 A 46 46 0 0 1 109.11 161.02"/>
+      </g>
+    </mask>
+  </defs>
+  <g transform="translate(0 9.5)" fill="none" stroke="#0F6CBD" stroke-width="12">
+
+    <circle cx="120" cy="88" r="46" mask="url(#cut0t)"/>
+    <circle cx="147.713" cy="136" r="46" mask="url(#cut1t)"/>
+    <circle cx="92.287" cy="136" r="46" mask="url(#cut2t)"/>
+  </g>
+</svg>
+<strong>drcom4scut</strong>
+<button type="button" id="prefs" title="偏好设置" aria-label="偏好设置"><svg class="i" aria-hidden="true"><use href="#i-gear"/></svg></button><button type="button" id="mini" title="最小化" aria-label="最小化"><svg class="i" aria-hidden="true"><use href="#i-minus"/></svg></button><button type="button" id="close" title="关闭" aria-label="关闭"><svg class="i" aria-hidden="true"><use href="#i-cross"/></svg></button>
+</header>
+<section id="connect">
+<div class="hero" role="status">
+<h1 id="heading">校园网连接</h1>
+<div class="meta"><span id="dot"></span><span id="desc">未连接</span></div>
+</div>
+<form id="login" autocomplete="off">
+<div id="credentials">
+<div class="field"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg><label for="user">学号</label><input type="text" id="user" placeholder="请输入学号" value="202600000001" autocomplete="off" spellcheck="false" maxlength="64"></div>
+<div class="field"><svg class="i" aria-hidden="true"><use href="#i-lock"/></svg><label for="pass">密码</label><input type="password" id="pass" autocomplete="new-password" placeholder="请输入密码" value="demo2026"><button type="button" id="eye" title="显示密码" aria-label="显示密码"><svg class="i" aria-hidden="true"><use href="#i-show"/></svg></button></div>
+<div class="field"><svg class="i" aria-hidden="true"><use href="#i-net"/></svg><label for="adapter">网卡</label><select id="adapter"><option>自动选择</option><option>以太网 · Realtek PCIe GbE</option><option>以太网 2 · USB LAN（未连接）</option></select><svg class="i" aria-hidden="true"><use href="#i-down"/></svg></div>
+<div class="row"><label class="check"><input type="checkbox" id="remember" checked><svg class="i" aria-hidden="true"><use href="#i-tick"/></svg>记住密码</label><label class="check"><input type="checkbox" id="quick"><svg class="i" aria-hidden="true"><use href="#i-tick"/></svg>自动连接</label></div>
+</div>
+<div id="summary" hidden>
+<div class="info"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>学号<b id="account"></b></div>
+<div class="info"><svg class="i" aria-hidden="true"><use href="#i-net"/></svg>网卡<b id="device"></b></div>
+</div>
+<button id="action"><span>连接网络</span><svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+</form>
+</section>
+<section id="settings" hidden>
+<h1>偏好设置</h1>
+<label class="switch"><span><b>启动后自动连接</b><small>打开客户端时自动认证校园网</small></span><input type="checkbox" role="switch" id="auto" ></label>
+<label class="switch"><span><b>记住密码</b><small>下次连接时无需重新输入密码</small></span><input type="checkbox" role="switch" id="save" checked></label>
+<label class="switch"><span><b>开机启动</b><small>登录 Windows 后在后台启动</small></span><input type="checkbox" role="switch" id="startup" ></label>
+<label class="switch"><span><b>保留系统托盘</b><small>关闭窗口后继续在托盘运行</small></span><input type="checkbox" role="switch" id="tray" checked></label>
+<div class="version"><span>drcom4scut</span><span>v0.3.10</span></div>
+</section>
+</div>
+<section id="rest" class="window" hidden>
+<h1 id="notice"></h1><small id="hint"></small>
+<button class="restore" id="restore">重新打开</button>
+</section>
+<aside class="tools" aria-label="原型预览工具">
+<label class="choice">模拟预览<select id="scene">
+<option value="first">首次登录</option><option value="offline" selected>未连接</option><option value="busy">正在连接</option><option value="online">已连接</option><option value="waiting">等待网络</option><option value="degraded">正在恢复</option><option value="error">连接失败</option>
+</select><svg class="i" aria-hidden="true"><use href="#i-down"/></svg></label>
+<button type="button" id="theme" title="切换深色模式" aria-label="切换深色模式"><svg class="i" aria-hidden="true"><use href="#i-moon"/></svg></button><button type="button" id="reset" title="重置原型" aria-label="重置原型"><svg class="i" aria-hidden="true"><use href="#i-reset"/></svg></button>
+</aside>
+</main><script>
+const $ = id => document.getElementById(id);
+// 小屏仅整体缩放预览，切换状态不会触发尺寸变化。
+function fitPreview(){
+ const main=document.querySelector('main');
+ main.style.zoom=Math.min(1,(innerWidth-24)/main.offsetWidth);
+}
+window.addEventListener('resize',fitPreview);
+fitPreview();
+const states = {
+ first:['校园网连接','未连接','连接网络'],
+ offline:['校园网连接','未连接','连接网络'],
+ busy:['正在连接','正在认证校园网','取消连接'],
+ online:['已连接','校园网认证成功','断开连接'],
+ waiting:['等待网络','网络可用后自动连接','取消连接'],
+ degraded:['正在恢复','正在自动重新连接','停止重连'],
+ error:['连接失败','请检查学号和密码','重新连接']
+};
+let timer;
+function icon(id, name, title){
+ const b=$(id);
+ b.title=title;
+ b.setAttribute('aria-label',title);
+ b.querySelector('use').setAttribute('href','#i-'+name);
+}
+function mask(hide=true){
+ $('pass').type=hide?'password':'text';
+ icon('eye',hide?'show':'hide',hide?'显示密码':'隐藏密码');
+}
+function preferences(open){
+ $('app').classList.toggle('setting',open);
+ $('connect').hidden=open;
+ $('settings').hidden=!open;
+ icon('prefs',open?'back':'gear',open?'返回连接':'偏好设置');
+ mask();
+}
+function render(state,detail){
+ clearTimeout(timer);
+ const [title,desc,action]=states[state];
+ $('app').dataset.state=state;
+ $('scene').value=state;
+ $('heading').textContent=title;
+ $('desc').textContent=detail||desc;
+ $('action').firstElementChild.textContent=action;
+ const live=['online','busy','waiting','degraded'].includes(state);
+ $('action').classList.toggle('stop',live);
+ $('action').querySelector('svg').style.display=live?'none':'';
+ $('credentials').hidden=live;
+ $('summary').hidden=!live;
+ $('account').title=$('account').textContent=$('user').value||'—';
+ $('device').title=$('device').textContent=$('adapter').value;
+ mask();
+}
+function resetForm(blank){
+ $('user').value=blank?'':$('user').defaultValue;
+ $('pass').value=blank?'':$('pass').defaultValue;
+ $('save').checked=$('remember').checked=!blank;
+ $('adapter').selectedIndex=0;
+}
+function visible(show){
+ $('app').hidden=!show;
+ $('rest').hidden=show;
+}
+$('prefs').onclick=()=>preferences($('settings').hidden);
+$('eye').onclick=()=>mask($('pass').type==='text');
+$('remember').onchange=()=>{$('save').checked=$('remember').checked};
+$('quick').onchange=()=>{$('auto').checked=$('quick').checked};
+$('auto').onchange=()=>{$('quick').checked=$('auto').checked};
+$('save').onchange=()=>{$('remember').checked=$('save').checked};
+$('login').onsubmit=e=>{
+ e.preventDefault();
+ if($('credentials').hidden){render('offline','已断开');return}
+ const missing=!$('user').value.trim()?'user':!$('pass').value?'pass':null;
+ if(missing){
+  render('error',missing==='user'?'请填写学号':'请填写密码');
+  $(missing).focus();
+  return;
+ }
+ render('busy');
+ timer=setTimeout(()=>render($('adapter').selectedIndex===2?'waiting':'online'),1300);
+};
+$('scene').onchange=()=>{
+ const state=$('scene').value;
+ visible(true);
+ preferences(false);
+ if(state==='first'||!$('user').value.trim()||!$('pass').value) resetForm(state==='first');
+ if(state==='online' && $('adapter').selectedIndex===2) $('adapter').selectedIndex=0;
+ render(state);
+};
+$('theme').onclick=()=>{
+ const dark=document.documentElement.classList.toggle('dark');
+ icon('theme',dark?'sun':'moon',dark?'切换浅色模式':'切换深色模式');
+};
+$('reset').onclick=()=>{
+ visible(true);
+ preferences(false);
+ resetForm(false);
+ $('quick').checked=$('auto').checked=$('startup').checked=false;
+ $('tray').checked=true;
+ render('offline');
+};
+function hideWindow(minimize){
+ const tray=$('tray').checked;
+ if(!minimize&&!tray){
+  render('offline');
+  preferences(false);
+  if(!$('remember').checked) $('pass').value='';
+ }
+ mask();
+ visible(false);
+ $('notice').textContent=minimize?'已最小化':tray?'已收起到系统托盘':'客户端已退出';
+ $('hint').textContent=minimize?'可从任务栏返回客户端':tray?'双击托盘图标可恢复窗口':'连接已停止';
+ $('restore').focus();
+}
+$('mini').onclick=()=>hideWindow(true);
+$('close').onclick=()=>hideWindow(false);
+$('restore').onclick=()=>{visible(true);$('prefs').focus()};
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&!$('settings').hidden){preferences(false);$('prefs').focus()}
+});
+render('offline');
+</script>
+</body>
+</html>

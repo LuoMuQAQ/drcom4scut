@@ -1,4 +1,6 @@
-drcom4scut Windows GUI @VERSION@ 便携版（Windows x64）
+drcom4scut Windows GUI @VERSION@ 便携版（Windows x64，原生 Win32 构建）
+
+主窗口使用 Windows 自带的 Win32 / GDI / GDI+ 和系统字体（Microsoft YaHei UI / Segoe UI），不依赖 WebView2、Direct3D 11、GPUI 或额外的 GUI 运行时。
 
 使用方法
 1. 将整个 ZIP 解压到独立文件夹，不要直接从压缩软件中运行。
@@ -28,7 +30,7 @@ https://npcap.com/#download
 多个便携副本可能共享此目录；删除它会清除保存的设置与日志。无需卸载共享 Npcap 驱动。
 
 版本与源码
-GUI / 安装版版本：@VERSION@。包含 HeroUI v3 风格原生界面、内嵌 Noto Sans SC 字体、焦点/圆角/重绘修复，以及首帧同步显示、静默自启和 UDP 重连消息生命周期修复。0.3.10 随附 EAP/UDP 空闲等待优化、Npcap 内核 cBPF 和驱动读事件；无报文时不再空读。驱动拒绝 cBPF 或读事件不可用时回退 250 ms 直接读。对应源码标签为 windows-v0.3.10。
+GUI / 安装版版本：@VERSION@。包含 352×392 DIP 原生紧凑界面（系统字体，无内嵌字体）、隐藏控制器与按需主窗口、首帧同步显示、静默自启和 UDP 重连消息生命周期修复。关闭到托盘会销毁主窗口及其字体/位图/GDI+ 资源，认证控制器继续运行。0.3.10 随附 EAP/UDP 空闲等待优化、Npcap 内核 cBPF 和驱动读事件；无报文时不再空读。驱动拒绝 cBPF 或读事件不可用时回退 250 ms 直接读。对应源码标签为 windows-v0.3.10。
 认证核心版本：patched 0.3.2，来源于 SeaLoong/drcom4scut 提交 ef20ae5c71744eb9e096f5e586713490ba01f4ee。
 对应源码：请使用下载页面中“本次修订源码”链接（同版本发布页可能更新附件）。
 下载页面：https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v@VERSION@

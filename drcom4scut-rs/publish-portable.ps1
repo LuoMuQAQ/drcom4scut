@@ -65,7 +65,7 @@ try {
         }
     } finally { $archive.Dispose() }
     Move-Item -LiteralPath $temporaryZip -Destination $zip -Force
-    Write-Host ("Portable {0} bytes  {1}" -f (Get-Item -LiteralPath $zip).Length, (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant())
+    Write-Host ("Portable {0} bytes  {1}" -f (Get-Item -LiteralPath $zip).Length, (Sha256 ([IO.File]::ReadAllBytes($zip))))
 } finally {
     if (Test-Path -LiteralPath $temporaryZip) { Remove-Item -LiteralPath $temporaryZip -Force }
 }

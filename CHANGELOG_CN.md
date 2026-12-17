@@ -1,5 +1,15 @@
 # 更新日志 (CHANGELOG)
 
+## [0.3.10 原生 UI 重构] - 2026-12-17（本地构建，未发布）
+
+- 主界面从 GPUI 替换为纯 Win32 / GDI / GDI+ 自绘：固定 352 × 392 DIP，保留登录、连接状态、偏好设置、浅深色、焦点环、圆角、原生 EDIT 输入和系统网卡菜单。
+- 隐藏控制器与按需主窗口分离：静默自启不创建窗口、不加载字体/位图/DC/GDI+；关闭到托盘销毁窗口及全部 UI 资源，后台认证继续，重新打开重建并恢复状态。
+- 使用 Microsoft YaHei UI / Segoe UI 系统字体；主 GUI 移除约 12 MiB 内嵌 Noto 字体，安装器和卸载器通过 `embedded-fonts` 保留字体及许可。
+- 事件驱动绘制，无空闲动画或持续渲染；只有连接中运行 spinner 定时器，并遵循系统“减少动画”设置。
+- `publish-setup.ps1` 默认不覆盖可能正在运行的 `release/drcom4scutGUI.exe`；新产物为 `release/drcom4scutGUI-0.3.10.exe`。
+- 发布 GUI 5.31 MiB（旧构建 22.98 MiB），便携 ZIP 2.58 MiB（旧 17.17 MiB），Setup 36.86 MiB（旧 54.53 MiB）。模拟 UI 冒烟 60 项、DPI/小工作区 40 项、100 次开关压力测试与 Rust 单元测试均通过。
+- 真实网络认证、真实托盘/自启、安装/卸载和物理显示器事件未在本次执行；详见 `drcom4scut-rs/NATIVE_UI_REPORT.md`。内嵌核心与 SHA-256 未改变。
+
 ## [0.3.10] - 2026-11-24（Npcap 内核 cBPF + 事件驱动读）
 
 - Windows 接收通道在 Npcap 内核安装 8 条 cBPF，只放行外层 `0x888e` 且目的 MAC 为本机的帧；禁用 NPF 回环，固定 64 KiB 内核/读缓冲与 `PacketSetMinToCopy(1)`。

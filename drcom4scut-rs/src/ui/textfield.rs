@@ -1,17 +1,28 @@
-//! Single-line native editing with an explicitly laid out non-client text viewport.
-//! The EDIT retains selection, undo, IME, scrolling and password protection.
+//! Single-line native EDIT support for the compact client.
+//!
+//! The EDIT keeps Windows-native selection, clipboard, undo, IME and password
+//! masking. This subclass only centers the text viewport, removes the themed
+//! frame, maps Enter/Tab/Escape to the compact controller window and adds
+//! Ctrl+A (select all), which a single-line Win32 EDIT lacks by default.
 
+use super::compact::{WM_APP_CONNECT, WM_APP_FIELD_CLICK, WM_APP_FOCUS_NEXT};
 use super::winutil;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const EM_SETSEL: u32 = 0x00B1;
+const VK_TAB: u32 = 9;
+const VK_RETURN: u32 = 13;
+const VK_ESCAPE: u32 = 27;
+const VK_A: u32 = 0x41;
 
-pub unsafe fn attach(hwnd: HWND) {
-    let _ = SetWindowSubclass(hwnd, Some(field_proc), 1, 0);
+pub unsafe fn attach(hwnd: HWND, role: usize) {
+    let _ = SetWindowSubclass(hwnd, Some(field_proc), 1, role);
     relayout(hwnd);
 }
 
@@ -25,11 +36,13 @@ unsafe fn relayout(hwnd: HWND) {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
+    // Never force a synchronous paint here: WM_SETFONT can arrive while the
+    // parent UI state is borrowed. Let the next message-loop paint run.
     let _ = RedrawWindow(
         Some(hwnd),
         None,
         None,
-        RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
+        RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
     );
 }
 
@@ -43,17 +56,12 @@ unsafe extern "system" fn field_proc(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    _data: usize,
+    _role: usize,
 ) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
             if let Ok(parent) = GetParent(hwnd) {
-                let _ = PostMessageW(
-                    Some(parent),
-                    super::window::WM_APP_FIELD_CLICK,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+                let _ = PostMessageW(Some(parent), WM_APP_FIELD_CLICK, WPARAM(0), LPARAM(0));
             }
         }
         WM_NCCALCSIZE => {
@@ -93,8 +101,8 @@ unsafe extern "system" fn field_proc(
             };
             let top = top.clamp(0, (height - tm.tmHeight).max(0));
             rc.top += top;
-            // Keep the remaining descent area: EDIT's own baseline padding must
-            // not clip underscores, IME underlines or selection at the bottom.
+            // Keep the descent area so underscores, selection and IME
+            // underlines are never clipped at the bottom.
             let _ = SelectObject(dc, old);
             let _ = ReleaseDC(None, dc);
             return LRESULT(0);
@@ -110,9 +118,8 @@ unsafe extern "system" fn field_proc(
             let x = origin.x - outer.left;
             let y = origin.y - outer.top;
             let _ = ExcludeClipRect(dc, x, y, x + client.right, y + client.bottom);
-            // 从父窗口 App 取缓存主题，避免每次重绘读注册表。
-            let palette = winutil::Palette::for_dark(super::window::parent_theme_dark(hwnd));
-            let brush = winutil::solid_brush(palette.control);
+            let paper = super::compact::window::parent_paper(hwnd);
+            let brush = winutil::solid_brush(paper);
             let _ = FillRect(
                 dc,
                 &RECT {
@@ -128,35 +135,50 @@ unsafe extern "system" fn field_proc(
             return LRESULT(0);
         }
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
+        WM_KEYDOWN => {
+            let parent = GetParent(hwnd).ok();
+            match wp.0 as u32 {
+                VK_RETURN => {
+                    if let Some(parent) = parent {
+                        let _ = PostMessageW(Some(parent), WM_APP_CONNECT, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(0);
+                }
+                VK_ESCAPE => {
+                    if let Some(parent) = parent {
+                        let _ = PostMessageW(Some(parent), WM_KEYDOWN, wp, lp);
+                    }
+                    return LRESULT(0);
+                }
+                VK_TAB => {
+                    if let Some(parent) = parent {
+                        let shift = GetKeyState(16) < 0;
+                        let _ = PostMessageW(
+                            Some(parent),
+                            WM_APP_FOCUS_NEXT,
+                            WPARAM(shift as usize),
+                            LPARAM(0),
+                        );
+                    }
+                    return LRESULT(0);
+                }
+                VK_A if GetKeyState(17) < 0 => {
+                    // Ctrl+A: select the entire line.
+                    let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        WM_CHAR if matches!(wp.0, 1 | 9 | 10 | 13 | 27) => return LRESULT(0),
         WM_NCDESTROY => {
-            let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(hwnd, Some(field_proc), 1);
+            let _ = RemoveWindowSubclass(hwnd, Some(field_proc), 1);
         }
         WM_SETFONT | EM_SETPASSWORDCHAR => {
             let result = DefSubclassProc(hwnd, msg, wp, lp);
             relayout(hwnd);
             return result;
         }
-        WM_KEYDOWN if wp.0 == 13 || wp.0 == 27 || wp.0 == 9 => {
-            if let Ok(parent) = GetParent(hwnd) {
-                if wp.0 == 13 {
-                    let _ = PostMessageW(
-                        Some(parent),
-                        super::window::WM_APP_CONNECT,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                } else if wp.0 == 27 {
-                    let _ = PostMessageW(Some(parent), WM_KEYDOWN, wp, lp);
-                } else {
-                    let shift = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16) < 0;
-                    if let Ok(next) = GetNextDlgTabItem(parent, Some(hwnd), shift) {
-                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(next));
-                    }
-                }
-            }
-            return LRESULT(0);
-        }
-        WM_CHAR if matches!(wp.0, 9 | 10 | 13 | 27) => return LRESULT(0),
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wp, lp)
@@ -165,6 +187,7 @@ unsafe extern "system" fn field_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn glyph_ink_is_centered_for_digits_and_password_masks() {
         for (height, ascent, origin, ink) in [
@@ -216,7 +239,7 @@ mod tests {
                 .unwrap();
                 let font = winutil::create_font(14, dpi, false);
                 let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
-                attach(edit);
+                attach(edit, 0);
                 let text = winutil::wide("_Ag09_中文");
                 SetWindowTextW(edit, PCWSTR(text.as_ptr())).unwrap();
                 let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(1)), Some(LPARAM(4))); // EM_SETSEL
@@ -234,8 +257,6 @@ mod tests {
                 let mut actual = [0u16; 64];
                 let count = GetWindowTextW(edit, &mut actual) as usize;
                 assert_eq!(&actual[..count], &text[..text.len() - 1]);
-                // Exercise the actual native paint path, including the glyph
-                // below the baseline that a too-short EDIT viewport clips.
                 let _ = SendMessageW(edit, EM_SETPASSWORDCHAR, Some(WPARAM(0)), None);
                 SetWindowTextW(edit, w!("_")).unwrap();
                 let bmp = winutil::rasterize_svg(br##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100"><rect width="300" height="100" fill="#fff"/></svg>"##, 300).unwrap();
@@ -249,9 +270,6 @@ mod tests {
                 );
                 let _ = GdiFlush();
                 let pixels = std::slice::from_raw_parts(bmp.bits, 300 * 100 * 4);
-                // A thin underline can be entirely antialiased (Noto at 125%
-                // has no channel below 100). Measure visible ink, not a
-                // particular font's fully dark pixel coverage.
                 let ink_pixels = pixels
                     .chunks_exact(4)
                     .filter(|p| p[..3].iter().map(|c| 255u16 - *c as u16).sum::<u16>() >= 96)
@@ -284,8 +302,11 @@ mod tests {
                     let _ = ClientToScreen(edit, &mut client_origin);
                     let offset = client_origin.y - outer.top;
                     let center2 = ys.iter().min().unwrap() + ys.iter().max().unwrap() + 2 * offset;
-                    assert!((center2 - (outer.bottom - outer.top - 1)).abs() <= 2,
-                        "native rendered ink must be centered at {dpi} DPI (mask {mask}, center2 {center2}, height {})", outer.bottom - outer.top);
+                    assert!(
+                        (center2 - (outer.bottom - outer.top - 1)).abs() <= 2,
+                        "native rendered ink must be centered at {dpi} DPI (mask {mask}, center2 {center2}, height {})",
+                        outer.bottom - outer.top
+                    );
                 }
                 let _ = SelectObject(dc, previous);
                 let _ = DeleteDC(dc);

@@ -1,0 +1,8 @@
+﻿exe=target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe
+cycles=100 failures=0
+close_to_tray_ms min=4.29 median=19.46 mean=17.62 p95=25.90 max=33.06
+reopen_ms min=34.88 median=39.70 mean=39.63 p95=43.32 max=50.60
+snapshot[ui-open-before-cycles] ws=16748544 private_bytes=3887104 private_ws=3067904 gdi=43 user=18 handles=141 threads=4
+snapshot[ui-open-after-100-cycles] ws=17326080 private_bytes=4374528 private_ws=3567616 gdi=43 user=19 handles=141 threads=4
+snapshot[controller-only-after-cycles] ws=16093184 private_bytes=3137536 private_ws=2334720 gdi=12 user=14 handles=140 threads=4
+gdi_closed first=12 last=12; handles_closed first=140 last=140; user_closed first=14 last=14
