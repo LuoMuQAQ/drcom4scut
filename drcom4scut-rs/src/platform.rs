@@ -12,11 +12,14 @@
 //!   判定归属，顺带覆盖了 .NET 版 AbandonedMutexException 重试想处理的「上次实例崩溃」场景；
 //! - Npcap 检测按任务契约区分 Missing / FoundButNotX64（.NET 版只返回布尔的 IsInstalled）。
 
+use std::cell::RefCell;
 use std::io::Read;
+use std::thread::JoinHandle;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -29,7 +32,7 @@ use windows::Win32::System::Registry::{
     KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_SAM_FLAGS,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexExW, OpenEventW, ReleaseMutex, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexExW, OpenEventW, ReleaseMutex, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     CREATE_MUTEX_INITIAL_OWNER, CREATE_NO_WINDOW, EVENT_MODIFY_STATE, MUTEX_ALL_ACCESS,
 };
 
@@ -99,6 +102,8 @@ pub struct Guard {
     mutex: HANDLE,
     event: HANDLE,
     exit_event: HANDLE,
+    stop: HANDLE,
+    workers: RefCell<Vec<JoinHandle<()>>>,
 }
 
 /// 获取单实例锁并创建唤起事件。
@@ -136,69 +141,53 @@ pub fn acquire(name: &str) -> Result<Guard, AlreadyRunning> {
     // 事件必须与互斥体不同名：同名时 CreateEventW 失败并返回 ERROR_INVALID_HANDLE (0x80070006)。
     // 对齐 .NET：Mutex `Local\Drcom4scutFluentGui`，Event `Local\Drcom4scutFluentGui-Show`。
     let event_wide = HSTRING::from(wake_event_name(name));
-    // SAFETY: sa 与 wide 均为本函数合法栈变量，调用期间有效；CREATE_MUTEX_INITIAL_OWNER
-    // 使「创建即持有」，规避 CreateMutexW 后再请求所有权的竞态（SDK 推荐）。
-    let mutex = unsafe {
-        CreateMutexExW(
-            Some(&sa),
-            &mutex_wide,
-            CREATE_MUTEX_INITIAL_OWNER,
-            MUTEX_ALL_ACCESS.0,
-        )
-    }
-    .map_err(AlreadyRunning::Win32)?;
-
-    // windows 0.61 的包装函数会丢弃 ERROR_ALREADY_EXISTS，改用「立即等待」判定归属：
-    // - 拿到（WAIT_OBJECT_0，或接管被遗弃的锁 WAIT_ABANDONED，对应 .NET 版
-    //   AbandonedMutexException 重试语义）=> 本实例是首个实例；
-    // - 超时（WAIT_TIMEOUT）=> 已有实例持有锁。
-    // SAFETY: mutex 是上方刚创建的合法句柄。
-    let wait = unsafe { WaitForSingleObject(mutex, 0) };
-    if wait == WAIT_TIMEOUT {
-        // SAFETY: mutex 是上方刚创建的合法句柄，用完即关。
-        unsafe {
-            let _ = CloseHandle(mutex);
-        }
-        return Err(AlreadyRunning::InstanceRunning);
-    }
-    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-        // SAFETY: mutex 是上方刚创建的合法句柄，用完即关。
-        unsafe {
-            let _ = CloseHandle(mutex);
-        }
-        return Err(AlreadyRunning::Win32(windows::core::Error::from_win32()));
-    }
-
-    // 具名自动复位事件：二次启动通过它唤起主窗口（.NET `App.xaml.cs:22`，AutoReset）。
-    // SAFETY: sa 与 event_wide 均在调用期间有效。
-    let event = match unsafe { CreateEventW(Some(&sa), false, false, &event_wide) } {
-        Ok(handle) => handle,
+    // Publish the wake event before another process can observe the held mutex.
+    let event = unsafe { CreateEventW(Some(&sa), false, false, &event_wide) }
+        .map_err(AlreadyRunning::Win32)?;
+    let mutex = match unsafe {
+        CreateMutexExW(Some(&sa), &mutex_wide, CREATE_MUTEX_INITIAL_OWNER, MUTEX_ALL_ACCESS.0)
+    } {
+        Ok(mutex) => mutex,
         Err(e) => {
-            // SAFETY: mutex 是上方刚创建的合法句柄，失败路径需回收。
-            unsafe {
-                let _ = CloseHandle(mutex);
-            }
+            unsafe { let _ = CloseHandle(event); }
             return Err(AlreadyRunning::Win32(e));
         }
     };
 
-    let exit_wide = HSTRING::from(EXIT_EVENT_NAME);
+    // The binding drops ERROR_ALREADY_EXISTS, so distinguish ownership with a zero-time wait.
+    let wait = unsafe { WaitForSingleObject(mutex, 0) };
+    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+        let error = if wait == WAIT_TIMEOUT { AlreadyRunning::InstanceRunning }
+            else { AlreadyRunning::Win32(windows::core::Error::from_win32()) };
+        unsafe { let _ = CloseHandle(mutex); let _ = CloseHandle(event); }
+        return Err(error);
+    }
+
+    let exit_wide = HSTRING::from(if name == MUTEX_NAME { EXIT_EVENT_NAME.to_owned() } else { format!("{name}-Exit") });
     let exit_event = match unsafe { CreateEventW(Some(&sa), false, false, &exit_wide) } {
         Ok(handle) => handle,
         Err(e) => {
             unsafe {
+                while ReleaseMutex(mutex).is_ok() {}
                 let _ = CloseHandle(event);
                 let _ = CloseHandle(mutex);
             }
             return Err(AlreadyRunning::Win32(e));
         }
     };
-
-    Ok(Guard {
-        mutex,
-        event,
-        exit_event,
-    })
+    let stop = match unsafe { CreateEventW(None, true, false, None) } {
+        Ok(handle) => handle,
+        Err(e) => {
+            unsafe {
+                while ReleaseMutex(mutex).is_ok() {}
+                let _ = CloseHandle(exit_event);
+                let _ = CloseHandle(event);
+                let _ = CloseHandle(mutex);
+            }
+            return Err(AlreadyRunning::Win32(e));
+        }
+    };
+    Ok(Guard { mutex, event, exit_event, stop, workers: RefCell::new(Vec::new()) })
 }
 
 impl Guard {
@@ -218,53 +207,27 @@ impl Guard {
         }
     }
 
-    /// 在后台线程等待唤起事件，每次触发调用一次回调（对齐 .NET `App.xaml.cs:27-43`
-    /// 的 ShowEvent 等待线程，IsBackground 等价于 detached 线程）。
-    ///
-    /// [`Guard`] 释放后事件句柄关闭，等待返回失败，线程随即退出。
-    pub fn on_wake<F>(&self, callback: F)
-    where
-        F: FnMut() + Send + 'static,
-    {
-        // HANDLE 含裸指针（!Send），跨线程只传地址数值。
-        let event_addr = self.event.0 as usize;
-        std::thread::spawn(move || {
-            let mut callback = callback;
-            // SAFETY: 事件句柄由 Guard 持有，Guard 释放前始终有效；
-            // Guard 释放后 WaitForSingleObject 返回失败，循环退出，不再触碰句柄。
-            let event = HANDLE(event_addr as *mut core::ffi::c_void);
-            loop {
-                // SAFETY: event 在 Guard 存活期间是有效句柄。
-                let wait = unsafe { WaitForSingleObject(event, u32::MAX) }; // INFINITE = 0xFFFFFFFF
-                if wait.0 == 0 {
-                    // WAIT_OBJECT_0
-                    callback();
-                } else {
-                    // WAIT_FAILED：句柄已被关闭（应用退出），结束线程。
-                    break;
-                }
-            }
-        });
+    /// 在后台线程等待二次启动的唤起事件。
+    pub fn on_wake(&self, callback: impl FnMut() + Send + 'static) {
+        self.watch(self.event, callback);
     }
 
-    /// 等待卸载/安装器发出的退出事件，触发完整退出。
-    pub fn on_exit<F>(&self, callback: F)
-    where
-        F: FnMut() + Send + 'static,
-    {
-        let event_addr = self.exit_event.0 as usize;
-        std::thread::spawn(move || {
-            let mut callback = callback;
-            let event = HANDLE(event_addr as *mut core::ffi::c_void);
-            loop {
-                let wait = unsafe { WaitForSingleObject(event, u32::MAX) };
-                if wait.0 == 0 {
-                    callback();
-                } else {
-                    break;
-                }
+    /// 等待安装器/卸载器请求完整退出。
+    pub fn on_exit(&self, callback: impl FnMut() + Send + 'static) {
+        self.watch(self.exit_event, callback);
+    }
+
+    fn watch(&self, event: HANDLE, mut callback: impl FnMut() + Send + 'static) {
+        let stop = self.stop.0 as usize;
+        let event = event.0 as usize;
+        let worker = std::thread::spawn(move || {
+            let handles = [HANDLE(stop as *mut _), HANDLE(event as *mut _)];
+            // Guard signals stop and joins before closing either handle.
+            while unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) }.0 == WAIT_OBJECT_0.0 + 1 {
+                callback();
             }
         });
+        self.workers.borrow_mut().push(worker);
     }
 }
 
@@ -275,7 +238,11 @@ pub fn signal_exit() -> bool {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        // SAFETY: 两个句柄都由 acquire 创建且仅在本结构内使用。
+        unsafe { let _ = SetEvent(self.stop); }
+        for worker in self.workers.get_mut().drain(..) {
+            let _ = worker.join();
+        }
+        // SAFETY: 等待线程均已退出，此时才可关闭事件句柄。
         // 互斥锁可能被本线程以更高计数持有（CREATE_MUTEX_INITIAL_OWNER + 立即等待
         // 各计一次），循环释放直到非持有为止。
         unsafe {
@@ -283,6 +250,7 @@ impl Drop for Guard {
             let _ = CloseHandle(self.mutex);
             let _ = CloseHandle(self.event);
             let _ = CloseHandle(self.exit_event);
+            let _ = CloseHandle(self.stop);
         }
     }
 }
@@ -363,6 +331,27 @@ fn task_missing_text(output: &str) -> bool {
         || output.contains("找不到")
 }
 
+// Redirected schtasks output can be UTF-8 or use the system OEM code page
+// (e.g. 936). Decode before matching localized diagnostics or task paths.
+fn decode_task_bytes(bytes: &[u8], code_page: u32) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.trim_start_matches('\u{feff}').to_owned();
+    }
+    let mut wide = vec![0u16; bytes.len()];
+    let n = unsafe {
+        MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide))
+    };
+    if n > 0 {
+        String::from_utf16_lossy(&wide[..n as usize])
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+pub(crate) fn decode_task_output(bytes: &[u8]) -> String {
+    decode_task_bytes(bytes, CP_OEMCP)
+}
+
 /// 运行 schtasks.exe 并等待退出。CREATE_NO_WINDOW 避免闪黑框（对齐 .NET CreateNoWindow）。
 fn run_schtasks(args: &[String], timeout: Duration) -> Result<SchtasksResult, String> {
     use std::os::windows::process::CommandExt;
@@ -408,11 +397,10 @@ fn run_schtasks(args: &[String], timeout: Duration) -> Result<SchtasksResult, St
     if let Some(mut pipe) = child.stderr.take() {
         let _ = pipe.read_to_end(&mut stderr_raw);
     }
-    // schtasks 在中文系统输出 GBK 文本，按 UTF-8 宽松解码，仅用于错误展示与关键字判断。
     Ok(SchtasksResult {
         code: status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&stdout_raw).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_raw).into_owned(),
+        stdout: decode_task_output(&stdout_raw),
+        stderr: decode_task_output(&stderr_raw),
     })
 }
 
@@ -435,9 +423,6 @@ pub fn install(exe_path: &str) -> Result<(), String> {
 
 /// 删除开机启动计划任务；任务不存在视为成功。
 pub fn remove() -> Result<(), String> {
-    if !is_installed() {
-        return Ok(());
-    }
     let args: Vec<String> = ["/Delete", "/TN", TASK_NAME, "/F"]
         .iter()
         .map(|s| s.to_string())
@@ -621,6 +606,21 @@ mod tests {
     }
 
     #[test]
+    fn task_output_decodes_gbk_and_utf8_before_classifying_failures() {
+        let missing = b"\xb4\xed\xce\xf3: \xcf\xb5\xcd\xb3\xd5\xd2\xb2\xbb\xb5\xbd\xd6\xb8\xb6\xa8\xb5\xc4\xce\xc4\xbc\xfe\xa1\xa3";
+        let denied = b"\xb4\xed\xce\xf3: \xbe\xdc\xbe\xf8\xb7\xc3\xce\xca\xa1\xa3";
+        let text = decode_task_bytes(missing, 936);
+        assert_eq!(text, "错误: 系统找不到指定的文件。");
+        assert!(task_missing_text(&text));
+        assert_eq!(decode_task_bytes(text.as_bytes(), 936), text);
+        let text = decode_task_bytes(denied, 936);
+        assert_eq!(text, "错误: 拒绝访问。");
+        assert!(!task_missing_text(&text));
+        assert!(!task_missing_text(&decode_task_bytes(b"\xff", 936)));
+        assert_eq!(decode_task_output(b""), "");
+    }
+
+    #[test]
     fn task_missing_detection_covers_locales() {
         assert!(task_missing_text(
             "ERROR: The specified task name \"x\" does not exist in the system."
@@ -692,6 +692,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "deletes the production Run value; run only in a disposable Windows VM"]
     fn remove_legacy_run_value_smoke() {
         // 幂等清理：值本就可能不存在，不 panic 即可。
         remove_legacy_run_value();

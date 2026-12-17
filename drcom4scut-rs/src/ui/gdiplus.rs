@@ -1,10 +1,8 @@
 //! Minimal GDI+ FFI used for anti-aliased native drawing.
 //!
-//! `gdiplus.dll` ships with every Windows version since XP. Initialization is
-//! lazy (only when a `Gfx` or `Canvas` actually draws), so background-only
-//! processes such as a silent autostart never load GDI+. The last live session
-//! calls `GdiplusShutdown`, releasing GDI+ and its GDI objects when the window
-//! closes; a later window open transparently starts a fresh session.
+//! `gdiplus.dll` is a normal PE import. The drawing session (including the
+//! GDI+ worker) is lazy: it starts on first use and shuts down after the last
+//! live guard drops. A background-only controller does not start a session.
 
 use std::sync::Mutex;
 
@@ -30,18 +28,12 @@ struct GdiplusStartupInput {
     suppress_external_codecs: i32,
 }
 
-#[repr(C)]
-struct GdiplusStartupOutput {
-    notification_hook: *const core::ffi::c_void,
-    notification_unhook: *const core::ffi::c_void,
-}
-
 #[link(name = "gdiplus")]
 extern "system" {
     fn GdiplusStartup(
         token: *mut usize,
         input: *const GdiplusStartupInput,
-        output: *mut GdiplusStartupOutput,
+        output: *mut core::ffi::c_void,
     ) -> GpStatus;
     fn GdiplusShutdown(token: usize);
     fn GdipCreateFromHDC(hdc: HDC, graphics: *mut GpGraphics) -> GpStatus;
@@ -90,9 +82,9 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// Keeps one GDI+ session alive while the guard exists. The UI's `Gfx` holds
 /// one guard for the lifetime of the visible window; each `Canvas` also holds
 /// one so short-lived callers (installer rounded rectangles, tests) are safe.
-/// The final release calls `GdiplusShutdown` outside the lock.
+/// Serialize the last shutdown with acquisition of the next session.
 pub struct SessionGuard {
-    active: bool,
+    _private: (),
 }
 
 impl SessionGuard {
@@ -103,22 +95,19 @@ impl SessionGuard {
         };
         if let Some(session) = state.as_mut() {
             session.users += 1;
-            return Some(Self { active: true });
+            return Some(Self { _private: () });
         }
         let token = unsafe {
             let mut token = 0usize;
             let input = GdiplusStartupInput {
                 version: 1,
                 debug_event_callback: std::ptr::null(),
-                // No GDI+ background thread while the UI is idle.
-                suppress_background_thread: 1,
+                // Let GDI+ handle notifications even for offscreen callers
+                // without a message loop and windows created mid-loop.
+                suppress_background_thread: 0,
                 suppress_external_codecs: 1,
             };
-            let mut output = GdiplusStartupOutput {
-                notification_hook: std::ptr::null(),
-                notification_unhook: std::ptr::null(),
-            };
-            if GdiplusStartup(&mut token, &input, &mut output) == STATUS_OK && token != 0 {
+            if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == STATUS_OK && token != 0 {
                 token
             } else {
                 0
@@ -128,37 +117,27 @@ impl SessionGuard {
             return None;
         }
         *state = Some(Session { token, users: 1 });
-        Some(Self { active: true })
+        Some(Self { _private: () })
     }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         let mut state = match SESSION.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let mut shutdown = None;
         if let Some(session) = state.as_mut() {
-            if session.users > 1 {
-                session.users -= 1;
-            } else {
-                shutdown = Some(session.token);
+            session.users -= 1;
+            if session.users == 0 {
+                unsafe { GdiplusShutdown(session.token) };
                 *state = None;
             }
-        }
-        drop(state);
-        if let Some(token) = shutdown {
-            unsafe { GdiplusShutdown(token) };
         }
     }
 }
 
 /// Starts and immediately releases a GDI+ session to probe availability.
-/// Does not leave GDI+ initialized or loaded for an idle process.
 pub fn available() -> bool {
     SessionGuard::acquire().is_some()
 }
@@ -404,6 +383,28 @@ pub fn fill_round(
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::*;
+
+    #[test]
+    fn concurrent_sessions_can_draw_across_last_release() {
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| unsafe {
+                    let dc = CreateCompatibleDC(None);
+                    assert!(!dc.0.is_null());
+                    for _ in 0..24 {
+                        let guard = SessionGuard::acquire().unwrap();
+                        let mut canvas = Canvas::new(dc).unwrap();
+                        drop(guard);
+                        std::thread::yield_now();
+                        assert!(canvas.clear(COLORREF(0)));
+                        drop(canvas);
+                    }
+                    let _ = DeleteDC(dc);
+                });
+            }
+        });
+        assert!(available());
+    }
 
     #[test]
     fn rounded_corners_are_antialiased() {

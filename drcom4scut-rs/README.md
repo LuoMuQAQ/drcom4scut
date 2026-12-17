@@ -1,12 +1,12 @@
-# drcom4scut Windows GUI 0.3.10
+# drcom4scut Windows GUI 0.3.11
 
 基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 原生图形客户端，使用 Rust / Win32 编写。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
 
 ## 下载和安装
 
-前往 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest)，下载 **drcom4scut-Setup-0.3.10.exe** 安装版。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
+前往 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest)，下载 **drcom4scut-Setup-0.3.11.exe** 安装版。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
 
-也提供 **drcom4scut-Portable-0.3.10-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+也提供 **drcom4scut-Portable-0.3.11-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -15,7 +15,7 @@
 在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\drcom4scut-Setup-0.3.10.exe `
+$p = Start-Process -FilePath .\drcom4scut-Setup-0.3.11.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -42,11 +42,12 @@ Get-Content .\install-result.json
 - 按确认稿重绘的原生 Win32 中文界面：固定 352 × 392 DIP，保留原版 logo；主窗口使用 Microsoft YaHei UI / Segoe UI 系统字体，安装器和卸载器单独内嵌 Noto Sans SC。
 - 隐藏控制器与按需主窗口分离：静默自启只运行后台控制器；关闭到托盘会销毁主窗口及字体、DIB、SVG 缓存和 GDI+ 会话，认证继续，重新打开时重建并恢复状态。
 - 事件驱动绘制，无空闲动画或持续渲染；只有连接中运行轻量 spinner 定时器，并尊重系统“减少动画”设置。
-- 仅账号、密码输入框显示蓝色焦点框，点击空白处取消；连接按钮和输入框统一 12 DIP 圆角。
+- 账号、密码和网卡输入区域沿用同一套焦点样式，输入框与连接按钮采用 8 DIP 圆角。
 - EAP/UDP 主循环在空闲时阻塞等待事件，收到报文或通知即唤醒；保留现有处理优先级和 10 ms 的工作线程检查兜底。
 - Windows 接收通道在 Npcap 内核安装外层 EAPOL/目的 MAC cBPF，并等待驱动读事件；无报文时不再执行空读。驱动拒绝 cBPF、缺少读事件或 -1 超时不可用时自动回退到 250 ms 直接读，应用层仍保留外层 0x888e 过滤。
 - UDP 每代独立接收认证通知，失效状态清除成功缓存，修复重连消息竞争。
-- 偏好开关使用轻量局部动画并遵循系统减少动画设置；网卡选择使用系统原生弹出菜单；静态界面只重建脏帧，不进行持续合成。
+- 偏好开关独立计时、局部重绘，遵循系统减少动画设置。偏好写入和开机启动项更新在后台串行处理。
+- 网卡下拉列表在固定窗口内显示，先使用缓存，再异步刷新。支持滚轮、上下方向键、Home、End 和翻页键，按 Enter 选择、Esc 取消。
 - 运行时切换分辨率、系统缩放或显示器时，窗口、字体、输入框、图标和点击区域同步适配；小工作区整体缩放，恢复后回到正常尺寸。
 - 首次打开、托盘打开和恢复窗口时，先完成布局、主界面及原生子控件绘制，再统一显示，避免组件逐步出现。
 - 客户端默认申请管理员权限，可配置以最高权限运行的登录自启计划任务；自启时静默后台运行，任务栏尚未就绪时持续重试托盘，不弹出主窗口或启动提示。双击托盘或手动打开程序后显示窗口。
@@ -63,11 +64,11 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI / 安装包的公开版本号从 **0.3.1** 开始，与上游最新 Release 编号对齐；本次本地构建保持 **0.3.10**，与上游 `v0.3.1` 标记区分。本次构建尚未发布。
+Windows GUI、安装包和便携版的版本号为 **0.3.11**，源码标签为 [windows-v0.3.11](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.11)。
 
 内嵌认证核心基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），在上游之外加入环境变量凭据、移除密码日志，以及 GUI 退出时发送 EAPOL-Logoff 并随 GUI 结束。核心保持真实版本号，与 GUI 的发行版本独立；见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`。
 
-已发布的 [windows-v0.3.10](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.10) 标记早于本次原生 UI 重构；原 `windows-v0.3.9` 与 `windows-v0.3.9-appfilter` 标签保持不变。请勿把本次本地构建当作已发布的 `windows-v0.3.10` 产物。
+界面验证、资源测量和开关窗口压力测试见[原生界面测试报告](NATIVE_UI_REPORT.md)。
 
 ## 构建
 

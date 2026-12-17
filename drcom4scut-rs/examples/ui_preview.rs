@@ -9,6 +9,7 @@
 //!   --preview-dpi=96..288
 //!   --preview-silent        (start controller with no visible window)
 //!   --preview-no-tray       (simulate tray registration failure)
+//!   --preview-slow-adapters (append synthetic adapters after 350 ms)
 
 fn main() {
     if !std::env::args().any(|arg| arg == "--ui-preview") {

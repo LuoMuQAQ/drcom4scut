@@ -1,0 +1,41 @@
+PASS  DPI 96 (100%): layout rebuilt and native EDIT content preserved
+PASS  DPI 96: window is 352x392 (expected 352x392)
+PASS  DPI 96: both native EDIT children still exist
+PASS  captured dpi-96.png (352x392)
+PASS  DPI 120 (125%): layout rebuilt and native EDIT content preserved
+PASS  DPI 120: window is 440x490 (expected 440x490)
+PASS  DPI 120: both native EDIT children still exist
+PASS  captured dpi-120.png (440x490)
+PASS  DPI 144 (150%): layout rebuilt and native EDIT content preserved
+PASS  DPI 144: window is 528x588 (expected 528x588)
+PASS  DPI 144: both native EDIT children still exist
+PASS  captured dpi-144.png (528x588)
+PASS  DPI 168 (175%): layout rebuilt and native EDIT content preserved
+PASS  DPI 168: window is 616x686 (expected 616x686)
+PASS  DPI 168: both native EDIT children still exist
+PASS  captured dpi-168.png (616x686)
+PASS  DPI 192 (200%): layout rebuilt and native EDIT content preserved
+PASS  DPI 192: window is 704x784 (expected 704x784)
+PASS  DPI 192: both native EDIT children still exist
+PASS  captured dpi-192.png (704x784)
+PASS  DPI 216 (225%): layout rebuilt and native EDIT content preserved
+PASS  DPI 216: window is 792x882 (expected 792x882)
+PASS  DPI 216: both native EDIT children still exist
+PASS  captured dpi-216.png (792x882)
+PASS  DPI 240 (250%): layout rebuilt and native EDIT content preserved
+PASS  DPI 240: window is 880x980 (expected 880x980)
+PASS  DPI 240: both native EDIT children still exist
+PASS  captured dpi-240.png (880x980)
+PASS  DPI 264 (275%): layout rebuilt and native EDIT content preserved
+PASS  DPI 264: window is 968x1078 (expected 968x1078)
+PASS  DPI 264: both native EDIT children still exist
+PASS  captured dpi-264.png (968x1078)
+PASS  DPI 288 (300%): layout rebuilt and native EDIT content preserved
+PASS  DPI 288: window is 1056x1176 (expected 1056x1176)
+PASS  DPI 288: both native EDIT children still exist
+PASS  captured dpi-288.png (1056x1176)
+PASS  small 400x380 work area clamps effective DPI from 144 to 93
+PASS  small work area window fits at 341x380
+PASS  scaled window fits inside the simulated small work area
+PASS  captured small-work-400x380.png (341x380)
+DPI PASSED: 40 assertions

@@ -1,0 +1,4 @@
+﻿"State","WorkingSetBytes","PrivateBytes","PrivateWorkingSetBytes","PeakWorkingSetBytes","GdiObjects","UserObjects","Handles","Threads"
+"silent-controller-only","9687040","1593344","1130496","9687040","0","3","114","4"
+"light-window-open","16818176","3932160","3026944","16932864","43","21","146","5"
+"controller-only-after-close","15642624","2658304","1773568","16932864","12","14","140","4"

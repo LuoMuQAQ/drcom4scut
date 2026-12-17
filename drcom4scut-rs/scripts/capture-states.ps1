@@ -10,8 +10,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Exe)) {
-    $releasePreview = Join-Path $root "target\release\examples\ui_preview.exe"
-    $Exe = if (Test-Path -LiteralPath $releasePreview) { $releasePreview } else { Join-Path $root "target\debug\examples\ui_preview.exe" }
+    $Exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe"
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $root "screens\states" }
 $Exe = [System.IO.Path]::GetFullPath($Exe)

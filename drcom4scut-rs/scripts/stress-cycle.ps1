@@ -32,7 +32,8 @@ public static class NativeStress {
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll")] public static extern bool GetProcessHandleCount(IntPtr h, out uint count);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetProcessHandleCount(IntPtr h, out uint count);
     [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr h, uint flags);
     [DllImport("psapi.dll", SetLastError = true)] public static extern bool GetProcessMemoryInfo(IntPtr h, ref PROCESS_MEMORY_COUNTERS mc, uint cb);
 
@@ -43,9 +44,14 @@ public static class NativeStress {
         public UIntPtr QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
         public UIntPtr QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
         public UIntPtr PagefileUsage, PeakPagefileUsage;
+        // PROCESS_MEMORY_COUNTERS_EX2, available on recent Windows 10/11.
+        public UIntPtr PrivateUsage, PrivateWorkingSetSize;
+        public ulong SharedCommitUsage;
     }
     public class ProcMetrics {
         public ulong WorkingSet, PeakWorkingSet, PrivateBytes;
+        public ulong? PrivateWorkingSet;
+        public long Cpu100ns;
         public uint Gdi, User, Handles;
     }
     public static string ClassOf(IntPtr hwnd) {
@@ -72,15 +78,24 @@ public static class NativeStress {
         try {
             var mc = new PROCESS_MEMORY_COUNTERS();
             mc.cb = (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS));
-            if (!GetProcessMemoryInfo(h, ref mc, mc.cb)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            bool ex2 = GetProcessMemoryInfo(h, ref mc, mc.cb);
+            if (!ex2) {
+                mc.cb = (uint)Marshal.OffsetOf(typeof(PROCESS_MEMORY_COUNTERS), "PrivateUsage").ToInt32();
+                if (!GetProcessMemoryInfo(h, ref mc, mc.cb)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
             var m = new ProcMetrics();
+            if (ex2 && mc.cb == (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS)))
+                m.PrivateWorkingSet = mc.PrivateWorkingSetSize.ToUInt64();
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(h, out created, out exited, out kernel, out user)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            m.Cpu100ns = kernel + user;
             m.WorkingSet = (ulong)mc.WorkingSetSize.ToUInt64();
             m.PeakWorkingSet = (ulong)mc.PeakWorkingSetSize.ToUInt64();
             m.PrivateBytes = (ulong)mc.PagefileUsage.ToUInt64();
             m.Gdi = GetGuiResources(h, 0);
             m.User = GetGuiResources(h, 1);
             uint handles;
-            GetProcessHandleCount(h, out handles);
+            if (!GetProcessHandleCount(h, out handles)) throw new Win32Exception(Marshal.GetLastWin32Error());
             m.Handles = handles;
             return m;
         } finally { CloseHandle(h); }
@@ -90,7 +105,7 @@ public static class NativeStress {
 [NativeStress]::SetProcessDPIAware() | Out-Null
 
 $root = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = Join-Path $root "target\debug\examples\ui_preview.exe" }
+if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe" }
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $root "screens\perf" }
 $Exe = [System.IO.Path]::GetFullPath($Exe)
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
@@ -137,7 +152,8 @@ function Get-PrivateWorkingSet([int]$ProcessId) {
 }
 function Get-Snapshot([int]$ProcessId, [string]$Label) {
     $m = [NativeStress]::ReadMetrics($ProcessId)
-    $pws = Get-PrivateWorkingSet $ProcessId
+    $pws = $m.PrivateWorkingSet
+    if ($null -eq $pws) { $pws = Get-PrivateWorkingSet $ProcessId }
     return [PSCustomObject]@{
         Label = $Label
         WorkingSet = [int64]$m.WorkingSet
@@ -148,6 +164,8 @@ function Get-Snapshot([int]$ProcessId, [string]$Label) {
         User = [int]$m.User
         Handles = [int]$m.Handles
         Threads = (Get-ThreadCount $ProcessId)
+        Cpu100ns = $m.Cpu100ns
+        MainWindows = [NativeStress]::TopLevel([uint32]$ProcessId, 'DrcomNativeMainWnd', $false).Length
     }
 }
 function Save-Shot([IntPtr]$Hwnd, [string]$Name) {
@@ -238,12 +256,16 @@ try {
             open_ms = [math]::Round($openMs, 3)
             ws_open_bytes = [int64]$opened.WorkingSet
             private_open_bytes = [int64]$opened.PrivateBytes
+            private_ws_open_bytes = $opened.PrivateWorkingSet
+            cpu_open_100ns = $opened.Cpu100ns
             gdi_open = [int]$opened.Gdi
             user_open = [int]$opened.User
             handles_open = [int]$opened.Handles
             threads_open = $openedThreads
             ws_closed_bytes = [int64]$closed.WorkingSet
             private_closed_bytes = [int64]$closed.PrivateBytes
+            private_ws_closed_bytes = $closed.PrivateWorkingSet
+            cpu_closed_100ns = $closed.Cpu100ns
             gdi_closed = [int]$closed.Gdi
             user_closed = [int]$closed.User
             handles_closed = [int]$closed.Handles
@@ -260,8 +282,8 @@ try {
     if (![NativeStress]::IsWindow($ui)) { throw "final reopened window is not alive" }
     $state = Query-State $ui
     if ($state -notmatch "link=Offline;page=0;.*toggles=0101;.*ulen=12;plen=8") { throw "post-stress state mismatch: $state" }
-    $snapshots.Add((Get-Snapshot $procId "ui-open-after-100-cycles"))
-    Save-Shot $ui "cycle-100-open.png"
+    $snapshots.Add((Get-Snapshot $procId "ui-open-after-$Cycles-cycles"))
+    Save-Shot $ui ('cycle-{0:D3}-open.png' -f $Cycles)
 
     # Close one last time and inspect the controller-only footprint.
     Post-Msg $ui $WM_CLOSE 0
@@ -283,7 +305,7 @@ try {
     $firstClosed = $rows[0]
     $lastClosed = $rows[$rows.Count - 1]
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add(("exe=" + $Exe))
+    $lines.Add(("exe=" + [IO.Path]::GetFileName($Exe)))
     $lines.Add(("cycles={0} failures={1}" -f $Cycles, $failures))
     $lines.Add(("close_to_tray_ms min={0:F2} median={1:F2} mean={2:F2} p95={3:F2} max={4:F2}" -f $cs.Min, $cs.Median, $cs.Mean, $cs.P95, $cs.Max))
     $lines.Add(("reopen_ms min={0:F2} median={1:F2} mean={2:F2} p95={3:F2} max={4:F2}" -f $os.Min, $os.Median, $os.Mean, $os.P95, $os.Max))
@@ -292,6 +314,11 @@ try {
         $lines.Add(("snapshot[{0}] ws={1} private_bytes={2} private_ws={3} gdi={4} user={5} handles={6} threads={7}" -f $s.Label, $s.WorkingSet, $s.PrivateBytes, $pws, $s.Gdi, $s.User, $s.Handles, $s.Threads))
     }
     $lines.Add(("gdi_closed first={0} last={1}; handles_closed first={2} last={3}; user_closed first={4} last={5}" -f $firstClosed.gdi_closed, $lastClosed.gdi_closed, $firstClosed.handles_closed, $lastClosed.handles_closed, $firstClosed.user_closed, $lastClosed.user_closed))
+    $lines.Add(("peak_gdi_open/closed={0}/{1}; peak_user_open/closed={2}/{3}; peak_handles_open/closed={4}/{5}; total_cpu_ms={6:F1}" -f `
+        ($rows.gdi_open | Measure-Object -Maximum).Maximum, ($rows.gdi_closed | Measure-Object -Maximum).Maximum, `
+        ($rows.user_open | Measure-Object -Maximum).Maximum, ($rows.user_closed | Measure-Object -Maximum).Maximum, `
+        ($rows.handles_open | Measure-Object -Maximum).Maximum, ($rows.handles_closed | Measure-Object -Maximum).Maximum, `
+        (($snapshots[$snapshots.Count - 1].Cpu100ns - $snapshots[0].Cpu100ns) / 10000.0)))
     $lines | Set-Content -Encoding UTF8 (Join-Path $OutDir "summary.txt")
     $lines | ForEach-Object { Write-Host $_ }
     if ($failures -ne 0) { throw "stress failures: $failures" }

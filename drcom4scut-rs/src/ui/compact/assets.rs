@@ -36,6 +36,7 @@ pub enum Icon {
     Back,
     Arrow,
     Down,
+    Up,
     Tick,
     User,
     Lock,
@@ -55,6 +56,7 @@ pub fn icon_svg(icon: Icon, rgb: u32, stroke_width: f32) -> String {
         Icon::Back => r#"<path d="M20 12H4m7-7-7 7 7 7"/>"#,
         Icon::Arrow => r#"<path d="M4 12h16m-7-7 7 7-7 7"/>"#,
         Icon::Down => r#"<path d="m6 9 6 6 6-6"/>"#,
+        Icon::Up => r#"<path d="m6 15 6-6 6 6"/>"#,
         Icon::Tick => r#"<path d="m4 12 5 5L20 6"/>"#,
         Icon::User => r#"<circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 6 0 0 1 16 0v1"/>"#,
         Icon::Lock => {

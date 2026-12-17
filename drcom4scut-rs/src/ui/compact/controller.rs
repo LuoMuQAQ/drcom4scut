@@ -24,12 +24,13 @@ use crate::controller::ReconnectBackoff;
 use crate::coreproc::{self, OwnedCore};
 use crate::health::{status_view, HealthMonitor};
 use crate::logtail::LogTail;
-use crate::model::{normalize_mac, Adapter, LinkState, Settings};
+use crate::model::{Adapter, LinkState, Settings};
 use crate::platform::{self, NpcapStatus};
 use crate::{adapters, paths, settings};
 
 use super::{
-    window, PREVIEW_CMD_CLEAR_FIELDS, PREVIEW_CMD_OPEN_SETTINGS, PREVIEW_STATE_CONNECTING,
+    window, PREVIEW_BLOCK_CONNECT, PREVIEW_CMD_CLEAR_FIELDS, PREVIEW_CMD_OPEN_SETTINGS,
+    PREVIEW_RETRY_SESSION, PREVIEW_TRAY_UNAVAILABLE, PREVIEW_STATE_CONNECTING,
     PREVIEW_STATE_DEGRADED, PREVIEW_STATE_ERROR, PREVIEW_STATE_FIRST_USE, PREVIEW_STATE_OFFLINE,
     PREVIEW_STATE_ONLINE, PREVIEW_STATE_WAITING, WM_APP_CONNECT, WM_APP_DISCONNECT, WM_APP_EXIT,
     WM_APP_OPEN, WM_APP_PREVIEW, WM_APP_STATE, WM_APP_UI_PREVIEW,
@@ -41,6 +42,8 @@ const CONTROLLER_CLASS: PCWSTR = w!("DrcomNativeController");
 const TIMER_POLL: usize = 1;
 const TIMER_MS: u32 = 2000;
 const TIMER_PREVIEW: usize = 2;
+const TIMER_PREVIEW_TRAY: usize = 3;
+const TIMER_PREFERENCES: usize = 4;
 
 type Cell = RefCell<Controller>;
 type IconHandle = windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -56,6 +59,7 @@ pub(super) struct ViewModel {
     pub connect_enabled: bool,
     /// auto_login, remember_password, start_with_windows, minimize_to_tray.
     pub toggles: [bool; 4],
+    pub account: String,
     pub adapter_name: String,
     pub adapter_sel: i32,
     pub minimize_to_tray: bool,
@@ -72,11 +76,33 @@ pub(super) struct InitialFields {
     pub password: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Draft {
     pub username: String,
     pub password: String,
+    pub password_edited: bool,
 }
+
+impl Draft {
+    fn missing_field(&self) -> Option<&'static str> {
+        if self.username.trim().is_empty() {
+            Some("请填写学号")
+        } else if self.password.trim().is_empty() {
+            Some("请填写密码")
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum StartGate {
+    Ready,
+    Blocked,
+    Busy,
+}
+
+const TRAY_RECOVERY_FAILURES: u8 = 3;
 
 pub(super) struct Controller {
     preview: bool,
@@ -86,26 +112,33 @@ pub(super) struct Controller {
     preview_tray_unavailable: bool,
     preview_open_settings: bool,
     silent_start: bool,
+    initializing: bool,
+    settings_ready: bool,
     exiting: bool,
+    opening_ui: bool,
     ui: HWND,
     settings: Settings,
+    pending_save: Option<PreferenceWrite>,
+    // The EDITs own the draft. The session survives window destruction and
+    // owns the credentials used by every retry until the user cancels it.
+    session: Option<Draft>,
     adapters: Vec<Adapter>,
     adapter_sel: i32,
     link_state: LinkState,
     status_title: String,
     status_detail: String,
-    desired_running: bool,
-    manual_pause: bool,
     starting: bool,
     connect_enabled: bool,
     core_path: Option<PathBuf>,
     core: Option<OwnedCore>,
     tray: Option<Tray>,
+    tray_busy: bool,
+    recover_tray: bool,
+    tray_failures: u8,
     icon_small: IconHandle,
     backoff: ReconnectBackoff,
     health: Option<HealthMonitor>,
     log_tail: LogTail,
-    suppress_exit_failure: bool,
 }
 
 impl Controller {
@@ -118,26 +151,31 @@ impl Controller {
             preview_tray_unavailable: false,
             preview_open_settings: false,
             silent_start: false,
+            initializing: !preview,
+            settings_ready: preview,
             exiting: false,
+            opening_ui: false,
             ui: HWND(std::ptr::null_mut()),
             settings: Settings::default(),
+            pending_save: None,
+            session: None,
             adapters: Vec::new(),
             adapter_sel: 0,
             link_state: LinkState::Offline,
             status_title: "未连接".into(),
             status_detail: "未连接".into(),
-            desired_running: false,
-            manual_pause: true,
             starting: false,
-            connect_enabled: true,
+            connect_enabled: preview,
             core_path: None,
             core: None,
             tray: None,
+            tray_busy: false,
+            recover_tray: false,
+            tray_failures: 0,
             icon_small: windows::Win32::UI::WindowsAndMessaging::HICON(std::ptr::null_mut()),
             backoff: ReconnectBackoff::new(),
             health: None,
             log_tail: LogTail::default(),
-            suppress_exit_failure: false,
         };
         if preview {
             c.init_preview_options();
@@ -239,29 +277,21 @@ impl Controller {
                 self.adapter_sel = 0;
             }
             "connecting" | "busy" => {
-                self.desired_running = true;
-                self.manual_pause = false;
                 self.link_state = LinkState::Connecting;
                 self.status_title = "正在连接".into();
                 self.status_detail = "正在认证校园网".into();
             }
             "online" => {
-                self.desired_running = true;
-                self.manual_pause = false;
                 self.link_state = LinkState::Online;
                 self.status_title = "已连接".into();
                 self.status_detail = "校园网认证成功".into();
             }
             "waiting" => {
-                self.desired_running = true;
-                self.manual_pause = false;
                 self.link_state = LinkState::Waiting;
                 self.status_title = "等待网络".into();
                 self.status_detail = "网络可用后自动连接".into();
             }
             "degraded" => {
-                self.desired_running = true;
-                self.manual_pause = false;
                 self.link_state = LinkState::Degraded;
                 self.status_title = "正在恢复".into();
                 self.status_detail = "正在自动重新连接".into();
@@ -273,6 +303,9 @@ impl Controller {
             }
             _ => {}
         }
+        if matches!(self.link_state, LinkState::Connecting | LinkState::Online | LinkState::Waiting | LinkState::Degraded) {
+            self.session = Some(self.saved_credentials());
+        }
     }
 
     fn selected_adapter(&self) -> Option<&Adapter> {
@@ -283,6 +316,24 @@ impl Controller {
         }
     }
 
+    fn refresh_adapters(&mut self, mut fresh: Vec<Adapter>) {
+        let id = &self.settings.adapter_id;
+        let mac = &self.settings.mac;
+        self.adapter_sel = if id.is_empty() && mac.is_empty() {
+            0
+        } else if let Some(chosen) = adapters::match_identity(id, mac, &fresh) {
+            chosen as i32 + 1
+        } else {
+            fresh.push(Adapter {
+                id: id.clone(), mac: mac.clone(),
+                name: self.selected_adapter().map(|a| a.name.clone()).unwrap_or_else(|| "已选网卡".into()),
+                is_up: false, has_ipv4_gateway: false,
+            });
+            fresh.len() as i32
+        };
+        self.adapters = fresh;
+    }
+
     fn adapter_name(&self) -> String {
         self.selected_adapter()
             .map(Adapter::display_name)
@@ -290,14 +341,48 @@ impl Controller {
     }
 
     fn is_active(&self) -> bool {
-        self.desired_running
-            || matches!(
-                self.link_state,
-                LinkState::Online
-                    | LinkState::Connecting
-                    | LinkState::Waiting
-                    | LinkState::Degraded
-            )
+        self.session.is_some()
+    }
+
+    fn start_gate(&self, retry: bool) -> StartGate {
+        if self.exiting || self.starting || self.is_active() != retry || self.core.is_some() {
+            StartGate::Busy
+        } else if !self.connect_enabled || self.initializing || (!self.preview && self.core_path.is_none()) {
+            StartGate::Blocked
+        } else {
+            StartGate::Ready
+        }
+    }
+
+    fn saved_credentials(&self) -> Draft {
+        Draft {
+            username: self.settings.username.clone(),
+            password: if self.settings.remember_password {
+                self.settings.password.clone()
+            } else {
+                String::new()
+            },
+            password_edited: false,
+        }
+    }
+
+    fn auto_login_credentials(&self) -> Option<Draft> {
+        let draft = self.saved_credentials();
+        (self.settings.auto_login && draft.missing_field().is_none()).then_some(draft)
+    }
+
+    fn begin_session(&mut self, draft: Draft) {
+        self.session = Some(draft);
+        self.backoff.reset();
+    }
+
+    fn record_tray_result(&mut self, available: bool) -> bool {
+        if available || !self.recover_tray {
+            self.tray_failures = 0;
+        } else {
+            self.tray_failures = self.tray_failures.saturating_add(1);
+        }
+        self.tray_failures >= TRAY_RECOVERY_FAILURES
     }
 
     fn view_model(&self) -> ViewModel {
@@ -314,6 +399,7 @@ impl Controller {
                 self.settings.start_with_windows,
                 self.settings.minimize_to_tray,
             ],
+            account: self.session.as_ref().map(|s| s.username.clone()).unwrap_or_default(),
             adapter_name: self.adapter_name(),
             adapter_sel: self.adapter_sel,
             minimize_to_tray: self.settings.minimize_to_tray,
@@ -324,29 +410,65 @@ impl Controller {
     }
 
     fn initial_fields(&self) -> InitialFields {
+        let saved = self.saved_credentials();
         InitialFields {
-            username: self.settings.username.clone(),
-            password: if self.settings.remember_password {
-                self.settings.password.clone()
-            } else {
-                String::new()
-            },
+            username: self.session.as_ref().map_or(saved.username, |s| s.username.clone()),
+            password: saved.password,
         }
     }
 
-    /// Capture the two editable fields and the selected adapter into settings.
-    fn capture(&mut self, draft: Option<Draft>) -> Settings {
-        if let Some(draft) = draft {
-            self.settings.username = draft.username.trim().to_string();
-            self.settings.password = draft.password;
+    fn discard_stale_password(&self, draft: &mut Draft) {
+        if draft.username.trim() != self.settings.username && !draft.password_edited {
+            draft.password.clear();
         }
-        let (id, mac) = self
-            .selected_adapter()
-            .map(|a| (a.id.clone(), a.mac.clone()))
-            .unwrap_or_default();
-        self.settings.adapter_id = id;
-        self.settings.mac = mac;
-        self.settings.clone()
+    }
+
+    /// Stage a settings write without mutating the session or the last saved
+    /// settings. Only accept EDIT contents from the inactive form.
+    fn capture(&self, draft: Option<&Draft>) -> Settings {
+        let mut next = self.settings.for_persistence();
+        if let Some(draft) = draft.filter(|_| !self.is_active()) {
+            let changed_account = next.username != draft.username.trim();
+            next.username = draft.username.trim().to_string();
+            if next.remember_password {
+                if changed_account && !draft.password_edited {
+                    next.password.clear();
+                } else if draft.password_edited || !draft.password.is_empty() {
+                    next.password.clone_from(&draft.password);
+                }
+            }
+        }
+        next
+    }
+
+    fn settings_with_toggle(&self, index: usize, value: bool, draft: Option<&Draft>) -> Settings {
+        let mut next = self.settings.for_persistence();
+        match index {
+            0 => next.auto_login = value,
+            1 => {
+                next.remember_password = value;
+                if value {
+                    if let Some(credentials) = self.session.as_ref() {
+                        next.username.clone_from(&credentials.username);
+                        next.password.clone_from(&credentials.password);
+                    } else if let Some(draft) = draft {
+                        // A preference write must not rebind an unchanged password
+                        // to a different account before the next submit.
+                        if draft.password_edited || draft.username.trim() == self.settings.username {
+                            next.username = draft.username.trim().to_string();
+                            next.password.clone_from(&draft.password);
+                        } else {
+                            next.password.clear();
+                        }
+                    }
+                } else {
+                    next.password.clear();
+                }
+            }
+            2 => next.start_with_windows = value,
+            _ => next.minimize_to_tray = value,
+        }
+        next
     }
 }
 
@@ -368,7 +490,7 @@ unsafe fn with_ctrl<R>(hwnd: HWND, f: impl FnOnce(&mut Controller) -> R) -> Opti
     if p.is_null() {
         None
     } else {
-        Some(f(&mut (*p).borrow_mut()))
+        (*p).try_borrow_mut().ok().map(|mut c| f(&mut c))
     }
 }
 
@@ -415,6 +537,13 @@ pub(super) unsafe fn create(preview: bool) -> Option<HWND> {
         }
     } else {
         initialize_real(hwnd);
+        let auto = with_ctrl(hwnd, |c| {
+            c.initializing = false;
+            c.auto_login_credentials()
+        }).flatten();
+        if let Some(draft) = auto {
+            let _ = begin_connection(hwnd, draft, false);
+        }
         let silent = with_ctrl(hwnd, |c| c.silent_start).unwrap_or(true);
         if !silent && show_ui(hwnd).is_none() && !preview {
             let _ = MessageBoxW(
@@ -435,17 +564,19 @@ pub(super) unsafe fn create(preview: bool) -> Option<HWND> {
 
 unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg != 0 && msg == taskbar_created_message() {
-        let old = with_ctrl(hwnd, |c| c.tray.take());
-        drop(old);
-        maintain_tray(hwnd);
+        maintain_tray(hwnd, true);
         return LRESULT(0);
     }
     match msg {
         WM_TIMER => {
-            if wp.0 == TIMER_POLL {
+            if wp.0 == TIMER_PREFERENCES {
+                finish_preferences(hwnd, false);
+            } else if wp.0 == TIMER_POLL {
                 on_timer(hwnd);
             } else if wp.0 == TIMER_PREVIEW {
                 on_preview_timer(hwnd);
+            } else if wp.0 == TIMER_PREVIEW_TRAY {
+                maintain_tray(hwnd, false);
             }
             LRESULT(0)
         }
@@ -454,20 +585,12 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             LRESULT(0)
         }
         WM_APP_CONNECT => {
-            let existing = with_ctrl(hwnd, |c| {
-                c.silent_start = false;
-                (c.is_active(), c.ui)
-            });
+            let existing = with_ctrl(hwnd, |c| c.ui).unwrap_or_default();
+            // Hidden tray connections use only saved credentials.
+            window::mask_password(existing);
+            let draft = window::read_draft(existing);
             show_ui(hwnd);
-            let (active, old_ui) = existing.unwrap_or((false, HWND(std::ptr::null_mut())));
-            if !active {
-                let draft = if !old_ui.0.is_null() && IsWindow(Some(old_ui)).as_bool() {
-                    window::read_draft(old_ui)
-                } else {
-                    None
-                };
-                user_connect(hwnd, draft);
-            }
+            let _ = user_connect(hwnd, draft);
             LRESULT(0)
         }
         WM_APP_DISCONNECT => {
@@ -530,14 +653,25 @@ pub(super) unsafe fn notify_ui(ctrl: HWND) {
 unsafe fn show_ui(ctrl: HWND) -> Option<HWND> {
     let existing = with_ctrl(ctrl, |c| {
         c.silent_start = false;
-        c.ui
-    })?;
+        if c.exiting || c.opening_ui || c.initializing { return None; }
+        c.opening_ui = true;
+        Some(c.ui)
+    }).flatten()?;
     if !existing.0.is_null() && IsWindow(Some(existing)).as_bool() {
         window::activate_existing(existing);
+        with_ctrl(ctrl, |c| c.opening_ui = false);
         return Some(existing);
     }
-    let ui = window::create_ui(ctrl)?;
-    with_ctrl(ctrl, |c| c.ui = ui);
+    let created = window::create_ui(ctrl);
+    with_ctrl(ctrl, |c| {
+        c.opening_ui = false;
+        if let Some(ui) = created {
+            c.ui = ui;
+            c.recover_tray = false;
+            c.tray_failures = 0;
+        }
+    });
+    let ui = created?;
     window::reveal_ui(ui);
     if with_ctrl(ctrl, |c| c.preview).unwrap_or(false)
         && with_ctrl(ctrl, |c| c.preview_open_settings).unwrap_or(false)
@@ -565,44 +699,106 @@ pub(super) unsafe fn initial_fields(ctrl: HWND) -> Option<InitialFields> {
     with_ctrl(ctrl, |c| c.initial_fields())
 }
 
-pub(super) unsafe fn toggle_setting(ctrl: HWND, index: usize, value: bool) -> Result<(), String> {
-    let Some((preview, previous)) = with_ctrl(ctrl, |c| {
-        let previous = c.settings.clone();
-        match index {
-            0 => c.settings.auto_login = value,
-            1 => c.settings.remember_password = value,
-            2 => c.settings.start_with_windows = value,
-            _ => c.settings.minimize_to_tray = value,
-        }
-        (c.preview, previous)
-    }) else {
-        return Err("控制器不可用。".into());
-    };
-    if preview {
-        notify_ui(ctrl);
-        return Ok(());
-    }
-    let next = with_ctrl(ctrl, |c| c.settings.clone()).unwrap_or_default();
-    let mut result = settings::save(&next).map_err(|e| e.message().to_string());
-    if result.is_ok() && index == 2 {
-        if let Ok(exe) = std::env::current_exe() {
-            result = apply_startup(next.start_with_windows, &exe);
+/// At most one encrypted write / startup-task change can run at a time.
+/// Further clicks update the displayed settings and coalesce into the next save.
+struct PreferenceWrite {
+    before: Settings,
+    writing: Settings,
+    job: std::thread::JoinHandle<Result<(), String>>,
+}
+
+fn persist_preferences(before: &Settings, next: &Settings) -> Result<(), String> {
+    settings::save(next).map_err(|e| e.message().to_string())?;
+    if next.start_with_windows != before.start_with_windows {
+        let result = std::env::current_exe().map_err(|e| e.to_string())
+            .and_then(|exe| apply_startup(next.start_with_windows, &exe));
+        if let Err(e) = result {
+            return match settings::save(before) {
+                Ok(()) => Err(e),
+                Err(rollback) => Err(format!("{e}\n恢复原设置失败：{}", rollback.message())),
+            };
         }
     }
-    if let Err(e) = result {
-        let restored = with_ctrl(ctrl, |c| {
-            c.settings.auto_login = previous.auto_login;
-            c.settings.remember_password = previous.remember_password;
-            c.settings.start_with_windows = previous.start_with_windows;
-            c.settings.minimize_to_tray = previous.minimize_to_tray;
-            c.settings.clone()
-        })
-        .unwrap_or_default();
-        let _ = settings::save(&restored);
-        notify_ui(ctrl);
-        return Err(e);
+    Ok(())
+}
+
+impl Controller {
+    fn start_save(&mut self, before: Settings, writing: Settings) -> Result<(), String> {
+        let (old, new) = (before.clone(), writing.clone());
+        let job = std::thread::Builder::new().spawn(move || persist_preferences(&old, &new))
+            .map_err(|e| e.to_string())?;
+        self.pending_save = Some(PreferenceWrite { before, writing, job });
+        Ok(())
     }
-    notify_ui(ctrl);
+
+    fn rollback_preferences(&mut self, mut saved: Settings) {
+        // The user may have selected a different adapter while this write ran.
+        saved.adapter_id.clone_from(&self.settings.adapter_id);
+        saved.mac.clone_from(&self.settings.mac);
+        self.settings = saved;
+    }
+
+    fn collect_save(&mut self, wait: bool) -> Result<bool, String> {
+        let Some(pending) = &self.pending_save else { return Ok(true); };
+        if !wait && !pending.job.is_finished() { return Ok(false); }
+        let PreferenceWrite { before, writing, job } = self.pending_save.take().unwrap();
+        let result = job.join().unwrap_or_else(|_| Err("设置保存线程意外退出。".into()));
+        if let Err(e) = result {
+            self.rollback_preferences(before);
+            return Err(e);
+        }
+        if self.settings != writing {
+            if let Err(e) = self.start_save(writing.clone(), self.settings.clone()) {
+                self.rollback_preferences(writing);
+                return Err(e);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+/// Before another writer (connect, hide, exit), drain outstanding work so
+/// an older preference snapshot can never overwrite newer credentials.
+pub(super) unsafe fn finish_preferences(ctrl: HWND, wait: bool) -> bool {
+    loop {
+        match with_ctrl(ctrl, |c| c.collect_save(wait)) {
+            Some(Ok(false)) if wait => continue,
+            Some(Ok(false)) => return false,
+            Some(Ok(true)) => {
+                let _ = KillTimer(Some(ctrl), TIMER_PREFERENCES);
+                return true;
+            }
+            Some(Err(e)) => {
+                let _ = KillTimer(Some(ctrl), TIMER_PREFERENCES);
+                notify_ui(ctrl);
+                let owner = with_ctrl(ctrl, |c| c.ui).filter(|h| !h.is_invalid());
+                show_warning(owner, "无法保存设置", &format!("{e}\n未保存的偏好更改已撤回。"));
+                return false;
+            }
+            None => return false,
+        }
+    }
+}
+
+pub(super) unsafe fn toggle_setting(
+    ctrl: HWND, index: usize, value: bool, draft: Option<&Draft>,
+) -> Result<(), String> {
+    let start = with_ctrl(ctrl, |c| {
+        if !c.settings_ready || c.exiting {
+            return Err("设置尚未初始化或应用正在退出。".to_owned());
+        }
+        let next = c.settings_with_toggle(index, value, draft);
+        let start = !c.preview && c.pending_save.is_none() && next != c.settings;
+        if start {
+            c.start_save(c.settings.clone(), next.clone())?;
+        }
+        c.settings = next;
+        Ok(start)
+    }).ok_or_else(|| "窗口已关闭。".to_owned())??;
+    if start && SetTimer(Some(ctrl), TIMER_PREFERENCES, 32, None) == 0 {
+        finish_preferences(ctrl, true);
+    }
     Ok(())
 }
 
@@ -627,91 +823,49 @@ pub(super) unsafe fn set_adapter(ctrl: HWND, sel: i32) {
     }
 }
 
-/// Refresh the real adapter list when a menu opens and return the current list
-/// and selection for the native popup menu.
-pub(super) unsafe fn adapters_for_menu(ctrl: HWND) -> Option<(Vec<Adapter>, i32)> {
-    let preview = with_ctrl(ctrl, |c| c.preview)?;
-    if preview {
-        return with_ctrl(ctrl, |c| (c.adapters.clone(), c.adapter_sel));
-    }
-    let fresh = adapters::enumerate();
-    let result = with_ctrl(ctrl, |c| {
-        let chosen = c.selected_adapter().cloned();
-        let chosen_mac = chosen
-            .as_ref()
-            .map(|a| normalize_mac(&a.mac))
-            .unwrap_or_default();
-        let new_sel = chosen
-            .as_ref()
-            .and_then(|chosen| {
-                fresh.iter().position(|a| {
-                    a.id.eq_ignore_ascii_case(&chosen.id)
-                        || (!chosen_mac.is_empty() && normalize_mac(&a.mac) == chosen_mac)
-                })
-            })
-            .map(|i| i as i32 + 1)
-            .unwrap_or(0);
-        c.adapters = fresh;
-        c.adapter_sel = new_sel;
-        let (id, mac) = c
-            .selected_adapter()
-            .map(|a| (a.id.clone(), a.mac.clone()))
-            .unwrap_or_default();
-        c.settings.adapter_id = id;
-        c.settings.mac = mac;
-        (c.adapters.clone(), c.adapter_sel)
-    });
-    notify_ui(ctrl);
-    result
+/// The controller owns the slot-to-identity mapping. Enumeration runs off-thread.
+pub(super) unsafe fn adapters_for_menu(
+    ctrl: HWND, fresh: Option<Vec<Adapter>>,
+) -> Option<(Vec<Adapter>, usize)> {
+    with_ctrl(ctrl, |c| {
+        if let Some(list) = fresh {
+            c.refresh_adapters(list);
+        }
+        (c.adapters.clone(), c.adapter_sel as usize)
+    })
 }
 
-pub(super) unsafe fn submit_connect(ctrl: HWND, draft: Option<Draft>) {
-    user_connect(ctrl, draft);
+pub(super) unsafe fn submit_connect(ctrl: HWND, draft: Option<Draft>) -> Option<String> {
+    user_connect(ctrl, draft)
 }
 
 pub(super) unsafe fn disconnect_from_ui(ctrl: HWND) {
     disconnect(ctrl);
 }
 
-/// Called from the UI's WM_CLOSE. Returns true when the UI may destroy itself
-/// into the tray; false keeps the window visible (tray unavailable / save fail).
-pub(super) unsafe fn request_close_to_tray(ctrl: HWND, ui: HWND, draft: Draft) -> bool {
-    let Some(preview) = with_ctrl(ctrl, |c| c.preview) else {
+/// Called from WM_CLOSE. A failed tray registration or write leaves the UI up.
+pub(super) unsafe fn request_close_to_tray(ctrl: HWND, ui: HWND, draft: Option<Draft>) -> bool {
+    let Some((preview, available)) = with_ctrl(ctrl, |c| (c.preview, !c.preview_tray_unavailable)) else {
         return false;
     };
-    if preview {
-        with_ctrl(ctrl, |c| {
-            c.capture(Some(draft));
-        });
-        if with_ctrl(ctrl, |c| c.preview_tray_unavailable).unwrap_or(false) {
-            show_warning(
-                Some(ui),
-                "无法隐藏到托盘",
-                "系统托盘暂不可用，窗口将保持打开。",
-            );
-            return false;
+    if !(if preview { available } else { update_tray(ctrl, true, false) }) {
+        show_warning(Some(ui), "无法隐藏到托盘", "系统托盘暂不可用，窗口会保持打开并自动重试。");
+        return false;
+    }
+    let next = with_ctrl(ctrl, |c| c.settings_ready.then(|| c.capture(draft.as_ref()))).flatten();
+    if let Some(next) = next {
+        if !preview {
+            if let Err(e) = settings::save(&next) {
+                show_warning(Some(ui), "无法保存设置", &format!("{}\n窗口将保持打开，避免丢失当前设置。", e.message()));
+                return false;
+            }
         }
-        return true;
+        with_ctrl(ctrl, |c| c.settings = next);
     }
-    ensure_tray(ctrl);
-    let has_tray = with_ctrl(ctrl, |c| c.tray.is_some()).unwrap_or(false);
-    if !has_tray {
-        show_warning(
-            Some(ui),
-            "无法隐藏到托盘",
-            "系统托盘暂不可用，窗口会保持打开并自动重试。",
-        );
-        return false;
-    }
-    let captured = with_ctrl(ctrl, |c| c.capture(Some(draft))).unwrap_or_default();
-    if let Err(e) = settings::save(&captured) {
-        show_warning(
-            Some(ui),
-            "无法保存设置",
-            &format!("{}\n窗口将保持打开，避免丢失当前设置。", e.message()),
-        );
-        return false;
-    }
+    with_ctrl(ctrl, |c| {
+        c.recover_tray = true;
+        c.tray_failures = 0;
+    });
     true
 }
 
@@ -722,6 +876,31 @@ pub(super) unsafe fn request_close_to_tray(ctrl: HWND, ui: HWND, draft: Draft) -
 unsafe fn preview_message(hwnd: HWND, code: usize, arg: usize) {
     if (0..=6).contains(&code) {
         preview_apply_state(hwnd, code);
+    } else if code == PREVIEW_RETRY_SESSION {
+        if with_ctrl(hwnd, |c| c.start_gate(true)) == Some(StartGate::Ready) {
+            set_status(hwnd, LinkState::Waiting, "等待重连", "核心意外退出，将自动重试");
+            attempt_start(hwnd);
+        }
+    } else if code == PREVIEW_TRAY_UNAVAILABLE {
+        let retry = with_ctrl(hwnd, |c| {
+            c.preview_tray_unavailable = arg != 0;
+            c.recover_tray && c.preview_tray_unavailable
+        }).unwrap_or(false);
+        if retry {
+            SetTimer(Some(hwnd), TIMER_PREVIEW_TRAY, TIMER_MS, None);
+        } else {
+            maintain_tray(hwnd, false);
+        }
+    } else if code == PREVIEW_BLOCK_CONNECT {
+        let (title, detail) = match arg {
+            1 => ("缺少 Npcap", "安装 Npcap 并启用 WinPcap 兼容模式后重新打开程序"),
+            2 => ("需要修复安装", "核心缺失或损坏"),
+            3 => ("配置初始化失败", "无法确定配置文件路径"),
+            _ => ("未连接", "未连接"),
+        };
+        disconnect(hwnd);
+        with_ctrl(hwnd, |c| c.connect_enabled = arg == 0);
+        set_status(hwnd, if arg == 0 { LinkState::Offline } else { LinkState::Error }, title, detail);
     } else if code >= 10 {
         let ui = with_ctrl(hwnd, |c| c.ui).unwrap_or_default();
         if !ui.0.is_null() && IsWindow(Some(ui)).as_bool() {
@@ -744,15 +923,13 @@ unsafe fn preview_apply_state(hwnd: HWND, code: usize) {
         let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
         match code {
             PREVIEW_STATE_OFFLINE => {
-                c.desired_running = false;
-                c.manual_pause = true;
+                c.session = None;
                 c.link_state = LinkState::Offline;
                 c.status_title = "未连接".into();
                 c.status_detail = "未连接".into();
             }
             PREVIEW_STATE_FIRST_USE => {
-                c.desired_running = false;
-                c.manual_pause = true;
+                c.session = None;
                 c.link_state = LinkState::Offline;
                 c.status_title = "未连接".into();
                 c.status_detail = "未连接".into();
@@ -763,36 +940,31 @@ unsafe fn preview_apply_state(hwnd: HWND, code: usize) {
                 c.adapter_sel = 0;
             }
             PREVIEW_STATE_CONNECTING => {
-                c.desired_running = true;
-                c.manual_pause = false;
+                if c.session.is_none() { c.session = Some(c.saved_credentials()); }
                 c.link_state = LinkState::Connecting;
                 c.status_title = "正在连接".into();
                 c.status_detail = "正在认证校园网".into();
             }
             PREVIEW_STATE_ONLINE => {
-                c.desired_running = true;
-                c.manual_pause = false;
+                if c.session.is_none() { c.session = Some(c.saved_credentials()); }
                 c.link_state = LinkState::Online;
                 c.status_title = "已连接".into();
                 c.status_detail = "校园网认证成功".into();
             }
             PREVIEW_STATE_WAITING => {
-                c.desired_running = true;
-                c.manual_pause = false;
+                if c.session.is_none() { c.session = Some(c.saved_credentials()); }
                 c.link_state = LinkState::Waiting;
                 c.status_title = "等待网络".into();
                 c.status_detail = "网络可用后自动连接".into();
             }
             PREVIEW_STATE_DEGRADED => {
-                c.desired_running = true;
-                c.manual_pause = false;
+                if c.session.is_none() { c.session = Some(c.saved_credentials()); }
                 c.link_state = LinkState::Degraded;
                 c.status_title = "正在恢复".into();
                 c.status_detail = "正在自动重新连接".into();
             }
             PREVIEW_STATE_ERROR => {
-                c.desired_running = false;
-                c.manual_pause = true;
+                c.session = None;
                 c.link_state = LinkState::Error;
                 c.status_title = "连接失败".into();
                 c.status_detail = "请检查学号和密码".into();
@@ -818,7 +990,7 @@ unsafe fn on_preview_timer(hwnd: HWND) {
     };
     let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
     let next = with_ctrl(hwnd, |c| {
-        if c.link_state != LinkState::Connecting || !c.desired_running {
+        if c.link_state != LinkState::Connecting || !c.is_active() {
             return None;
         }
         let chosen = c.selected_adapter().cloned();
@@ -847,7 +1019,7 @@ unsafe fn on_preview_timer(hwnd: HWND) {
 // ---------------------------------------------------------------------------
 
 unsafe fn initialize_real(hwnd: HWND) {
-    ensure_tray(hwnd);
+    update_tray(hwnd, true, false);
     if paths::is_installed() {
         match paths::ensure_dirs() {
             Ok(()) => {
@@ -858,7 +1030,7 @@ unsafe fn initialize_real(hwnd: HWND) {
                     (paths::legacy_local_app_data_root(), paths::root())
                 {
                     if let Err(e) = crate::install::migrate::migrate_user_data(&legacy, &dest) {
-                        let detail = format!("{}\n将使用默认设置。", e.message());
+                        let detail = e.message().to_string();
                         set_status(hwnd, LinkState::Error, "设置迁移失败", &detail);
                         let text = winutil::wide(&detail);
                         let _ = startup_message(
@@ -867,6 +1039,7 @@ unsafe fn initialize_real(hwnd: HWND) {
                             w!("设置迁移失败"),
                             MB_OK | MB_ICONWARNING,
                         );
+                        return;
                     }
                 }
             }
@@ -895,15 +1068,17 @@ unsafe fn initialize_real(hwnd: HWND) {
 
     match settings::migrate_legacy() {
         Ok(s) => {
-            with_ctrl(hwnd, |c| c.settings = s);
+            with_ctrl(hwnd, |c| {
+                c.settings = s.for_persistence();
+                c.settings_ready = true;
+            });
         }
         Err(e) => {
-            let detail = format!("{}\n将使用默认设置。", e.message());
+            let detail = e.message().to_string();
             with_ctrl(hwnd, |c| {
                 c.link_state = LinkState::Error;
                 c.status_title = "设置迁移失败".into();
                 c.status_detail = detail.clone();
-                c.settings = Settings::default();
             });
             let text = winutil::wide(&detail);
             let _ = startup_message(
@@ -912,17 +1087,24 @@ unsafe fn initialize_real(hwnd: HWND) {
                 w!("设置迁移失败"),
                 MB_OK | MB_ICONWARNING,
             );
+            return;
         }
     }
 
     let list = adapters::enumerate();
     with_ctrl(hwnd, |c| {
-        c.adapter_sel = adapters::select(&c.settings.adapter_id, &c.settings.mac, &list)
-            .map(|i| i as i32 + 1)
-            .unwrap_or(0);
-        c.adapters = list;
+        if c.settings.adapter_id.is_empty() && c.settings.mac.is_empty() {
+            if let Some(i) = adapters::select("", "", &list) {
+                c.settings.adapter_id.clone_from(&list[i].id);
+                c.settings.mac.clone_from(&list[i].mac);
+            }
+        }
+        c.refresh_adapters(list);
     });
-    let _ = paths::ensure_default_config();
+    if let Err(e) = paths::ensure_default_config() {
+        set_status(hwnd, LinkState::Error, "配置初始化失败", &e.to_string());
+        return;
+    }
 
     match platform::npcap_status() {
         NpcapStatus::Available => {}
@@ -996,20 +1178,9 @@ unsafe fn initialize_real(hwnd: HWND) {
         }
     }
 
-    let desired = with_ctrl(hwnd, |c| {
-        let complete =
-            !c.settings.username.trim().is_empty() && !c.settings.password.trim().is_empty();
-        c.desired_running = c.settings.auto_login && complete;
-        c.manual_pause = !c.desired_running;
-        c.desired_running
-    })
-    .unwrap_or(false);
-    if desired {
-        attempt_start(hwnd);
-    } else {
-        refresh_tray(hwnd);
-        notify_ui(hwnd);
-    }
+    with_ctrl(hwnd, |c| c.connect_enabled = true);
+    refresh_tray(hwnd);
+    notify_ui(hwnd);
 }
 
 unsafe fn startup_message(
@@ -1054,100 +1225,72 @@ fn apply_startup(enable: bool, exe: &std::path::Path) -> Result<(), String> {
     }
 }
 
-unsafe fn user_connect(hwnd: HWND, draft: Option<Draft>) {
-    let preview = with_ctrl(hwnd, |c| c.preview).unwrap_or(false);
-    if preview {
-        with_ctrl(hwnd, |c| {
-            let draft = draft.clone().unwrap_or_else(|| Draft {
-                username: c.settings.username.clone(),
-                password: c.settings.password.clone(),
-            });
-            c.settings.username = draft.username.trim().to_string();
-            c.settings.password = draft.password;
-        });
-        let (user, pass) = with_ctrl(hwnd, |c| {
-            (c.settings.username.clone(), c.settings.password.clone())
-        })
-        .unwrap_or_default();
-        if user.trim().is_empty() {
-            set_status(hwnd, LinkState::Error, "连接失败", "请填写学号");
-            return;
-        }
-        if pass.trim().is_empty() {
-            set_status(hwnd, LinkState::Error, "连接失败", "请填写密码");
-            return;
-        }
-        with_ctrl(hwnd, |c| {
-            c.desired_running = true;
-            c.manual_pause = false;
-        });
-        set_status(hwnd, LinkState::Connecting, "正在连接", "正在认证校园网");
-        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
-        SetTimer(Some(hwnd), TIMER_PREVIEW, 1300, None);
-        return;
-    }
+unsafe fn user_connect(hwnd: HWND, draft: Option<Draft>) -> Option<String> {
+    if !finish_preferences(hwnd, true) { return None; }
+    let draft = draft.or_else(|| with_ctrl(hwnd, |c| c.saved_credentials()))?;
+    begin_connection(hwnd, draft, true)
+}
 
-    let captured = with_ctrl(hwnd, |c| c.capture(draft)).unwrap_or_default();
-    if captured.username.trim().is_empty() {
-        set_status(hwnd, LinkState::Error, "连接失败", "请填写学号");
-        return;
+unsafe fn begin_connection(hwnd: HWND, mut draft: Draft, persist: bool) -> Option<String> {
+    let (gate, preview) = with_ctrl(hwnd, |c| (c.start_gate(false), c.preview))?;
+    match gate {
+        StartGate::Busy => return None,
+        StartGate::Blocked => return with_ctrl(hwnd, |c| c.status_detail.clone()),
+        StartGate::Ready => {}
     }
-    if captured.password.trim().is_empty() {
-        set_status(hwnd, LinkState::Error, "连接失败", "请填写密码");
-        return;
+    draft.username = draft.username.trim().to_string();
+    with_ctrl(hwnd, |c| c.discard_stale_password(&mut draft));
+    if let Some(detail) = draft.missing_field() {
+        set_status(hwnd, LinkState::Error, "连接失败", detail);
+        return None;
     }
-    if let Err(e) = settings::save(&captured) {
-        set_status(hwnd, LinkState::Error, "保存失败", e.message());
-        return;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Err(e) = apply_startup(captured.start_with_windows, &exe) {
-            let owner = with_ctrl(hwnd, |c| {
-                if !c.ui.0.is_null() && IsWindow(Some(c.ui)).as_bool() {
-                    Some(c.ui)
-                } else {
-                    None
-                }
-            })
-            .flatten();
-            show_warning(owner, "开机启动", &e);
+    if persist {
+        let next = with_ctrl(hwnd, |c| c.capture(Some(&draft)))?;
+        if !preview {
+            if let Err(e) = settings::save(&next) {
+                set_status(hwnd, LinkState::Error, "保存失败", e.message());
+                return None;
+            }
         }
+        with_ctrl(hwnd, |c| c.settings = next);
     }
-    with_ctrl(hwnd, |c| {
-        c.settings = captured;
-        c.manual_pause = false;
-        c.desired_running = true;
-        c.backoff.reset();
-    });
+    with_ctrl(hwnd, |c| c.begin_session(draft));
     attempt_start(hwnd);
+    None
 }
 
 unsafe fn attempt_start(hwnd: HWND) {
-    let Some((starting, exiting, desired, core_running)) = with_ctrl(hwnd, |c| {
-        (
-            c.starting,
-            c.exiting,
-            c.desired_running,
-            c.core
-                .as_ref()
-                .map(|core| core.is_running())
-                .unwrap_or(false),
-        )
+    let Some((gate, preview, credentials)) = with_ctrl(hwnd, |c| {
+        (c.start_gate(true), c.preview, c.session.clone())
     }) else {
         return;
     };
-    if starting || exiting || !desired || core_running {
+    if gate != StartGate::Ready {
         return;
     }
+    let Some(credentials) = credentials else { return };
+    if let Some(detail) = credentials.missing_field() {
+        with_ctrl(hwnd, |c| c.session = None);
+        set_status(hwnd, LinkState::Error, "连接失败", detail);
+        return;
+    }
+    if preview {
+        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
+        SetTimer(Some(hwnd), TIMER_PREVIEW, 1300, None);
+        set_status(hwnd, LinkState::Connecting, "正在连接", "正在认证校园网");
+        return;
+    }
+    with_ctrl(hwnd, |c| c.starting = true);
 
     let chosen = with_ctrl(hwnd, |c| c.selected_adapter().cloned()).flatten();
     let current = adapters::enumerate();
     if !adapters::connection_available(chosen.as_ref(), &current) {
+        with_ctrl(hwnd, |c| c.starting = false);
         set_status(hwnd, LinkState::Waiting, "等待网络", "网络可用后将自动连接");
         return;
     }
     if coreproc::same_name_running() {
-        with_ctrl(hwnd, |c| c.desired_running = false);
+        with_ctrl(hwnd, |c| { c.session = None; c.starting = false; });
         set_status(
             hwnd,
             LinkState::Error,
@@ -1157,32 +1300,27 @@ unsafe fn attempt_start(hwnd: HWND) {
         return;
     }
     let Some(core_path) = with_ctrl(hwnd, |c| c.core_path.clone()).flatten() else {
+        with_ctrl(hwnd, |c| { c.session = None; c.starting = false; });
         set_status(hwnd, LinkState::Error, "启动失败", "核心尚未释放");
         return;
     };
     let Some(config_path) = paths::config_file() else {
+        with_ctrl(hwnd, |c| { c.session = None; c.starting = false; });
         set_status(hwnd, LinkState::Error, "启动失败", "无法确定配置路径");
         return;
     };
-    let (username, password, extra) = with_ctrl(hwnd, |c| {
-        let username = c.settings.username.trim().to_string();
-        let password = c.settings.password.clone();
-        let extra: Vec<String> = c
-            .selected_adapter()
-            .filter(|a| !a.mac.is_empty())
-            .map(|a| vec!["--mac".into(), a.mac.clone()])
-            .unwrap_or_default();
-        (username, password, extra)
-    })
-    .unwrap_or_default();
-
-    with_ctrl(hwnd, |c| c.starting = true);
+    let extra = chosen.as_ref()
+        .and_then(|a| adapters::match_identity(&a.id, &a.mac, &current))
+        .map(|i| &current[i])
+        .filter(|a| !a.mac.is_empty())
+        .map(|a| vec!["--mac".into(), a.mac.clone()])
+        .unwrap_or_default();
     let now = Instant::now();
     let log_tail = paths::core_log_file()
         .map(|p| LogTail::before_launch(&p))
         .unwrap_or_default();
     with_ctrl(hwnd, |c| c.backoff.record_launch(now));
-    match coreproc::spawn_with_args(&core_path, &config_path, &username, &password, &extra) {
+    match coreproc::spawn_with_args(&core_path, &config_path, &credentials.username, &credentials.password, &extra) {
         Ok(core) => {
             with_ctrl(hwnd, |c| {
                 c.core = Some(core);
@@ -1202,14 +1340,14 @@ unsafe fn attempt_start(hwnd: HWND) {
             let (desired, delay) = with_ctrl(hwnd, |c| {
                 let delay = c.backoff.record_failure(now);
                 if msg.contains("另一个校园网核心") {
-                    c.desired_running = false;
+                    c.session = None;
                 }
                 c.starting = false;
-                (c.desired_running, delay)
+                (c.is_active(), delay)
             })
             .unwrap_or((false, std::time::Duration::from_secs(1)));
             if desired {
-                let detail = format!("{} 秒后重试", delay.as_secs().max(1));
+                let detail = format!("{msg}\n{} 秒后重试", delay.as_secs().max(1));
                 set_status(hwnd, LinkState::Error, "启动失败", &detail);
             } else {
                 set_status(hwnd, LinkState::Error, "启动失败", &msg);
@@ -1220,32 +1358,24 @@ unsafe fn attempt_start(hwnd: HWND) {
 
 unsafe fn disconnect(hwnd: HWND) {
     let Some((preview, core)) = with_ctrl(hwnd, |c| {
-        c.desired_running = false;
-        c.manual_pause = true;
+        if c.exiting || !c.is_active() { return None; }
+        c.session = None;
         c.backoff.reset();
         c.health = None;
-        if c.preview {
-            let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
-            (true, c.core.take())
-        } else {
-            c.suppress_exit_failure = true;
-            (false, c.core.take())
-        }
-    }) else {
-        return;
-    };
+        Some((c.preview, c.core.take()))
+    }).flatten() else { return };
+    if preview {
+        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
+    }
     if let Some(mut core) = core {
         let _ = core.stop();
-    }
-    if !preview {
-        with_ctrl(hwnd, |c| c.suppress_exit_failure = false);
     }
     set_status(hwnd, LinkState::Offline, "未连接", "已手动断开");
 }
 
 unsafe fn begin_exit(hwnd: HWND) {
     let info = with_ctrl(hwnd, |c| {
-        if c.exiting {
+        if c.exiting || c.initializing {
             return None;
         }
         c.exiting = true;
@@ -1263,34 +1393,27 @@ unsafe fn begin_exit(hwnd: HWND) {
         return;
     }
 
+    finish_preferences(hwnd, true);
     let ui_alive = !ui.0.is_null() && IsWindow(Some(ui)).as_bool();
     let draft = if ui_alive {
+        window::mask_password(ui);
         window::read_draft(ui)
     } else {
         None
     };
-    let captured = with_ctrl(hwnd, |c| {
-        c.desired_running = false;
-        c.manual_pause = true;
-        c.capture(draft)
-    })
-    .unwrap_or_default();
-    let owner = if ui_alive { Some(ui) } else { None };
-    if let Err(e) = settings::save(&captured) {
-        show_warning(owner, "无法保存设置", e.message());
+    let (captured, core) = with_ctrl(hwnd, |c| {
+        let captured = c.settings_ready.then(|| c.capture(draft.as_ref()));
+        c.session = None;
+        (captured, c.core.take())
+    }).unwrap_or_default();
+    if let Some(captured) = captured {
+        if let Err(e) = settings::save(&captured) {
+            show_warning(ui_alive.then_some(ui), "无法保存设置", e.message());
+        }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = apply_startup(captured.start_with_windows, &exe);
-    }
-    let core = with_ctrl(hwnd, |c| {
-        c.suppress_exit_failure = true;
-        c.core.take()
-    })
-    .flatten();
     if let Some(mut core) = core {
         let _ = core.stop();
     }
-    with_ctrl(hwnd, |c| c.suppress_exit_failure = false);
     let tray = with_ctrl(hwnd, |c| c.tray.take()).flatten();
     drop(tray);
     if ui_alive {
@@ -1312,25 +1435,24 @@ unsafe fn on_timer(hwnd: HWND) {
     if preview || starting || exiting {
         return;
     }
-    maintain_tray(hwnd);
+    maintain_tray(hwnd, false);
 
-    let Some((core_present, running, suppress)) = with_ctrl(hwnd, |c| {
+    let Some((core_present, running)) = with_ctrl(hwnd, |c| {
         (
             c.core.is_some(),
             c.core
                 .as_ref()
                 .map(|core| core.is_running())
                 .unwrap_or(false),
-            c.suppress_exit_failure,
         )
     }) else {
         return;
     };
-    if core_present && !running && !suppress {
+    if core_present && !running {
         let retry = with_ctrl(hwnd, |c| {
             c.core = None;
             c.health = None;
-            let retry = c.desired_running && !c.manual_pause;
+            let retry = c.is_active();
             if retry {
                 c.backoff.record_failure(Instant::now());
             }
@@ -1373,11 +1495,10 @@ unsafe fn on_timer(hwnd: HWND) {
                 view.detail,
                 decision.restart_stalled,
                 decision.monitoring_unavailable,
-                c.desired_running,
-                c.manual_pause,
+                c.is_active(),
             )
         });
-        let Some((state, title, detail, restart_stalled, monitoring_unavailable, desired, manual)) =
+        let Some((state, title, detail, restart_stalled, monitoring_unavailable, desired)) =
             observed
         else {
             return;
@@ -1391,17 +1512,12 @@ unsafe fn on_timer(hwnd: HWND) {
                 "暂时无法读取认证日志，保留当前连接并等待监控恢复",
             );
         }
-        if desired && !manual && restart_stalled {
-            let core = with_ctrl(hwnd, |c| {
-                c.suppress_exit_failure = true;
-                c.core.take()
-            })
-            .flatten();
+        if desired && restart_stalled {
+            let core = with_ctrl(hwnd, |c| c.core.take()).flatten();
             if let Some(mut core) = core {
                 let _ = core.stop();
             }
             with_ctrl(hwnd, |c| {
-                c.suppress_exit_failure = false;
                 c.backoff.record_failure(now);
                 c.health = None;
             });
@@ -1415,12 +1531,7 @@ unsafe fn on_timer(hwnd: HWND) {
         return;
     }
 
-    let Some((desired, manual, enabled)) = with_ctrl(hwnd, |c| {
-        (c.desired_running, c.manual_pause, c.connect_enabled)
-    }) else {
-        return;
-    };
-    if !desired || manual || !enabled {
+    if with_ctrl(hwnd, |c| c.start_gate(true)) != Some(StartGate::Ready) {
         return;
     }
     let now = Instant::now();
@@ -1466,70 +1577,202 @@ unsafe fn set_status(hwnd: HWND, state: LinkState, title: &str, detail: &str) {
 }
 
 unsafe fn refresh_tray(hwnd: HWND) {
-    let dropped = with_ctrl(hwnd, |c| {
-        if let Some(tray) = &c.tray {
-            let tip = format!("校园网 · {}", c.status_title);
-            if !tray.set_tooltip(&tip) {
-                return c.tray.take();
-            }
-        }
-        None
-    });
-    drop(dropped.flatten());
+    update_tray(hwnd, false, false);
 }
 
-unsafe fn ensure_tray(hwnd: HWND) {
-    let Some((preview, exiting, has_tray, icon_invalid)) = with_ctrl(hwnd, |c| {
-        (
-            c.preview,
-            c.exiting,
-            c.tray.is_some(),
-            c.icon_small.0.is_null(),
-        )
-    }) else {
-        return;
-    };
-    if preview || exiting || has_tray {
-        return;
+// Shell calls can dispatch messages. Move the registration out of the borrow
+// and let only the outer update add/delete an icon.
+unsafe fn update_tray(hwnd: HWND, allow_create: bool, reset: bool) -> bool {
+    let Some((mut tray, tip, icon)) = with_ctrl(hwnd, |c| {
+        if c.preview || c.exiting || c.tray_busy || (!allow_create && c.tray.is_none()) {
+            return None;
+        }
+        c.tray_busy = true;
+        Some((c.tray.take(), format!("校园网 · {}", c.status_title), c.icon_small))
+    }).flatten() else { return false };
+    if reset || tray.as_ref().is_some_and(|t| !t.set_tooltip(&tip)) {
+        tray = None;
     }
-    if icon_invalid {
-        if let Some(path) = winutil::ensure_icon_file() {
-            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
-            if let Some(icon) = winutil::load_icon(&path, cx, cy) {
-                with_ctrl(hwnd, |c| {
-                    if c.icon_small.0.is_null() {
-                        c.icon_small = icon;
-                    }
-                });
+    if allow_create && tray.is_none() {
+        let icon = if icon.is_invalid() {
+            let owned = winutil::ensure_icon_file().and_then(|path| {
+                let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+                let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+                winutil::load_icon(&path, cx, cy)
+            });
+            if let Some(owned) = owned {
+                if with_ctrl(hwnd, |c| c.icon_small = owned).is_none() {
+                    winutil::destroy_icon(owned);
+                    return false;
+                }
+                owned
+            } else {
+                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
             }
+        } else { icon };
+        if with_ctrl(hwnd, |c| !c.exiting) == Some(true) {
+            tray = Tray::create(hwnd, icon, &tip);
         }
     }
-    let icon_opt = with_ctrl(hwnd, |c| {
-        if !c.icon_small.0.is_null() {
-            Some(c.icon_small)
-        } else {
-            LoadIconW(None, IDI_APPLICATION).ok()
-        }
-    })
-    .flatten();
-    let Some(icon) = icon_opt else {
-        return;
-    };
-    let Some(tray) = Tray::create(hwnd, icon) else {
-        return;
-    };
     with_ctrl(hwnd, |c| {
-        if c.tray.is_none() && !c.exiting {
-            c.tray = Some(tray);
-        } else {
-            drop(tray);
-        }
-    });
-    refresh_tray(hwnd);
+        c.tray_busy = false;
+        if !c.exiting {
+            c.tray = tray;
+            c.tray.is_some()
+        } else { false }
+    }).unwrap_or(false)
 }
 
-unsafe fn maintain_tray(hwnd: HWND) {
-    refresh_tray(hwnd);
-    ensure_tray(hwnd);
+unsafe fn maintain_tray(hwnd: HWND, reset: bool) {
+    let Some((preview, simulated)) = with_ctrl(hwnd, |c| {
+        (!c.tray_busy && !c.exiting).then_some((c.preview, !c.preview_tray_unavailable))
+    }).flatten() else { return };
+    let available = if preview { simulated } else { update_tray(hwnd, true, reset) };
+    let restore = with_ctrl(hwnd, |c| c.record_tray_result(available)).unwrap_or(false);
+    if restore {
+        show_ui(hwnd);
+    }
+    if preview && (available || with_ctrl(hwnd, |c| !c.recover_tray).unwrap_or(true)) {
+        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_TRAY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_preference_write_restores_preferences_and_keeps_adapter() {
+        let mut c = Controller::new(true);
+        let before = c.settings.clone();
+        c.settings = c.settings_with_toggle(1, false, None);
+        c.pending_save = Some(PreferenceWrite {
+            before: before.clone(), writing: c.settings.clone(),
+            job: std::thread::spawn(|| Err("test".into())),
+        });
+        c.settings.adapter_id = "other".into();
+        assert!(c.collect_save(true).is_err());
+        assert!(c.pending_save.is_none());
+        assert_eq!(c.settings.adapter_id, "other");
+        assert_eq!(c.settings.password, before.password);
+        assert_eq!(c.settings.remember_password, before.remember_password);
+    }
+
+    fn draft(username: &str, password: &str) -> Draft {
+        Draft { username: username.into(), password: password.into(), password_edited: true }
+    }
+
+    #[test]
+    fn hidden_draft_cannot_replace_session_or_save_unremembered_password() {
+        for remember in [false, true] {
+            let mut c = Controller::new(true);
+            let sent = draft("synthetic-a", "synthetic-password");
+            c.settings.remember_password = remember;
+            c.settings = c.capture(Some(&sent));
+            c.begin_session(sent);
+            for _ in 0..2 {
+                let fields = c.initial_fields();
+                assert_eq!(fields.password.is_empty(), !remember);
+                c.settings = c.capture(Some(&Draft { username: fields.username, ..Default::default() }));
+            }
+            assert!(c.session.as_ref().is_some_and(|s| s.password == "synthetic-password"));
+            assert_eq!(c.settings.password.is_empty(), !remember);
+            assert!(c.start_gate(true) == StartGate::Ready);
+        }
+    }
+
+    #[test]
+    fn remember_toggle_does_not_end_session_and_account_switch_is_explicit() {
+        let mut c = Controller::new(true);
+        c.begin_session(c.saved_credentials());
+        c.settings = c.settings_with_toggle(1, false, None);
+        assert!(c.settings.password.is_empty());
+        assert!(c.initial_fields().password.is_empty());
+        assert!(c.session.as_ref().is_some_and(|s| s.missing_field().is_none()));
+        let blank = Draft { username: c.settings.username.clone(), ..Default::default() };
+        c.settings = c.settings_with_toggle(1, true, Some(&blank));
+        assert!(!c.settings.password.is_empty());
+        c.session = None;
+        assert!(c.start_gate(true) == StartGate::Busy);
+        assert!(!c.capture(Some(&blank)).password.is_empty());
+        assert!(c.capture(Some(&draft("synthetic-b", ""))).password.is_empty());
+        let mut stale = Draft {
+            username: "synthetic-b".into(),
+            password: c.settings.password.clone(),
+            password_edited: false,
+        };
+        assert!(c.capture(Some(&stale)).password.is_empty());
+        c.discard_stale_password(&mut stale);
+        assert!(stale.password.is_empty());
+        let replacement = draft("synthetic-b", "other-synthetic-password");
+        c.settings = c.capture(Some(&replacement));
+        c.begin_session(replacement);
+        assert!(c.session.as_ref().is_some_and(|s| s.username == "synthetic-b"));
+    }
+
+    #[test]
+    fn toggling_remember_cannot_rebind_an_old_password_before_submit() {
+        let mut c = Controller::new(true);
+        let mut stale = c.saved_credentials();
+        stale.username = "synthetic-other".into();
+        c.settings = c.settings_with_toggle(1, false, None);
+        c.settings = c.settings_with_toggle(1, true, Some(&stale));
+        assert!(c.settings.password.is_empty());
+        assert!(c.capture(Some(&stale)).password.is_empty());
+        c.discard_stale_password(&mut stale);
+        assert!(stale.missing_field().is_some());
+        let fresh = draft("synthetic-other", "synthetic-replacement");
+        c.settings = c.capture(Some(&fresh));
+        assert_eq!(c.settings.username, fresh.username);
+        assert!(c.saved_credentials().password == fresh.password);
+    }
+
+    #[test]
+    fn start_gate_blocks_initialization_duplicates_exit_and_retry_without_intent() {
+        let mut c = Controller::new(true);
+        c.preview = false;
+        assert!(c.start_gate(false) == StartGate::Blocked); // no extracted core
+        c.core_path = Some(PathBuf::from("synthetic.exe"));
+        c.connect_enabled = false;
+        assert!(c.start_gate(false) == StartGate::Blocked);
+        c.connect_enabled = true;
+        c.initializing = true;
+        assert!(c.start_gate(false) == StartGate::Blocked);
+        c.initializing = false;
+        c.settings.auto_login = true;
+        c.settings.remember_password = false;
+        assert!(c.auto_login_credentials().is_none());
+        c.begin_session(draft("synthetic", "synthetic"));
+        assert!(c.start_gate(false) == StartGate::Busy);
+        assert!(c.start_gate(true) == StartGate::Ready);
+        c.starting = true;
+        assert!(c.start_gate(true) == StartGate::Busy);
+        c.starting = false;
+        c.exiting = true;
+        assert!(c.start_gate(true) == StartGate::Busy);
+    }
+
+    #[test]
+    fn tray_recovery_requires_user_close_and_consecutive_failures() {
+        let mut c = Controller::new(true);
+        for _ in 0..5 { assert!(!c.record_tray_result(false)); }
+        c.recover_tray = true;
+        assert!(!c.record_tray_result(false));
+        assert!(!c.record_tray_result(true));
+        for _ in 1..TRAY_RECOVERY_FAILURES { assert!(!c.record_tray_result(false)); }
+        assert!(c.record_tray_result(false));
+    }
+
+    #[test]
+    fn adapter_refresh_keeps_explicit_identity_until_it_returns() {
+        let mut c = Controller::new(true);
+        let mut selected = c.selected_adapter().unwrap().clone();
+        let other = c.adapters[1].clone();
+        c.refresh_adapters(vec![other.clone()]);
+        assert!(!adapters::connection_available(c.selected_adapter(), &[other.clone()]));
+        assert_eq!(c.settings.adapter_id, selected.id);
+        selected.mac = "00:11:22:33:44:99".into();
+        c.refresh_adapters(vec![other, selected.clone()]);
+        assert_eq!(c.selected_adapter().unwrap().mac, selected.mac);
+    }
 }

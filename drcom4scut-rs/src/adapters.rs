@@ -19,15 +19,13 @@ pub fn connection_available(selected: Option<&Adapter>, current: &[Adapter]) -> 
     let Some(chosen) = selected else {
         return current.iter().any(|a| a.is_up);
     };
-    current
-        .iter()
-        .find(|a| a.id.eq_ignore_ascii_case(&chosen.id))
-        .or_else(|| {
-            current.iter().find(|a| {
-                !chosen.mac.is_empty() && normalize_mac(&a.mac) == normalize_mac(&chosen.mac)
-            })
-        })
-        .is_some_and(|a| a.is_up)
+    match_identity(&chosen.id, &chosen.mac, current).is_some_and(|i| current[i].is_up)
+}
+
+pub(crate) fn match_identity(id: &str, mac: &str, current: &[Adapter]) -> Option<usize> {
+    let mac = normalize_mac(mac);
+    current.iter().position(|a| !id.is_empty() && a.id.eq_ignore_ascii_case(id))
+        .or_else(|| current.iter().position(|a| !mac.is_empty() && normalize_mac(&a.mac) == mac))
 }
 
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};

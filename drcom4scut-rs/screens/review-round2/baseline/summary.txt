@@ -1,0 +1,9 @@
+﻿exe=ui_preview-baseline.exe
+cycles=1000 failures=0
+close_to_tray_ms min=5.28 median=17.88 mean=17.22 p95=27.36 max=36.30
+reopen_ms min=40.64 median=49.52 mean=52.09 p95=72.46 max=102.05
+snapshot[ui-open-before-cycles] ws=16650240 private_bytes=3895296 private_ws=3010560 gdi=43 user=18 handles=141 threads=4
+snapshot[ui-open-after-1000-cycles] ws=18022400 private_bytes=5382144 private_ws=4243456 gdi=43 user=18 handles=142 threads=3
+snapshot[controller-only-after-cycles] ws=16789504 private_bytes=4136960 private_ws=3010560 gdi=12 user=14 handles=141 threads=3
+gdi_closed first=12 last=12; handles_closed first=140 last=141; user_closed first=14 last=14
+peak_gdi_open/closed=43/12; peak_user_open/closed=19/15; peak_handles_open/closed=142/141; total_cpu_ms=39000.0

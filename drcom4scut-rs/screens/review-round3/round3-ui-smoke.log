@@ -1,0 +1,97 @@
+PASS  preview controller and on-demand main window exist
+PASS  two native EDIT controls exist (username and password)
+state: link=Offline;page=0;focus=None;toggles=0100;adapter=1;eye=0;keyboard=0;dpi=120;dark=0;timer=0;angle=0;ready=1;mask=8226;ulen=12;plen=8
+PASS  initial simulated state matches restored offline defaults
+PASS  restored username is present in native EDIT
+PASS  in-process diagnostic reports restored field lengths (password value not logged)
+PASS  password EDIT uses U+2022 masking by default
+PASS  captured 01-initial.png (440x490)
+PASS  reveal removes password mask from native EDIT
+PASS  reveal keeps the synthetic password text intact and reports eye state
+PASS  captured 02-password-revealed.png (440x490)
+PASS  hiding restores password mask
+PASS  clear command empties both native EDIT controls
+PASS  focus starts on the username edit control
+PASS  Win32 keyboard focus is on the username EDIT
+PASS  WM_CHAR typing reaches native username EDIT
+PASS  Tab from username moves focus to password
+PASS  Win32 keyboard focus is on the password EDIT after Tab
+PASS  synthetic password typing reaches masked native EDIT (length 9, value not logged)
+PASS  Tab from password moves focus to the custom reveal control
+PASS  custom control receives keyboard focus on the main window
+PASS  captured 03-keyboard-focus-eye.png (440x490)
+PASS  Enter on focused eye control reveals password
+PASS  password is masked again before connecting
+PASS  password is revealed immediately before submission
+PASS  adapter selection can be changed to the second entry
+PASS  captured 04-adapter-down-selected.png (440x490)
+PASS  submission masks the same EDIT; duplicate Enter is idempotent
+PASS  captured 05-connecting.png (440x490)
+PASS  Enter submits simulated connect; down adapter settles in Waiting (link=Waiting)
+PASS  adapter state change does not alter preference toggles
+PASS  captured 06-waiting.png (440x490)
+PASS  adapter selection can return to the available first entry
+PASS  captured 07-connecting-available.png (440x490)
+PASS  available adapter settles in simulated Online (link=Online)
+PASS  simulated Online keeps selected adapter and toggles
+PASS  captured 08-online.png (440x490)
+PASS  live view is on the main page
+PASS  edited username survives connect/disconnect
+PASS  edited synthetic password survives connect/disconnect (length 9, value not logged)
+PASS  disconnect returns to a masked native EDIT
+PASS  captured 09-after-disconnect.png (440x490)
+PASS  native adapter popup menu opens and auto-closes; UI stays responsive
+PASS  process remains alive after popup menu
+PASS  runtime theme command switches to dark appearance
+PASS  captured 10-dark.png (440x490)
+PASS  runtime theme command switches back to light appearance
+PASS  opening preferences lands on back button
+PASS  Right arrow on focused Toggle(0) enables auto-login
+PASS  Left arrow on focused Toggle(0) disables auto-login
+PASS  Right arrow on focused Toggle(3) enables close-to-tray
+PASS  captured 11-settings-tray-on.png (440x490)
+PASS  Escape on preferences returns to main page without closing
+PASS  open request with existing window keeps exactly one main HWND
+PASS  closing with tray preference destroys the main window
+PASS  controller process stays alive without a visible window
+PASS  hidden controller window persists while UI is destroyed
+PASS  reopen creates a new main window
+PASS  reopened window creates fresh native EDIT controls
+PASS  reopened window restores connection state, adapter, and preferences
+PASS  reopened window restores saved draft username
+PASS  reopened window restores masked synthetic password (length 9)
+PASS  captured 12-reopened.png (440x490)
+PASS  captured 13-connecting-settings.png (440x490)
+PASS  settings pauses spinner and preserves the settings frame
+PASS  settings switch settles without ticking the connection spinner
+PASS  captured 14-return-to-connecting.png (440x490)
+PASS  returning to connecting resumes spinner
+PASS  minimizing connecting stops the animation timer
+PASS  restore resumes the animation timer
+PASS  active main window closes to simulated tray
+PASS  recreated window does not restore unremembered password
+PASS  active main window closes to simulated tray
+PASS  recreated window does not restore unremembered password
+PASS  same synthetic session reconnects despite two empty replacement EDITs
+PASS  manual disconnect prevents a pending retry
+PASS  newly remembered session returns to the same masked form without reopening
+PASS  immediate reconnect uses the restored credential
+PASS  prerequisite fault 1 blocks action, Enter and tray Connect
+PASS  prerequisite fault 2 blocks action, Enter and tray Connect
+PASS  prerequisite fault 3 blocks action, Enter and tray Connect
+PASS  unavailable tray refuses to hide the only UI
+PASS  recovered tray allows closing the UI again
+PASS  one failed TaskbarCreated attempt does not pop a window
+PASS  sustained tray failure restores the manually hidden window
+PASS  repeated open requests after fallback leave exactly one window
+PASS  remember re-enabled while active survives blank inactive EDIT and tray restore
+PASS  captured 15-tray-recovery.png (440x490)
+PASS  account change clears and masks the previous password
+PASS  toggling remember cannot authorize the previous password
+PASS  tray connect also requires a new password
+PASS  explicit replacement password allows the new account to connect
+PASS  WM_CLOSE on controller exits process cleanly
+PASS  silent preview with unavailable tray starts the controller
+PASS  silent startup never restores a window that was not manually hidden
+PASS  silent preview exits on controller request
+SMOKE PASSED: 95 assertions

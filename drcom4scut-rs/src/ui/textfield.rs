@@ -5,7 +5,7 @@
 //! frame, maps Enter/Tab/Escape to the compact controller window and adds
 //! Ctrl+A (select all), which a single-line Win32 EDIT lacks by default.
 
-use super::compact::{WM_APP_CONNECT, WM_APP_FIELD_CLICK, WM_APP_FOCUS_NEXT};
+use super::compact::{WM_APP_CONNECT, WM_APP_FIELD_LEAVE, WM_APP_FOCUS_NEXT, WM_MOUSELEAVE_LOCAL};
 use super::winutil;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -59,9 +59,17 @@ unsafe extern "system" fn field_proc(
     _role: usize,
 ) -> LRESULT {
     match msg {
-        WM_LBUTTONDOWN => {
+        WM_SETCURSOR => {
             if let Ok(parent) = GetParent(hwnd) {
-                let _ = PostMessageW(Some(parent), WM_APP_FIELD_CLICK, WPARAM(0), LPARAM(0));
+                let handled = SendMessageW(parent, msg, Some(wp), Some(lp));
+                if handled.0 != 0 {
+                    return handled;
+                }
+            }
+        }
+        WM_MOUSELEAVE_LOCAL | WM_CAPTURECHANGED => {
+            if let Ok(parent) = GetParent(hwnd) {
+                let _ = PostMessageW(Some(parent), WM_APP_FIELD_LEAVE, WPARAM(hwnd.0 as usize), LPARAM(0));
             }
         }
         WM_NCCALCSIZE => {
@@ -139,7 +147,7 @@ unsafe extern "system" fn field_proc(
             let parent = GetParent(hwnd).ok();
             match wp.0 as u32 {
                 VK_RETURN => {
-                    if let Some(parent) = parent {
+                    if let Some(parent) = parent.filter(|_| lp.0 & (1 << 30) == 0) {
                         let _ = PostMessageW(Some(parent), WM_APP_CONNECT, WPARAM(0), LPARAM(0));
                     }
                     return LRESULT(0);

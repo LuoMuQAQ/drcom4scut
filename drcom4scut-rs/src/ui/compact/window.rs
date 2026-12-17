@@ -9,14 +9,14 @@ use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, EndPaint, GdiFlush, GetStockObject, InvalidateRect,
-    RedrawWindow, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, DC_BRUSH, HDC, PAINTSTRUCT,
+    BeginPaint, BitBlt, EndPaint, GdiFlush, GetStockObject, InvalidateRect,
+    RedrawWindow, ScreenToClient, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, DC_BRUSH, HDC, PAINTSTRUCT,
     RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -26,6 +26,7 @@ use crate::ui::textfield;
 use crate::ui::winutil;
 
 use super::controller::{self, Draft, ViewModel};
+use super::dropdown::Dropdown;
 use super::paint::{self, dip, Gfx, Layout, Theme, HEIGHT, WIDTH};
 use super::{
     PREVIEW_CMD_ACTION, PREVIEW_CMD_CLEAR_FIELDS, PREVIEW_CMD_CLOSE_SETTINGS,
@@ -33,23 +34,27 @@ use super::{
     PREVIEW_CMD_MENU_AUTOCLOSE, PREVIEW_CMD_OPEN_SETTINGS, PREVIEW_CMD_QUERY,
     PREVIEW_CMD_SET_ADAPTER, PREVIEW_CMD_SET_DPI, PREVIEW_CMD_THEME_DARK, PREVIEW_CMD_THEME_LIGHT,
     PREVIEW_CMD_THEME_SYSTEM, PREVIEW_CMD_TOGGLE_EYE, PREVIEW_CMD_TOGGLE_SETTING, WM_APP_CONNECT,
-    WM_APP_FIELD_CLICK, WM_APP_FOCUS_NEXT, WM_APP_LAYOUT, WM_APP_STATE, WM_APP_UI_PREVIEW,
+    WM_APP_FIELD_LEAVE, WM_APP_FOCUS_NEXT, WM_APP_LAYOUT, WM_APP_STATE, WM_APP_UI_PREVIEW,
+    WM_MOUSELEAVE_LOCAL,
 };
 
 const MAIN_CLASS: PCWSTR = w!("DrcomNativeMainWnd");
 const WINDOW_TITLE: PCWSTR = w!("drcom4scut");
 const TIMER_ANIM: usize = 1;
 const TIMER_MENU_CLOSE: usize = 2;
-const ANIM_MS: u32 = 33;
+const TIMER_ADAPTERS: usize = 3;
+const SPINNER_MS: u32 = 33;
+const SWITCH_MS: u32 = 10;
 const TOGGLE_MS: f32 = 180.0;
 const ID_USER: isize = 1001;
 const ID_PASS: isize = 1002;
 const ES_AUTOHSCROLL: i32 = 0x0080;
 const ES_PASSWORD: i32 = 0x0020;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+const PASSWORD_MASK: usize = 0x2022;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETCUEBANNER: u32 = 0x1501;
-const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
 const HTCAPTION_LOCAL: usize = 2;
 const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -68,6 +73,7 @@ pub(super) enum Hit {
     PassField,
     Eye,
     Adapter,
+    OptionRow(usize),
     Remember,
     Auto,
     Action,
@@ -118,6 +124,10 @@ pub(super) struct Ui {
     pub hwnd_user: HWND,
     pub hwnd_pass: HWND,
     pub pass_revealed: bool,
+    // Owner of the native EDIT contents, independent of any preference writes.
+    password_owner: String,
+    password_edited: bool,
+    closing: bool,
     pub focus: Focus,
     pub keyboard: bool,
     pub hover: Hit,
@@ -130,14 +140,16 @@ pub(super) struct Ui {
     pub switch_val: [f32; 4],
     switch_from: [f32; 4],
     switch_to: [f32; 4],
-    switch_start: Instant,
+    switch_start: [Instant; 4],
+    switch_frames: u32,
     pub spinner_angle: f32,
     spinner_last: Instant,
-    timer_running: bool,
-    tracking_mouse: bool,
+    timer_ms: u32,
+    tracking_mouse: HWND,
     layout_pending: bool,
     layout_in_progress: bool,
-    preview_menu_autoclose: bool,
+    pub dropdown: Option<Dropdown>,
+    scan: Option<std::thread::JoinHandle<Vec<crate::model::Adapter>>>,
 }
 
 type UiCell = RefCell<Ui>;
@@ -147,7 +159,7 @@ unsafe fn with_ui<R>(hwnd: HWND, f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     if p.is_null() {
         None
     } else {
-        Some(f(&mut (*p).borrow_mut()))
+        (*p).try_borrow_mut().ok().map(|mut ui| f(&mut ui))
     }
 }
 
@@ -480,6 +492,9 @@ unsafe fn build_ui(
         hwnd_user: user,
         hwnd_pass: pass,
         pass_revealed: false,
+        password_owner: fields.username.trim().to_owned(),
+        password_edited: false,
+        closing: false,
         focus: Focus::None,
         keyboard: false,
         hover: Hit::None,
@@ -491,14 +506,16 @@ unsafe fn build_ui(
         switch_val: switches,
         switch_from: switches,
         switch_to: switches,
-        switch_start: Instant::now(),
+        switch_start: [Instant::now(); 4],
+        switch_frames: 0,
         spinner_angle: 0.0,
         spinner_last: Instant::now(),
-        timer_running: false,
-        tracking_mouse: false,
+        timer_ms: 0,
+        tracking_mouse: HWND::default(),
         layout_pending: false,
         layout_in_progress: false,
-        preview_menu_autoclose: false,
+        dropdown: None,
+        scan: None,
     };
     apply_window_frame(hwnd, dark);
     // Native controls start hidden until visibility is synchronized below.
@@ -531,6 +548,7 @@ pub(super) unsafe fn reveal_ui(hwnd: HWND) {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&uncloak as *const i32).cast(), 4);
     }
     let _ = SetForegroundWindow(hwnd);
+    refresh_pointer(hwnd);
     eval_anim_timer(hwnd);
 }
 
@@ -541,14 +559,22 @@ pub(super) unsafe fn activate_existing(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
     let _ = SetForegroundWindow(hwnd);
+    refresh_pointer(hwnd);
     eval_anim_timer(hwnd);
 }
 
 pub(super) unsafe fn read_draft(hwnd: HWND) -> Option<Draft> {
-    let (user, pass) = with_ui(hwnd, |ui| (ui.hwnd_user, ui.hwnd_pass))?;
+    let (user, pass, owner, edited) = with_ui(hwnd, |ui| {
+        (!ui.vm.active).then(|| {
+            (ui.hwnd_user, ui.hwnd_pass, ui.password_owner.clone(), ui.password_edited)
+        })
+    }).flatten()?;
+    let username = edit_text(user);
+    let matches = owner.is_empty() || owner == username.trim();
     Some(Draft {
-        username: edit_text(user),
-        password: edit_text(pass),
+        username,
+        password: if matches { edit_text(pass) } else { String::new() },
+        password_edited: edited && matches,
     })
 }
 
@@ -577,6 +603,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             eval_anim_timer(hwnd);
             LRESULT(0)
         }
+        WM_SHOWWINDOW => {
+            update_anim_timer(hwnd, wp.0 != 0 && !IsIconic(hwnd).as_bool());
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_DPICHANGED => {
             if lp.0 != 0 {
                 let suggested = *(lp.0 as *const RECT);
@@ -601,12 +631,40 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             refresh_layout(hwnd);
             LRESULT(0)
         }
-        WM_MOUSEMOVE => {
-            handle_mouse_move(hwnd, lp);
+        WM_SETCURSOR if lp.0 & 0xffff == HTCLIENT as isize && refresh_pointer(hwnd) => LRESULT(1),
+        WM_MOUSEWHEEL if menu_open(hwnd) => {
+            let delta = (wp.0 >> 16) as i16;
+            with_ui(hwnd, |ui| {
+                if let Some(menu) = ui.dropdown.as_mut() {
+                    menu.wheel(delta);
+                    ui.pressed = None;
+                }
+            });
+            refresh_pointer(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
-        WM_MOUSELEAVE_LOCAL => {
-            handle_mouse_leave(hwnd);
+        WM_MOUSEMOVE => {
+            // Windows suppresses WM_SETCURSOR during capture.
+            if GetCapture() == hwnd {
+                with_ui(hwnd, |ui| {
+                    if let Some(menu) = &mut ui.dropdown {
+                        menu.dirty |= menu.keyboard;
+                        menu.keyboard = false;
+                    }
+                });
+                refresh_pointer(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_LOCAL | WM_APP_FIELD_LEAVE => {
+            let source = if msg == WM_MOUSELEAVE_LOCAL { hwnd } else { HWND(wp.0 as *mut _) };
+            with_ui(hwnd, |ui| {
+                if ui.tracking_mouse == source {
+                    ui.tracking_mouse = HWND::default();
+                }
+            });
+            refresh_pointer(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -617,16 +675,24 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             handle_lbutton_up(hwnd, lp);
             LRESULT(0)
         }
+        WM_CANCELMODE | WM_RBUTTONDOWN if menu_open(hwnd) => {
+            close_dropdown(hwnd);
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED => {
+            close_dropdown(hwnd);
             let dirty = with_ui(hwnd, |ui| ui.pressed.take().is_some()).unwrap_or(false);
             if dirty {
                 with_ui(hwnd, |ui| ui.scene_dirty = true);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+            refresh_pointer(hwnd);
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            handle_keydown(hwnd, wp);
+            if !matches!(wp.0, 0x0d | 0x20) || lp.0 & (1 << 30) == 0 {
+                handle_keydown(hwnd, wp);
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -643,11 +709,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_APP_CONNECT => {
-            execute(hwnd, Cmd::Action);
-            LRESULT(0)
-        }
-        WM_APP_FIELD_CLICK => {
-            handle_field_click(hwnd);
+            connect_command(hwnd);
             LRESULT(0)
         }
         WM_APP_UI_PREVIEW => {
@@ -657,7 +719,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             if wp.0 == TIMER_MENU_CLOSE {
                 let _ = KillTimer(Some(hwnd), TIMER_MENU_CLOSE);
-                let _ = windows::Win32::UI::WindowsAndMessaging::EndMenu();
+                close_dropdown(hwnd);
+            } else if wp.0 == TIMER_ADAPTERS {
+                finish_scan(hwnd);
             } else if wp.0 == TIMER_ANIM {
                 handle_anim_timer(hwnd);
             }
@@ -668,6 +732,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_ACTIVATE => {
+            if wp.0 & 0xffff == 0 {
+                close_dropdown(hwnd);
+            }
             with_ui(hwnd, |ui| ui.scene_dirty = true);
             let _ = InvalidateRect(Some(hwnd), None, false);
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -676,7 +743,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let ctrl = with_ui(hwnd, |ui| {
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM);
                 let _ = KillTimer(Some(hwnd), TIMER_MENU_CLOSE);
-                ui.timer_running = false;
+                let _ = KillTimer(Some(hwnd), TIMER_ADAPTERS);
+                ui.timer_ms = 0;
                 ui.controller
             });
             if let Some(ctrl) = ctrl {
@@ -700,21 +768,21 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 // ---------------------------------------------------------------------------
 
 unsafe fn render_if_needed(hwnd: HWND) {
-    let need = with_ui(hwnd, |ui| {
-        let missing = ui.gfx.as_ref().is_none_or(|g| {
-            g.surface
-                .as_ref()
-                .is_none_or(|s| s.w != ui.layout.w || s.h != ui.layout.h)
-        });
-        ui.scene_dirty || missing
-    })
-    .unwrap_or(false);
-    if need {
-        with_ui(hwnd, |ui| {
+    with_ui(hwnd, |ui| {
+        let missing = ui.gfx.as_ref().and_then(|g| g.surface.as_ref())
+            .is_none_or(|s| s.w != ui.layout.w || s.h != ui.layout.h);
+        if ui.scene_dirty || missing {
             paint::render_scene(ui);
             ui.scene_dirty = false;
-        });
-    }
+        } else if let (Some(menu), Some(gfx)) = (&ui.dropdown, &mut ui.gfx) {
+            if menu.dirty {
+                if let Some(dc) = gfx.surface.as_ref().map(|s| s.hdc) {
+                    paint::draw_dropdown(gfx, dc, menu, Theme::for_dark(ui.dark), ui.hover, ui.pressed);
+                }
+            }
+        }
+        if let Some(menu) = &mut ui.dropdown { menu.dirty = false; }
+    });
 }
 
 unsafe fn handle_paint(hwnd: HWND) {
@@ -815,6 +883,25 @@ unsafe fn handle_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             with_ui(hwnd, |ui| ui.scene_dirty = true);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        0x0300 => {
+            // EN_CHANGE is synchronous. Read/write the native controls outside
+            // the borrow, including the nested notification when clearing a password.
+            let Some((user, pass)) = with_ui(hwnd, |ui| (ui.hwnd_user, ui.hwnd_pass)) else {
+                return;
+            };
+            let account = edit_text(user);
+            if ctl == pass {
+                with_ui(hwnd, |ui| {
+                    ui.password_owner = account.trim().to_owned();
+                    ui.password_edited = true;
+                });
+            } else if ctl == user && with_ui(hwnd, |ui| {
+                !ui.password_owner.is_empty() && ui.password_owner != account.trim()
+            }) == Some(true) {
+                mask_password(hwnd);
+                set_window_text(pass, "");
+            }
+        }
         _ => {}
     }
 }
@@ -822,6 +909,8 @@ unsafe fn handle_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
 struct SyncEffects {
     show_edits: bool,
     focus_main: bool,
+    mask_password: bool,
+    restore_password: bool,
 }
 
 fn bool01(v: bool) -> f32 {
@@ -839,22 +928,20 @@ fn apply_vm(ui: &mut Ui, vm: ViewModel, now: Instant) -> SyncEffects {
     ui.vm = vm;
     let toggles = ui.vm.toggles;
     let active = ui.vm.active;
+    if active && !prev_active {
+        ui.password_owner.clone_from(&ui.vm.account);
+        ui.password_edited = false;
+    }
 
     if ui.page_settings {
-        if toggles != prev_toggles {
-            for i in 0..4 {
-                if toggles[i] != prev_toggles[i] {
-                    if ui.reduced_motion {
-                        ui.switch_val[i] = bool01(toggles[i]);
-                        ui.switch_from[i] = ui.switch_val[i];
-                        ui.switch_to[i] = ui.switch_val[i];
-                    } else {
-                        ui.switch_from[i] = ui.switch_val[i];
-                        ui.switch_to[i] = bool01(toggles[i]);
-                    }
-                }
+        for i in 0..4 {
+            if toggles[i] != prev_toggles[i] {
+                ui.switch_to[i] = bool01(toggles[i]);
+                if ui.reduced_motion { ui.switch_val[i] = ui.switch_to[i]; }
+                ui.switch_from[i] = ui.switch_val[i];
+                ui.switch_start[i] = now;
+                ui.switch_frames = 0;
             }
-            ui.switch_start = now;
         }
     } else {
         for i in 0..4 {
@@ -917,6 +1004,8 @@ fn apply_vm(ui: &mut Ui, vm: ViewModel, now: Instant) -> SyncEffects {
     SyncEffects {
         show_edits,
         focus_main,
+        mask_password: active || prev_active || ui.page_settings,
+        restore_password: prev_active && !active && toggles[1] && !ui.password_edited,
     }
 }
 
@@ -927,6 +1016,9 @@ unsafe fn sync_ui(hwnd: HWND) {
     let Some(vm) = controller::snapshot(ctrl) else {
         return;
     };
+    if vm.active {
+        close_dropdown(hwnd);
+    }
     let now = Instant::now();
     let effects = with_ui(hwnd, |ui| apply_vm(ui, vm, now));
     let Some(effects) = effects else {
@@ -934,6 +1026,19 @@ unsafe fn sync_ui(hwnd: HWND) {
     };
     let (user, pass) = with_ui(hwnd, |ui| (ui.hwnd_user, ui.hwnd_pass))
         .unwrap_or((HWND(std::ptr::null_mut()), HWND(std::ptr::null_mut())));
+    if effects.mask_password {
+        mask_password(hwnd);
+    }
+    // The UI may have been recreated while "remember" was off. Restore a
+    // newly remembered session only on return to the form, before showing it.
+    if effects.restore_password && GetWindowTextLengthW(pass) == 0 {
+        if let Some(saved) = controller::initial_fields(ctrl) {
+            if !saved.password.is_empty() && saved.username.trim() == edit_text(user).trim() {
+                set_window_text(pass, &saved.password);
+                with_ui(hwnd, |ui| ui.password_edited = false);
+            }
+        }
+    }
     if effects.focus_main {
         let _ = SetFocus(Some(hwnd));
     }
@@ -951,6 +1056,7 @@ unsafe fn sync_ui(hwnd: HWND) {
         }
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
+    refresh_pointer(hwnd);
     eval_anim_timer(hwnd);
 }
 
@@ -983,12 +1089,12 @@ unsafe fn handle_setting_change(hwnd: HWND) {
     });
     if invalidate || dark != new_dark {
         apply_window_frame(hwnd, new_dark);
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
     }
     eval_anim_timer(hwnd);
 }
 
-fn spinner_patch_rect(center: (i32, i32), dpi: u32, w: i32, h: i32) -> RECT {
+pub(super) fn spinner_patch_rect(center: (i32, i32), dpi: u32, w: i32, h: i32) -> RECT {
     let half = dip(dpi, 9.0).max(4);
     RECT {
         left: (center.0 - half).clamp(0, (w - 1).max(0)),
@@ -998,9 +1104,14 @@ fn spinner_patch_rect(center: (i32, i32), dpi: u32, w: i32, h: i32) -> RECT {
     }
 }
 
+fn spinner_eligible(page: bool, state: LinkState, reduced: bool, visible: bool) -> bool {
+    !page && state == LinkState::Connecting && !reduced && visible
+}
+
 unsafe fn tick_spinner(hwnd: HWND) {
     let mut patch_rect = None;
     with_ui(hwnd, |ui| {
+        if !spinner_eligible(ui.page_settings, ui.vm.link_state, ui.reduced_motion, true) { return; }
         let dpi = ui.dpi;
         let center = ui.layout.spinner_center;
         let w = ui.layout.w;
@@ -1009,6 +1120,7 @@ unsafe fn tick_spinner(hwnd: HWND) {
         let color = Theme::for_dark(ui.dark).accent;
         let pr = spinner_patch_rect(center, dpi, w, h);
         patch_rect = Some(pr);
+        if ui.scene_dirty { return; }
         let Some(gfx) = ui.gfx.as_mut() else {
             return;
         };
@@ -1041,77 +1153,87 @@ unsafe fn tick_spinner(hwnd: HWND) {
 }
 
 unsafe fn eval_anim_timer(hwnd: HWND) {
-    let Some((connecting, toggling, running, visible)) = with_ui(hwnd, |ui| {
-        let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
-        let connecting = ui.vm.link_state == LinkState::Connecting && !ui.reduced_motion && visible;
-        let toggling =
-            ui.page_settings && (0..4).any(|i| (ui.switch_val[i] - ui.switch_to[i]).abs() > 0.001);
-        (connecting, toggling, ui.timer_running, visible)
-    }) else {
-        return;
-    };
-    let _ = visible;
-    let need = connecting || toggling;
-    if need && !running {
-        let ok = SetTimer(Some(hwnd), TIMER_ANIM, ANIM_MS, None) != 0;
-        with_ui(hwnd, |ui| ui.timer_running = ok);
-    } else if !need && running {
-        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-        with_ui(hwnd, |ui| {
-            ui.timer_running = false;
-            if ui.page_settings {
-                for i in 0..4 {
-                    ui.switch_val[i] = ui.switch_to[i];
-                }
-            }
-        });
+    update_anim_timer(hwnd, IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool());
+}
+
+unsafe fn update_anim_timer(hwnd: HWND, visible: bool) {
+    let Some((need, running, dirty)) = with_ui(hwnd, |ui| {
+        let spinner = spinner_eligible(ui.page_settings, ui.vm.link_state, ui.reduced_motion, visible);
+        if !spinner {
+            if let Some(gfx) = ui.gfx.as_mut() { gfx.spinner_patch = None; }
+        }
+        let toggling = visible && ui.page_settings && !ui.reduced_motion && ui.switch_val != ui.switch_to;
+        let dirty = !visible && ui.switch_val != ui.switch_to;
+        if dirty {
+            ui.switch_val = ui.switch_to;
+            ui.scene_dirty = true;
+        }
+        let interval = if toggling { SWITCH_MS } else if spinner { SPINNER_MS } else { 0 };
+        (interval, ui.timer_ms, dirty)
+    }) else { return };
+    if dirty {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
+    if need == running { return; }
+    if running != 0 { let _ = KillTimer(Some(hwnd), TIMER_ANIM); }
+    let ok = need != 0 && SetTimer(Some(hwnd), TIMER_ANIM, need, None) != 0;
+    with_ui(hwnd, |ui| {
+        ui.timer_ms = if ok { need } else { 0 };
+        ui.spinner_last = Instant::now();
+        if !ok && need == SWITCH_MS {
+            ui.switch_val = ui.switch_to;
+            ui.scene_dirty = true;
+        }
+    });
+    if !ok && need == SWITCH_MS { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+fn switch_position(from: f32, to: f32, elapsed_ms: f32) -> f32 {
+    let duration = TOGGLE_MS * (to - from).abs().sqrt();
+    if elapsed_ms >= duration { return to; }
+    let t = elapsed_ms / duration;
+    // Smooth start and finish without jumping half the track in the first frame.
+    from + (to - from) * t * t * (3.0 - 2.0 * t)
 }
 
 unsafe fn handle_anim_timer(hwnd: HWND) {
     let now = Instant::now();
     let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+    if !visible {
+        update_anim_timer(hwnd, false);
+        return;
+    }
     let state = with_ui(hwnd, |ui| {
-        let mut toggle_changed = false;
-        if ui.page_settings {
-            for i in 0..4 {
-                let target = ui.switch_to[i];
-                let current = ui.switch_val[i];
-                if (current - target).abs() > 0.001 {
-                    let elapsed =
-                        now.saturating_duration_since(ui.switch_start).as_secs_f32() * 1000.0;
-                    let t = (elapsed / TOGGLE_MS).clamp(0.0, 1.0);
-                    let e = crate::ui::anim::ease_out_cubic(t);
-                    ui.switch_val[i] = if t >= 1.0 {
-                        target
-                    } else {
-                        ui.switch_from[i] + (target - ui.switch_from[i]) * e
-                    };
-                    toggle_changed = true;
+        if ui.timer_ms == 0 { return (false, false, None); }
+        let mut changed = [false; 4];
+        if ui.page_settings && !ui.reduced_motion {
+            for (i, moving) in changed.iter_mut().enumerate() {
+                if ui.switch_val[i] != ui.switch_to[i] {
+                    let elapsed = now.saturating_duration_since(ui.switch_start[i]).as_secs_f32() * 1000.0;
+                    ui.switch_val[i] = switch_position(ui.switch_from[i], ui.switch_to[i], elapsed);
+                    *moving = true;
                 }
             }
         }
-        let connecting = ui.vm.link_state == LinkState::Connecting && !ui.reduced_motion && visible;
+        let connecting = spinner_eligible(ui.page_settings, ui.vm.link_state, ui.reduced_motion, visible);
         if connecting {
-            let dt = now
-                .saturating_duration_since(ui.spinner_last)
-                .as_secs_f32()
-                .min(0.25);
+            let dt = now.saturating_duration_since(ui.spinner_last).as_secs_f32().min(0.25);
             ui.spinner_last = now;
             ui.spinner_angle = (ui.spinner_angle + dt / 0.8 * 360.0) % 360.0;
         }
-        if toggle_changed {
-            ui.scene_dirty = true;
-        }
-        (toggle_changed, connecting)
+        let moving = changed.contains(&true);
+        let patch = if moving {
+            ui.switch_frames += 1;
+            paint::update_switches(ui, changed)
+        } else { None };
+        (moving, connecting, patch)
     });
-    let Some((toggle_changed, connecting)) = state else {
-        return;
-    };
-    if toggle_changed {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    } else if connecting {
-        tick_spinner(hwnd);
+    if let Some((moving, connecting, patch)) = state {
+        if moving {
+            let _ = InvalidateRect(Some(hwnd), patch.as_ref().map(|r| r as *const RECT), false);
+        } else if connecting {
+            tick_spinner(hwnd);
+        }
     }
     eval_anim_timer(hwnd);
 }
@@ -1260,6 +1382,7 @@ unsafe fn relayout_window(hwnd: HWND, display_dpi: u32, anchor: Option<RECT>, wo
         ui.layout_in_progress = false;
         ui.scene_dirty = true;
     });
+    refresh_pointer(hwnd);
     let _ = InvalidateRect(Some(hwnd), None, false);
     eval_anim_timer(hwnd);
 }
@@ -1274,8 +1397,7 @@ fn lparam_xy(lp: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-fn hit_test(ui: &Ui, x: i32, y: i32) -> Hit {
-    let l = &ui.layout;
+fn hit_test(l: &Layout, page_settings: bool, active: bool, x: i32, y: i32) -> Hit {
     if paint::contains(l.btn_close, x, y) {
         return Hit::Close;
     }
@@ -1283,7 +1405,7 @@ fn hit_test(ui: &Ui, x: i32, y: i32) -> Hit {
         if paint::contains(l.btn_min, x, y) {
             return Hit::Min;
         }
-        if ui.page_settings {
+        if page_settings {
             if paint::contains(l.btn_back, x, y) {
                 return Hit::Settings;
             }
@@ -1300,32 +1422,26 @@ fn hit_test(ui: &Ui, x: i32, y: i32) -> Hit {
             return Hit::Drag;
         }
     }
-    if ui.page_settings {
-        for i in 0..4 {
-            if paint::contains(l.switch_rows[i], x, y) {
-                return Hit::Toggle(i);
-            }
-        }
+    if page_settings {
+        return l.switch_at(x, y).map_or(Hit::None, Hit::Toggle);
+    }
+    if paint::contains_round(l.action, l.dpi, 8.0, x, y) {
+        return Hit::Action;
+    }
+    if active {
         return Hit::None;
     }
-    if ui.vm.active {
-        return if paint::contains(l.action, x, y) {
-            Hit::Action
-        } else {
-            Hit::None
-        };
-    }
-    if paint::contains(l.field_user, x, y) {
+    if paint::contains_round(l.field_user, l.dpi, 8.0, x, y) {
         return Hit::UserField;
     }
-    if paint::contains(l.field_pass, x, y) {
-        return if paint::contains(l.eye, x, y) {
+    if paint::contains_round(l.field_pass, l.dpi, 8.0, x, y) {
+        return if paint::contains_round(l.eye, l.dpi, 6.0, x, y) {
             Hit::Eye
         } else {
             Hit::PassField
         };
     }
-    if paint::contains(l.field_adapter, x, y) {
+    if paint::contains_round(l.field_adapter, l.dpi, 8.0, x, y) {
         return Hit::Adapter;
     }
     if paint::contains(l.remember_hit, x, y) {
@@ -1333,9 +1449,6 @@ fn hit_test(ui: &Ui, x: i32, y: i32) -> Hit {
     }
     if paint::contains(l.auto_hit, x, y) {
         return Hit::Auto;
-    }
-    if paint::contains(l.action, x, y) {
-        return Hit::Action;
     }
     Hit::None
 }
@@ -1348,7 +1461,7 @@ fn hit_focus(hit: Hit) -> Focus {
         Hit::UserField => Focus::User,
         Hit::PassField => Focus::Pass,
         Hit::Eye => Focus::Eye,
-        Hit::Adapter => Focus::Adapter,
+        Hit::Adapter | Hit::OptionRow(_) => Focus::Adapter,
         Hit::Remember => Focus::Remember,
         Hit::Auto => Focus::Auto,
         Hit::Action => Focus::Action,
@@ -1458,81 +1571,94 @@ unsafe fn move_focus(hwnd: HWND, forward: bool) {
     }
 }
 
-unsafe fn handle_mouse_move(hwnd: HWND, lp: LPARAM) {
-    let (x, y) = lparam_xy(lp);
-    let info = with_ui(hwnd, |ui| {
-        let hit = hit_test(ui, x, y);
-        let old = ui.hover;
-        let changed = old != hit;
-        ui.hover = hit;
-        if ui.pressed.is_some_and(|p| p != hit) {
-            ui.pressed = None;
-            ui.scene_dirty = true;
-        }
-        let track = if !ui.tracking_mouse {
-            ui.tracking_mouse = true;
-            true
+fn cursor_for(layout: &Layout, hit: Hit, x: i32, y: i32) -> PCWSTR {
+    match hit {
+        Hit::UserField if paint::contains(layout.edit_user, x, y) => IDC_IBEAM,
+        Hit::PassField if paint::contains(layout.edit_pass, x, y) => IDC_IBEAM,
+        Hit::UserField | Hit::PassField | Hit::None | Hit::Drag => IDC_ARROW,
+        _ => IDC_HAND,
+    }
+}
+
+// A queued leave from one HWND may arrive after entry into another. Resolve
+// the current point in main-client pixels, even when the EDIT sent the event.
+unsafe fn refresh_pointer(hwnd: HWND) -> bool {
+    let capture = GetCapture();
+    if !capture.is_invalid() && capture != hwnd {
+        // Native EDIT owns the cursor while dragging a text selection.
+        return false;
+    }
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() {
+        return false;
+    }
+    let source = WindowFromPoint(pt);
+    if !ScreenToClient(hwnd, &mut pt).as_bool() {
+        return false;
+    }
+    let Some((cursor, changed, track)) = with_ui(hwnd, |ui| {
+        let inside = source == hwnd || source == ui.hwnd_user || source == ui.hwnd_pass;
+        let hit = if inside {
+            pointer_hit(ui, pt.x, pt.y)
         } else {
-            false
+            Hit::None
         };
-        if changed {
-            ui.scene_dirty = true;
+        let mut changed = ui.hover != hit;
+        ui.hover = hit;
+        if let Some(menu) = &mut ui.dropdown {
+            menu.dirty |= changed;
+            changed = menu.dirty;
+        } else {
+            ui.scene_dirty |= changed;
         }
-        (hit, changed, track)
-    });
-    let Some((hit, changed, track)) = info else {
-        return;
+        let track = inside && capture.is_invalid() && ui.tracking_mouse != source;
+        if !inside {
+            ui.tracking_mouse = HWND::default();
+        }
+        let cursor = (inside || capture == hwnd).then(|| cursor_for(&ui.layout, hit, pt.x, pt.y));
+        (cursor, changed, track)
+    }) else {
+        return false;
     };
     if track {
         let mut tme = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE,
-            hwndTrack: hwnd,
+            hwndTrack: source,
             dwHoverTime: 0,
         };
-        let _ = TrackMouseEvent(&mut tme);
-    }
-    let cursor = match hit {
-        Hit::Settings
-        | Hit::Min
-        | Hit::Close
-        | Hit::Eye
-        | Hit::Adapter
-        | Hit::Remember
-        | Hit::Auto
-        | Hit::Action
-        | Hit::Toggle(_) => IDC_HAND,
-        Hit::UserField | Hit::PassField => IDC_IBEAM,
-        Hit::None | Hit::Drag => IDC_ARROW,
-    };
-    if let Ok(c) = LoadCursorW(None, cursor) {
-        let _ = SetCursor(Some(c));
-    }
-    if changed {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
-unsafe fn handle_mouse_leave(hwnd: HWND) {
-    let changed = with_ui(hwnd, |ui| {
-        ui.tracking_mouse = false;
-        let changed = ui.hover != Hit::None;
-        ui.hover = Hit::None;
-        if changed {
-            ui.scene_dirty = true;
+        if TrackMouseEvent(&mut tme).is_ok() {
+            with_ui(hwnd, |ui| ui.tracking_mouse = source);
         }
-        changed
-    })
-    .unwrap_or(false);
+    }
     if changed {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
+    if let Some(cursor) = cursor.and_then(|id| LoadCursorW(None, id).ok()) {
+        let _ = SetCursor(Some(cursor));
+        return true;
+    }
+    false
 }
 
 unsafe fn handle_lbutton_down(hwnd: HWND, lp: LPARAM) {
     let (x, y) = lparam_xy(lp);
+    if menu_open(hwnd) {
+        let outside = with_ui(hwnd, |ui| {
+            let hit = pointer_hit(ui, x, y);
+            ui.pressed = Some(hit);
+            let Some(menu) = ui.dropdown.as_mut() else { return true; };
+            menu.dirty = true;
+            !paint::contains(menu.panel(ui.dpi), x, y)
+        });
+        if outside == Some(true) {
+            close_dropdown(hwnd);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
     let info = with_ui(hwnd, |ui| {
-        let hit = hit_test(ui, x, y);
+        let hit = hit_test(&ui.layout, ui.page_settings, ui.vm.active, x, y);
         let actual_pass = GetFocus() == ui.hwnd_pass;
         (hit, actual_pass)
     });
@@ -1583,16 +1709,34 @@ unsafe fn handle_lbutton_down(hwnd: HWND, lp: LPARAM) {
 
 unsafe fn handle_lbutton_up(hwnd: HWND, lp: LPARAM) {
     let (x, y) = lparam_xy(lp);
+    if menu_open(hwnd) {
+        let choice = with_ui(hwnd, |ui| {
+            let hit = pointer_hit(ui, x, y);
+            if let Some(menu) = &mut ui.dropdown { menu.dirty = true; }
+            (ui.pressed.take() == Some(hit)).then_some(hit)
+        });
+        if let Some(Some(Hit::OptionRow(slot))) = choice {
+            choose_adapter(hwnd, slot);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
     let info = with_ui(hwnd, |ui| {
-        let hit = hit_test(ui, x, y);
+        let hit = hit_test(&ui.layout, ui.page_settings, ui.vm.active, x, y);
         let pressed = ui.pressed.take();
         let page = ui.page_settings;
         (hit, pressed, page)
     });
-    let _ = ReleaseCapture();
+    if GetCapture() == hwnd {
+        let _ = ReleaseCapture();
+    }
     let Some((hit, pressed, page)) = info else {
         return;
     };
+    if pressed.is_some() {
+        with_ui(hwnd, |ui| ui.scene_dirty = true);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
     if pressed != Some(hit) || matches!(hit, Hit::None | Hit::Drag) {
         return;
     }
@@ -1606,29 +1750,34 @@ unsafe fn handle_lbutton_up(hwnd: HWND, lp: LPARAM) {
         Hit::Auto => Cmd::ToggleSetting(0),
         Hit::Action => Cmd::Action,
         Hit::Toggle(i) => Cmd::ToggleSetting(i),
-        Hit::None | Hit::Drag | Hit::UserField | Hit::PassField => return,
+        Hit::None | Hit::Drag | Hit::UserField | Hit::PassField | Hit::OptionRow(_) => return,
     };
     execute(hwnd, cmd);
 }
 
-unsafe fn handle_field_click(hwnd: HWND) {
-    let changed = with_ui(hwnd, |ui| {
-        let changed = ui.hover != Hit::None;
-        ui.hover = Hit::None;
-        ui.tracking_mouse = false;
-        if changed {
-            ui.scene_dirty = true;
-        }
-        changed
-    })
-    .unwrap_or(false);
-    if changed {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
 unsafe fn handle_keydown(hwnd: HWND, wp: WPARAM) {
     let key = wp.0 as u32;
+    if menu_open(hwnd) {
+        match key {
+            0x1b => close_dropdown(hwnd),
+            0x09 => close_dropdown(hwnd),
+            0x0d | 0x20 => {
+                if let Some(Some(slot)) = with_ui(hwnd, |ui| ui.dropdown.as_ref().map(|m| m.current)) {
+                    choose_adapter(hwnd, slot);
+                }
+            }
+            _ => {
+                with_ui(hwnd, |ui| {
+                    if let Some(menu) = &mut ui.dropdown {
+                        menu.navigate(key);
+                        ui.pressed = None;
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        if key != 0x09 { return; }
+    }
     match key {
         0x09 => {
             // Tab / Shift+Tab
@@ -1753,7 +1902,8 @@ unsafe fn apply_setting(hwnd: HWND, index: usize, value: Option<bool>) {
         .map(|vm| vm.toggles[index])
         .unwrap_or(false);
     let value = value.unwrap_or(!current);
-    if let Err(e) = controller::toggle_setting(ctrl, index, value) {
+    let draft = (index == 1 && value).then(|| read_draft(hwnd)).flatten();
+    if let Err(e) = controller::toggle_setting(ctrl, index, value, draft.as_ref()) {
         let msg = wide(&format!("无法保存设置：{e}"));
         let _ = MessageBoxW(
             Some(hwnd),
@@ -1765,62 +1915,68 @@ unsafe fn apply_setting(hwnd: HWND, index: usize, value: Option<bool>) {
     sync_ui(hwnd);
 }
 
-unsafe fn toggle_eye(hwnd: HWND) {
-    let info = with_ui(hwnd, |ui| {
-        let next = !ui.pass_revealed;
-        ui.pass_revealed = next;
-        ui.scene_dirty = true;
-        (next, ui.hwnd_pass)
-    });
-    let Some((next, pass)) = info else {
-        return;
-    };
-    if !pass.0.is_null() {
-        let _ = SendMessageW(
-            pass,
-            EM_SETPASSWORDCHAR,
-            Some(WPARAM(if next { 0 } else { 0x2022 })),
-            None,
-        );
-        let _ = InvalidateRect(Some(pass), None, false);
-    }
-    let _ = InvalidateRect(Some(hwnd), None, false);
+pub(super) unsafe fn mask_password(hwnd: HWND) {
+    set_password_revealed(hwnd, false);
 }
 
-unsafe fn action_command(hwnd: HWND) {
-    let Some(ctrl) = with_ui(hwnd, |ui| ui.controller) else {
-        return;
-    };
-    let Some(vm) = controller::snapshot(ctrl) else {
-        return;
-    };
-    if vm.active {
-        controller::disconnect_from_ui(ctrl);
-        sync_ui(hwnd);
-        return;
+unsafe fn set_password_revealed(hwnd: HWND, reveal: bool) {
+    let Some(pass) = with_ui(hwnd, |ui| ui.hwnd_pass) else { return };
+    let mask = if reveal { 0 } else { PASSWORD_MASK };
+    if SendMessageW(pass, EM_GETPASSWORDCHAR, None, None).0 as usize != mask {
+        let _ = SendMessageW(pass, EM_SETPASSWORDCHAR, Some(WPARAM(mask)), None);
+        let _ = InvalidateRect(Some(pass), None, false);
     }
-    if !vm.connect_enabled {
-        let msg = wide(&vm.status_detail);
-        let _ = MessageBoxW(
-            Some(hwnd),
-            PCWSTR(msg.as_ptr()),
-            w!("drcom4scut"),
-            MB_OK | MB_ICONWARNING,
-        );
-        return;
+    let changed = with_ui(hwnd, |ui| {
+        let changed = ui.pass_revealed != reveal;
+        ui.pass_revealed = reveal;
+        ui.scene_dirty |= changed;
+        changed
+    });
+    if changed == Some(true) {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
+}
+
+unsafe fn toggle_eye(hwnd: HWND) {
+    if let Some(Some(reveal)) = with_ui(hwnd, |ui| {
+        (!ui.page_settings && !ui.vm.active).then_some(!ui.pass_revealed)
+    }) {
+        set_password_revealed(hwnd, reveal);
+    }
+}
+
+unsafe fn connect_command(hwnd: HWND) {
+    let Some(ctrl) = with_ui(hwnd, |ui| (!ui.page_settings).then_some(ui.controller)).flatten() else { return };
+    if controller::snapshot(ctrl).is_none_or(|vm| vm.active) { return; }
+    mask_password(hwnd);
     let draft = read_draft(hwnd);
-    controller::submit_connect(ctrl, draft);
+    if let Some(detail) = controller::submit_connect(ctrl, draft) {
+        if !with_ui(hwnd, |ui| ui.preview).unwrap_or(true) {
+            let msg = wide(&detail);
+            let _ = MessageBoxW(Some(hwnd), PCWSTR(msg.as_ptr()), w!("drcom4scut"), MB_OK | MB_ICONWARNING);
+        }
+    }
     sync_ui(hwnd);
 }
 
+unsafe fn action_command(hwnd: HWND) {
+    let Some(ctrl) = with_ui(hwnd, |ui| (!ui.page_settings).then_some(ui.controller)).flatten() else { return };
+    if controller::snapshot(ctrl).is_some_and(|vm| vm.active) {
+        mask_password(hwnd);
+        controller::disconnect_from_ui(ctrl);
+        sync_ui(hwnd);
+    } else {
+        connect_command(hwnd);
+    }
+}
+
 unsafe fn open_settings(hwnd: HWND, open: bool) {
+    close_dropdown(hwnd);
     let info = with_ui(hwnd, |ui| {
         if ui.page_settings == open {
             return None;
         }
         ui.page_settings = open;
-        ui.pass_revealed = false;
         ui.hover = Hit::None;
         ui.pressed = None;
         ui.focus = Focus::Settings;
@@ -1835,7 +1991,7 @@ unsafe fn open_settings(hwnd: HWND, open: bool) {
             ui.switch_val = sw;
             ui.switch_from = sw;
             ui.switch_to = sw;
-            ui.switch_start = Instant::now();
+            ui.switch_start = [Instant::now(); 4];
         }
         let show_edits = !open && !ui.vm.active;
         Some((ui.hwnd_user, ui.hwnd_pass, show_edits, ui.keyboard))
@@ -1843,10 +1999,7 @@ unsafe fn open_settings(hwnd: HWND, open: bool) {
     let Some(Some((user, pass, show_edits, keyboard))) = info else {
         return;
     };
-    if !pass.0.is_null() {
-        let _ = SendMessageW(pass, EM_SETPASSWORDCHAR, Some(WPARAM(0x2022)), None);
-        let _ = InvalidateRect(Some(pass), None, false);
-    }
+    mask_password(hwnd);
     let show = if show_edits { SW_SHOWNA } else { SW_HIDE };
     if !user.0.is_null() && !pass.0.is_null() {
         let _ = ShowWindow(user, show);
@@ -1862,6 +2015,7 @@ unsafe fn open_settings(hwnd: HWND, open: bool) {
     });
     let _ = SetFocus(Some(hwnd));
     let _ = InvalidateRect(Some(hwnd), None, false);
+    refresh_pointer(hwnd);
     eval_anim_timer(hwnd);
 }
 
@@ -1871,9 +2025,8 @@ unsafe fn clear_fields(hwnd: HWND) {
     };
     let _ = SetWindowTextW(user, w!(""));
     let _ = SetWindowTextW(pass, w!(""));
-    let _ = SendMessageW(pass, EM_SETPASSWORDCHAR, Some(WPARAM(0x2022)), None);
+    mask_password(hwnd);
     with_ui(hwnd, |ui| {
-        ui.pass_revealed = false;
         ui.focus = Focus::None;
         ui.keyboard = false;
         ui.hover = Hit::None;
@@ -1885,77 +2038,99 @@ unsafe fn clear_fields(hwnd: HWND) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
-unsafe fn open_adapter_menu(hwnd: HWND) {
-    let info = with_ui(hwnd, |ui| {
-        let autoclose = ui.preview_menu_autoclose;
-        ui.preview_menu_autoclose = false;
-        ui.hover = Hit::None;
+fn pointer_hit(ui: &Ui, x: i32, y: i32) -> Hit {
+    if let Some(menu) = &ui.dropdown {
+        if paint::contains_round(ui.layout.field_adapter, ui.dpi, 8.0, x, y) {
+            return Hit::Adapter;
+        }
+        return menu.at(ui.dpi, x, y).map_or(Hit::None, Hit::OptionRow);
+    }
+    hit_test(&ui.layout, ui.page_settings, ui.vm.active, x, y)
+}
+
+unsafe fn menu_open(hwnd: HWND) -> bool {
+    with_ui(hwnd, |ui| ui.dropdown.is_some()).unwrap_or(false)
+}
+
+unsafe fn close_dropdown(hwnd: HWND) {
+    if with_ui(hwnd, |ui| {
+        if ui.dropdown.take().is_none() { return false; }
         ui.pressed = None;
         ui.scene_dirty = true;
-        (ui.controller, ui.layout.field_adapter, autoclose)
-    });
-    let Some((ctrl, field, autoclose)) = info else {
-        return;
-    };
+        true
+    }) != Some(true) { return; }
+    let _ = KillTimer(Some(hwnd), TIMER_MENU_CLOSE);
+    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+    refresh_pointer(hwnd);
     let _ = InvalidateRect(Some(hwnd), None, false);
-    let Some((list, selected)) = controller::adapters_for_menu(ctrl) else {
-        return;
-    };
-    let Ok(menu) = CreatePopupMenu() else {
-        return;
-    };
-    let append = |id: usize, text: &str, checked: bool| {
-        let wide = wide(text);
-        let flags = if checked {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
-    };
-    append(1, "自动选择", selected == 0);
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
-    for (i, adapter) in list.iter().enumerate() {
-        let label = format!(
-            "{}    {}",
-            adapter.display_name().replace('&', "&&"),
-            if adapter.is_up {
-                "已连接"
-            } else {
-                "未连接"
-            }
-        );
-        append(i + 2, &label, selected == i as i32 + 1);
-    }
-    let mut pt = POINT {
-        x: field.left,
-        y: field.bottom + dip(1, 2.0),
-    };
-    let _ = ClientToScreen(hwnd, &mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    if autoclose {
-        let _ = SetTimer(Some(hwnd), TIMER_MENU_CLOSE, 40, None);
-    }
-    let choice = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-        pt.x,
-        pt.y,
-        Some(0),
-        hwnd,
-        None,
-    )
-    .0;
-    if autoclose {
-        let _ = KillTimer(Some(hwnd), TIMER_MENU_CLOSE);
-    }
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(menu);
-    if choice > 0 && IsWindow(Some(hwnd)).as_bool() {
-        let new_sel = if choice == 1 { 0 } else { choice - 1 };
-        controller::set_adapter(ctrl, new_sel);
+}
+
+unsafe fn choose_adapter(hwnd: HWND, slot: usize) {
+    close_dropdown(hwnd);
+    if let Some(ctrl) = with_ui(hwnd, |ui| ui.controller) {
+        controller::set_adapter(ctrl, slot as i32);
         sync_ui(hwnd);
     }
+}
+
+unsafe fn open_adapter_menu(hwnd: HWND) {
+    let Some(Some((ctrl, keyboard, preview, scan))) = with_ui(hwnd, |ui| {
+        (!ui.page_settings && !ui.vm.active && ui.dropdown.is_none())
+            .then_some((ui.controller, ui.keyboard, ui.preview, ui.scan.is_none()))
+    }) else { return };
+    let Some((list, selected)) = controller::adapters_for_menu(ctrl, None) else { return };
+    let simulate = preview && list.len() == 2 && std::env::args().any(|s| s == "--preview-slow-adapters");
+    let simulated_list = simulate.then(|| list.clone());
+    set_focus(hwnd, Focus::Adapter, keyboard);
+    with_ui(hwnd, |ui| {
+        ui.dropdown = Some(Dropdown::new(list, selected, keyboard));
+        ui.pressed = None;
+        ui.scene_dirty = true;
+    });
+    let _ = SetCapture(hwnd);
+    refresh_pointer(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    // Never block the first paint on GetAdaptersAddresses. A quick reopen
+    // shares the same scan. The worker owns no HWND or UI state.
+    if scan && (!preview || simulate) {
+        let scan_job = std::thread::Builder::new().spawn(move || {
+            if let Some(mut list) = simulated_list {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                for i in 3..=6 {
+                    list.push(crate::model::Adapter {
+                        id: format!("preview-{i}"), mac: String::new(), is_up: false,
+                        name: format!("以太网 {i} · USB Gigabit Network Adapter"),
+                        has_ipv4_gateway: false,
+                    });
+                }
+                list
+            } else {
+                crate::adapters::enumerate()
+            }
+        });
+        if let Ok(job) = scan_job {
+            if SetTimer(Some(hwnd), TIMER_ADAPTERS, 32, None) != 0 {
+                with_ui(hwnd, |ui| ui.scan = Some(job));
+            }
+        }
+    }
+}
+
+unsafe fn finish_scan(hwnd: HWND) {
+    let Some(Some((ctrl, job))) = with_ui(hwnd, |ui| {
+        // Never change a slot's meaning between mouse-down and mouse-up.
+        if ui.pressed.is_some() || !ui.scan.as_ref()?.is_finished() { return None; }
+        Some((ui.controller, ui.scan.take()?))
+    }) else { return };
+    let _ = KillTimer(Some(hwnd), TIMER_ADAPTERS);
+    let Ok(fresh) = job.join() else { return };
+    let Some((list, selected)) = controller::adapters_for_menu(ctrl, Some(fresh)) else { return };
+    with_ui(hwnd, |ui| {
+        if let Some(menu) = &mut ui.dropdown {
+            menu.refresh(list, selected);
+        }
+    });
+    sync_ui(hwnd);
 }
 
 unsafe fn handle_preview_ui(hwnd: HWND, cmd: usize, arg: usize) {
@@ -1967,8 +2142,8 @@ unsafe fn handle_preview_ui(hwnd: HWND, cmd: usize, arg: usize) {
         PREVIEW_CMD_OPEN_SETTINGS => execute(hwnd, Cmd::OpenSettings(true)),
         PREVIEW_CMD_CLOSE_SETTINGS => execute(hwnd, Cmd::OpenSettings(false)),
         PREVIEW_CMD_MENU_AUTOCLOSE => {
-            with_ui(hwnd, |ui| ui.preview_menu_autoclose = true);
             execute(hwnd, Cmd::OpenAdapterMenu);
+            let _ = SetTimer(Some(hwnd), TIMER_MENU_CLOSE, 40, None);
         }
         PREVIEW_CMD_THEME_DARK | PREVIEW_CMD_THEME_LIGHT | PREVIEW_CMD_THEME_SYSTEM => {
             with_ui(hwnd, |ui| {
@@ -2008,29 +2183,23 @@ unsafe fn handle_preview_ui(hwnd: HWND, cmd: usize, arg: usize) {
             apply_setting(hwnd, c - PREVIEW_CMD_TOGGLE_SETTING, Some(arg != 0));
         }
         PREVIEW_CMD_QUERY => {
-            let state = with_ui(hwnd, |ui| {
-                let ulen = edit_text(ui.hwnd_user).chars().count();
-                let plen = edit_text(ui.hwnd_pass).chars().count();
-                format!(
-                    "link={:?};page={};focus={:?};toggles={}{}{}{};adapter={};eye={};keyboard={};dpi={};dark={};ulen={};plen={}",
-                    ui.vm.link_state,
-                    ui.page_settings as u8,
-                    ui.focus,
-                    ui.vm.toggles[0] as u8,
-                    ui.vm.toggles[1] as u8,
-                    ui.vm.toggles[2] as u8,
-                    ui.vm.toggles[3] as u8,
-                    ui.vm.adapter_sel,
-                    ui.pass_revealed as u8,
-                    ui.keyboard as u8,
-                    ui.dpi,
-                    ui.dark as u8,
-                    ulen,
-                    plen,
-                )
+            let info = with_ui(hwnd, |ui| {
+                (ui.hwnd_user, ui.hwnd_pass, format!(
+                    "link={:?};page={};focus={:?};toggles={}{}{}{};adapter={};eye={};keyboard={};dpi={};dark={};timer={};angle={};ready={};menu={};frames={};cards={};",
+                    ui.vm.link_state, ui.page_settings as u8, ui.focus,
+                    ui.vm.toggles[0] as u8, ui.vm.toggles[1] as u8,
+                    ui.vm.toggles[2] as u8, ui.vm.toggles[3] as u8,
+                    ui.vm.adapter_sel, ui.pass_revealed as u8, ui.keyboard as u8,
+                    ui.dpi, ui.dark as u8, (ui.timer_ms != 0) as u8, ui.spinner_angle as u32,
+                    ui.vm.connect_enabled as u8, ui.dropdown.is_some() as u8, ui.switch_frames,
+                    ui.dropdown.as_ref().map_or(0, |m| m.list.len()),
+                ))
             });
-            if let Some(state) = state {
-                set_window_text(hwnd, &state);
+            if let Some((user, pass, state)) = info {
+                let mask = SendMessageW(pass, EM_GETPASSWORDCHAR, None, None).0;
+                let ulen = GetWindowTextLengthW(user);
+                let plen = GetWindowTextLengthW(pass);
+                set_window_text(hwnd, &format!("{state}mask={mask};ulen={ulen};plen={plen}"));
             }
         }
         _ => {}
@@ -2038,18 +2207,98 @@ unsafe fn handle_preview_ui(hwnd: HWND, cmd: usize, arg: usize) {
 }
 
 unsafe fn handle_close(hwnd: HWND) {
-    let info = with_ui(hwnd, |ui| (ui.controller, ui.vm.minimize_to_tray));
-    let Some((ctrl, minimize)) = info else {
-        return;
-    };
+    close_dropdown(hwnd);
+    let Some(controller) = with_ui(hwnd, |ui| ui.controller) else { return };
+    if !controller::finish_preferences(controller, true) { return; }
+    sync_ui(hwnd);
+    let Some((ctrl, minimize)) = with_ui(hwnd, |ui| {
+        if ui.closing { return None; }
+        ui.closing = true;
+        Some((ui.controller, ui.vm.minimize_to_tray))
+    }).flatten() else { return };
+    mask_password(hwnd);
     if !minimize {
-        let _ = PostMessageW(Some(ctrl), super::WM_APP_EXIT, WPARAM(0), LPARAM(0));
-        return;
+        if PostMessageW(Some(ctrl), super::WM_APP_EXIT, WPARAM(0), LPARAM(0)).is_ok() { return; }
+    } else if controller::request_close_to_tray(ctrl, hwnd, read_draft(hwnd)) {
+        if DestroyWindow(hwnd).is_ok() { return; }
     }
-    let Some(draft) = read_draft(hwnd) else {
-        return;
-    };
-    if controller::request_close_to_tray(ctrl, hwnd, draft) {
-        let _ = DestroyWindow(hwnd);
+    with_ui(hwnd, |ui| ui.closing = false);
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    const DPIS: [u32; 10] = [93, 96, 120, 144, 168, 192, 216, 240, 264, 288];
+
+    #[test]
+    fn switch_ends_exactly_and_can_reverse_without_jumping() {
+        let mid = switch_position(0.0, 1.0, TOGGLE_MS / 2.0);
+        assert_eq!(mid, 0.5);
+        assert_eq!(switch_position(mid, 0.0, 0.0), mid);
+        assert_eq!(switch_position(mid, 0.0, TOGGLE_MS), 0.0);
+        assert_eq!(switch_position(1.0, 1.0, 0.0), 1.0);
+        assert_eq!(switch_position(0.0, 1.0, TOGGLE_MS), 1.0);
+    }
+
+    #[test]
+    fn text_cursor_stops_at_each_native_edit_edge() {
+        for dpi in DPIS {
+            let l = Layout::new(dpi, dip(dpi, 21.0));
+            for (r, field) in [(l.edit_user, Hit::UserField), (l.edit_pass, Hit::PassField)] {
+                let mid = (r.top + r.bottom) / 2;
+                for (x, y, text) in [
+                    (dip(dpi, 40.0), mid, false),
+                    (dip(dpi, 76.0), mid, false),
+                    (r.left - 1, mid, false),
+                    (r.left, mid, true),
+                    (r.right - 1, mid, true),
+                    (r.right, mid, false),
+                    (r.left, r.top - 1, false),
+                    (r.left, r.top, true),
+                    (r.left, r.bottom - 1, true),
+                    (r.left, r.bottom, false),
+                ] {
+                    let hit = hit_test(&l, false, false, x, y);
+                    assert_eq!(hit, field);
+                    let expected = if text { IDC_IBEAM } else { IDC_ARROW };
+                    assert!(cursor_for(&l, hit, x, y) == expected, "{dpi} at {x},{y}");
+                    assert_eq!(hit_test(&l, false, true, x, y), Hit::None);
+                }
+            }
+            let y = (l.eye.top + l.eye.bottom) / 2;
+            assert_eq!(hit_test(&l, false, false, l.eye.left - 1, y), Hit::PassField);
+            let hit = hit_test(&l, false, false, l.eye.left, y);
+            assert_eq!(hit, Hit::Eye);
+            assert!(cursor_for(&l, hit, l.eye.left, y) == IDC_HAND);
+            assert_eq!(hit_test(&l, false, false, l.eye.right, y), Hit::PassField);
+        }
+    }
+
+    #[test]
+    fn settings_switches_use_painted_endcaps_and_exclude_row_space() {
+        for dpi in DPIS {
+            let l = Layout::new(dpi, dip(dpi, 18.0));
+            for (i, r) in l.switch_tracks.iter().enumerate() {
+                let x = (r.left + r.right) / 2;
+                let y = (r.top + r.bottom) / 2;
+                for (px, py) in [
+                    (r.left, y), (r.right - 1, y), (x, r.top), (x, r.bottom - 1), (x, y),
+                ] {
+                    let hit = hit_test(&l, true, false, px, py);
+                    assert_eq!(hit, Hit::Toggle(i));
+                    assert!(cursor_for(&l, hit, px, py) == IDC_HAND);
+                }
+                for (px, py) in [
+                    (r.left - 1, y), (r.right, y), (x, r.top - 1), (x, r.bottom),
+                    (r.left, r.top), (r.right - 1, r.bottom - 1),
+                    (dip(dpi, 90.0), y), (x, l.switch_rows[i].bottom - 1),
+                ] {
+                    let hit = hit_test(&l, true, true, px, py);
+                    assert_eq!(hit, Hit::None);
+                    assert!(cursor_for(&l, hit, px, py) == IDC_ARROW);
+                }
+            }
+        }
     }
 }

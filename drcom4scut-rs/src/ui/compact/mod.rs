@@ -9,6 +9,7 @@
 
 mod assets;
 mod controller;
+mod dropdown;
 mod paint;
 pub(crate) mod window;
 
@@ -21,7 +22,8 @@ pub const WM_APP_OPEN: u32 = WM_APP + 10;
 pub const WM_APP_CONNECT: u32 = WM_APP + 11;
 pub const WM_APP_DISCONNECT: u32 = WM_APP + 12;
 pub const WM_APP_EXIT: u32 = WM_APP + 13;
-pub const WM_APP_FIELD_CLICK: u32 = WM_APP + 14;
+pub const WM_APP_FIELD_LEAVE: u32 = WM_APP + 14;
+pub(crate) const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
 pub const WM_APP_LAYOUT: u32 = WM_APP + 15;
 pub const WM_APP_FOCUS_NEXT: u32 = WM_APP + 16;
 pub const WM_APP_STATE: u32 = WM_APP + 17;
@@ -59,6 +61,10 @@ pub const PREVIEW_CMD_SET_ADAPTER: usize = 202;
 /// Copies a compact, non-secret diagnostic state string into the window title
 /// so automated preview tests can assert state without reading pixels.
 pub const PREVIEW_CMD_QUERY: usize = 200;
+/// Controller-only fault injection. Not accepted by the production GUI.
+const PREVIEW_RETRY_SESSION: usize = 7;
+const PREVIEW_TRAY_UNAVAILABLE: usize = 8;
+const PREVIEW_BLOCK_CONNECT: usize = 9;
 
 /// Handle to the hidden controller window. The controller state is owned by
 /// the window (`GWLP_USERDATA`) and is valid until the window is destroyed.
@@ -84,7 +90,7 @@ pub fn run(Controller(hwnd): Controller) {
     let _ = hwnd;
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

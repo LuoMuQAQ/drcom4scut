@@ -1,0 +1,8 @@
+﻿exe=ui_preview-baseline.exe
+exe_bytes=2400256
+cpu state=silent-controller-only percent_of_one_core=0.000 sample_seconds=3 cpu_ms=0.0
+cpu state=light-window-open percent_of_one_core=0.000 sample_seconds=3 cpu_ms=0.0
+cpu state=controller-only-after-close percent_of_one_core=0.000 sample_seconds=3 cpu_ms=0.0
+state=silent-controller-only working_set_bytes=9670656 private_bytes=1601536 private_ws_bytes=1126400 peak_ws_bytes=9670656 gdi=0 user=3 handles=114 threads=4
+state=light-window-open working_set_bytes=16617472 private_bytes=3895296 private_ws_bytes=3002368 peak_ws_bytes=16736256 gdi=43 user=18 handles=141 threads=4
+state=controller-only-after-close working_set_bytes=15441920 private_bytes=2629632 private_ws_bytes=1769472 peak_ws_bytes=16736256 gdi=12 user=14 handles=140 threads=4

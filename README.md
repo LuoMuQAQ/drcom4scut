@@ -1,14 +1,14 @@
-# drcom4scut Windows GUI 0.3.10
+# drcom4scut Windows GUI 0.3.11
 
 基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 图形客户端。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
 
-工作区已完成原生 Win32 / GDI / GDI+ 紧凑界面重构，沿用 0.3.10 的认证核心和设置格式。本次本地构建尚未发布；已发布的 `windows-v0.3.10` 标记早于本次 UI 重构，不能把本地产物当作该 Release。
+Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，沿用上一版认证核心和设置格式。
 
 ## 下载和安装
 
-前往 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest)，下载 **drcom4scut-Setup-0.3.10.exe** 安装版。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
+前往 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest)，下载 **drcom4scut-Setup-0.3.11.exe** 安装版。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
 
-也提供 **drcom4scut-Portable-0.3.10-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+也提供 **drcom4scut-Portable-0.3.11-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -17,7 +17,7 @@
 在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\drcom4scut-Setup-0.3.10.exe `
+$p = Start-Process -FilePath .\drcom4scut-Setup-0.3.11.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -42,7 +42,7 @@ Get-Content .\install-result.json
 ## 功能
 
 - 原生 Win32 主窗口固定为 352 × 392 DIP，支持浅色和深色。登录、连接状态、偏好设置共用同一窗口尺寸，已连接时隐藏凭据输入框。
-- 账号和密码由 Windows 原生 EDIT 处理，自绘界面只负责布局和焦点；网卡使用系统原生弹出菜单。安装、卸载同样使用 Win32。
+- 账号和密码由 Windows 原生 EDIT 处理。网卡下拉列表沿用当前窗口的配色，先显示缓存，再在后台刷新。可用滚轮或方向键浏览，按 Enter 选择、Esc 取消。安装、卸载同样使用 Win32。
 - 隐藏控制器与按需主窗口分离：静默自启只运行后台控制器；关闭到托盘会销毁主窗口、字体、DIB、SVG 缓存和 GDI+ 会话，认证继续，重新打开时重建并恢复状态。
 - 事件驱动绘制，无空闲动画或持续渲染；仅连接中运行轻量 spinner，并遵循系统“减少动画”设置。
 - EAP/UDP 主循环在空闲时阻塞等待事件，收到报文或通知即唤醒；保留现有处理优先级和 10 ms 的工作线程检查兜底。
@@ -59,11 +59,11 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI / 安装包的公开版本号从 **0.3.1** 开始，与上游最新 Release 编号对齐；本次本地构建保持 **0.3.10**，与上游 `v0.3.1` 标记区分。本次构建尚未发布。
+Windows GUI、安装包和便携版的版本号为 **0.3.11**，源码标签为 [windows-v0.3.11](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.11)。
 
 内嵌认证核心基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），在上游之外加入环境变量凭据、移除密码日志，以及 GUI 退出时发送 EAPOL-Logoff 并随 GUI 结束。核心保持真实版本号，与 GUI 的发行版本独立；见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`。
 
-本次本地构建保持版本号 0.3.10，但尚未发布。已发布的 [windows-v0.3.10](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.10) 标记早于本次原生 UI 重构；原 `windows-v0.3.9` 与 `windows-v0.3.9-appfilter` 标签保持不变。界面验证、资源测量和 100 次开关压力测试见 [`drcom4scut-rs/NATIVE_UI_REPORT.md`](drcom4scut-rs/NATIVE_UI_REPORT.md)。
+界面验证、资源测量和开关窗口压力测试见[原生界面测试报告](drcom4scut-rs/NATIVE_UI_REPORT.md)。
 
 ## 构建
 

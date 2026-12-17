@@ -87,8 +87,7 @@ public static class NativeFootprint {
 
 $root = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Exe)) {
-    $releasePreview = Join-Path $root "target\release\examples\ui_preview.exe"
-    $Exe = if (Test-Path -LiteralPath $releasePreview) { $releasePreview } else { Join-Path $root "target\debug\examples\ui_preview.exe" }
+    $Exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe"
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $root "screens\perf" }
 $Exe = [System.IO.Path]::GetFullPath($Exe)
@@ -238,7 +237,7 @@ try {
 
     $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $OutDir "footprint.csv")
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("exe=$Exe")
+    $lines.Add("exe=$([IO.Path]::GetFileName($Exe))")
     $lines.Add(("exe_bytes=" + (Get-Item -LiteralPath $Exe).Length))
     foreach ($cpu in @(
         @{ Name = "silent-controller-only"; Data = $silentCpu },

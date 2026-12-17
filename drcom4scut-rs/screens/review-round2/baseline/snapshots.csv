@@ -1,0 +1,4 @@
+﻿"Label","WorkingSet","PrivateBytes","PrivateWorkingSet","PeakWorkingSet","Gdi","User","Handles","Threads","Cpu100ns","MainWindows"
+"ui-open-before-cycles","16650240","3895296","3010560","16769024","43","18","141","4","1093750","1"
+"ui-open-after-1000-cycles","18022400","5382144","4243456","18116608","43","18","142","3","391093750","1"
+"controller-only-after-cycles","16789504","4136960","3010560","18116608","12","14","141","3","391093750","0"

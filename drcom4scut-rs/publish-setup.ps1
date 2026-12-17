@@ -5,6 +5,7 @@
 param(
     [string]$BuildDirectory = (Join-Path ([System.IO.Path]::GetTempPath()) 'drcom4scut-rs-target'),
     [string]$PayloadDirectory = (Join-Path ([System.IO.Path]::GetTempPath()) 'drcom4scut-rs-payload'),
+    [string]$ReleaseDirectory = (Join-Path $PSScriptRoot 'release'),
     # The unversioned release\drcom4scutGUI.exe may be the copy a user is running.
     # Refresh it only when explicitly requested; the versioned artifact is canonical.
     [switch]$UpdateUnversioned
@@ -47,7 +48,7 @@ Write-Host 'Building setup with embedded payload...'
 & cargo "+$toolchain" build --locked --release --features embedded-fonts --target $target --bin drcom4scut-Setup
 if ($LASTEXITCODE -ne 0) { throw 'cargo build setup failed' }
 
-$rel = Join-Path $root 'release'
+$rel = [IO.Path]::GetFullPath($ReleaseDirectory)
 $relSetup = Join-Path $rel 'setup'
 New-Item -ItemType Directory -Force -Path $rel | Out-Null
 New-Item -ItemType Directory -Force -Path $relSetup | Out-Null

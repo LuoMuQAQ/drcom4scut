@@ -269,7 +269,7 @@ fn query_task_xml() -> String {
         .creation_flags(CREATE_NO_WINDOW.0)
         .output();
     match output {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => crate::platform::decode_task_output(&o.stdout),
         Err(_) => String::new(),
     }
 }

@@ -6,7 +6,8 @@
 #   powershell -NoProfile -File scripts\ui-smoke.ps1 [-Exe <ui_preview.exe>] [-OutDir <dir>]
 param(
     [string]$Exe = "",
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [switch]$MeasureSwitches
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
@@ -25,6 +26,8 @@ public static class NativeUi {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SendMessageBuf(IntPtr hwnd, uint msg, IntPtr wp, StringBuilder lp);
@@ -86,7 +89,7 @@ public static class NativeUi {
 [NativeUi]::SetProcessDPIAware() | Out-Null
 
 $root = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = Join-Path $root "target\debug\examples\ui_preview.exe" }
+if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe" }
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $root "screens\smoke" }
 $Exe = [System.IO.Path]::GetFullPath($Exe)
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
@@ -180,6 +183,34 @@ function Save-Shot([IntPtr]$Hwnd, [string]$Name) {
     $bmp.Dispose()
     Assert-True ([bool]$ok) ("captured {0} ({1}x{2})" -f $Name, $w, $h)
 }
+function Click-Client([IntPtr]$Ui, [int]$X, [int]$Y) {
+    $xy = $Y*65536 + $X
+    [void](Send-Msg $Ui 0x201 1 $xy)
+    [void](Send-Msg $Ui 0x202 0 $xy)
+}
+function Measure-SwitchFrames([IntPtr]$Ui) {
+    # Observe pixels from the preview back buffer at 125%, not timer messages.
+    [void](Send-Msg $Ui $WM_APP_UI_PREVIEW 10)
+    $bmp = New-Object System.Drawing.Bitmap(440,490)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        foreach ($n in 1..6) {
+            $seen = @{}
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            [void](Send-Msg $Ui $WM_APP_UI_PREVIEW 100 ($n % 2))
+            while ($clock.ElapsedMilliseconds -lt 260) {
+                $dc = $g.GetHdc()
+                $ok = [NativeUi]::PrintWindow($Ui, $dc, 2)
+                $g.ReleaseHdc($dc)
+                if (!$ok) { throw 'Switch capture failed' }
+                $key = $bmp.GetPixel(387,133).ToArgb()
+                if (!$seen.ContainsKey($key)) { $seen[$key] = $clock.ElapsedMilliseconds }
+                Start-Sleep -Milliseconds 3
+            }
+            Write-Host ("Switch {0} distinct track colors {1} at ms [{2}]" -f $n, $seen.Count, (($seen.Values | Sort-Object) -join ','))
+        }
+    } finally { $g.Dispose(); $bmp.Dispose() }
+}
 function Find-Edits([IntPtr]$Ui) {
     $all = [NativeUi]::Children($Ui, "Edit")
     $user = [IntPtr]::Zero
@@ -191,13 +222,17 @@ function Find-Edits([IntPtr]$Ui) {
 }
 
 $env:DRCOM_UI_SMOKE_RUN = "1"
-$proc = Start-Process -FilePath $Exe -ArgumentList "--ui-preview --preview-state=offline" -PassThru -WindowStyle Hidden
+$proc = Start-Process -FilePath $Exe -ArgumentList '--ui-preview --preview-state=offline --preview-light --preview-dpi=120 --preview-slow-adapters' -PassThru -WindowStyle Hidden
 try {
     $ctrl = Wait-Window ([uint32]$proc.Id) "DrcomNativeController" $false
     $ui = Wait-Window ([uint32]$proc.Id) "DrcomNativeMainWnd" $true
     Assert-True ($ctrl -ne [IntPtr]::Zero -and $ui -ne [IntPtr]::Zero) "preview controller and on-demand main window exist"
     Start-Sleep -Milliseconds 500
 
+    if ($MeasureSwitches) {
+        Measure-SwitchFrames $ui
+        return
+    }
     $edits = Find-Edits $ui
     Assert-True ($edits.Count -eq 2 -and $edits[0] -ne [IntPtr]::Zero -and $edits[1] -ne [IntPtr]::Zero) "two native EDIT controls exist (username and password)"
     $user = $edits[0]; $pass = $edits[1]
@@ -255,6 +290,8 @@ try {
     Post-Msg $ctrl $WM_APP_PREVIEW $CMD_TOGGLE_EYE 0
     Start-Sleep -Milliseconds 180
     Assert-True ((Get-Mask $pass) -eq $BULLET) "password is masked again before connecting"
+    [void](Send-Msg $ui $WM_APP_UI_PREVIEW $CMD_TOGGLE_EYE 0)
+    Assert-True ((Get-Mask $pass) -eq 0) 'password is revealed immediately before submission'
 
     # --- Adapter availability: unavailable adapter reaches Waiting ---------------
     [void](Send-Msg $ui $WM_APP_UI_PREVIEW $WM_USER_SET_ADAPTER 2)
@@ -265,7 +302,9 @@ try {
     Post-Msg $ctrl $WM_APP_PREVIEW $CMD_FOCUS_PASS 0
     Start-Sleep -Milliseconds 120
     [void](Send-Msg $pass $WM_KEYDOWN $VK_RETURN 0)   # native EDIT Enter -> WM_APP_CONNECT
+    [void](Send-Msg $pass $WM_KEYDOWN $VK_RETURN 0)   # duplicate queued connect must not cancel
     $state = Wait-State $ui $ctrl "link=Connecting" 2000
+    Assert-True ((Get-Mask $pass) -eq $BULLET -and $state -match 'eye=0') 'submission masks the same EDIT; duplicate Enter is idempotent'
     Save-Shot $ui "05-connecting.png"
     $state = Wait-State $ui $ctrl "link=Waiting" 4000
     Assert-True ($true) "Enter submits simulated connect; down adapter settles in Waiting (link=Waiting)"
@@ -300,13 +339,40 @@ try {
     Assert-True ((Get-Text $user) -eq "abc123") "edited username survives connect/disconnect"
     $state = Query-State $ui $ctrl
     Assert-True ($state -match "plen=9") "edited synthetic password survives connect/disconnect (length 9, value not logged)"
+    Assert-True ((Get-Mask $pass) -eq $BULLET -and $state -match 'eye=0') 'disconnect returns to a masked native EDIT'
     Save-Shot $ui "09-after-disconnect.png"
 
-    # --- Adapter popup menu opens and auto-closes without blocking the UI --------
+    # --- Adapter dropdown inside the fixed window ---------------------------------
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Click-Client $ui 205 320
+    $state = Query-State $ui $ctrl
+    Write-Host ("Dropdown click and state query {0:F2} ms" -f $clock.Elapsed.TotalMilliseconds)
+    Assert-True ($state -match 'menu=1;.*cards=2;') 'cached dropdown opens before the delayed scan finishes'
+    Save-Shot $ui '09a-dropdown.png'
+    [void](Wait-State $ui $ctrl 'menu=1;.*cards=6;' 2000)
+    [void](Send-Msg $ui $WM_KEYDOWN 0x23)
+    Save-Shot $ui '09b-dropdown-long.png'
+    [void](Send-Msg $ui $WM_KEYDOWN 0x0D)
+    Assert-True ((Query-State $ui $ctrl) -match 'adapter=6;.*menu=0;') 'End reaches the last newly discovered adapter'
+    Click-Client $ui 205 320
+    [void](Send-Msg $ui 0x020A (480 * 65536))
+    Click-Client $ui 160 375
+    Assert-True ((Query-State $ui $ctrl) -match 'adapter=0;.*menu=0;') 'wheel scrolls to automatic selection'
+    Click-Client $ui 205 320
+    [void](Send-Msg $ui $WM_KEYDOWN 0x28)
+    [void](Send-Msg $ui $WM_KEYDOWN 0x28)
+    [void](Send-Msg $ui $WM_KEYDOWN 0x0D)
+    Assert-True ((Query-State $ui $ctrl) -match 'adapter=2;.*menu=0;') 'Down and Enter select the next adapter'
+    Click-Client $ui 205 320
+    Click-Client $ui 160 415
+    Assert-True ((Query-State $ui $ctrl) -match 'adapter=1;.*menu=0;') 'mouse selection uses the visible row'
+    Click-Client $ui 205 320
+    Click-Client $ui 90 120
+    Assert-True ((Query-State $ui $ctrl) -match 'adapter=1;.*menu=0;') 'outside click dismisses without selecting'
     Post-Msg $ctrl $WM_APP_PREVIEW $CMD_MENU_AUTOCLOSE 0
     Start-Sleep -Milliseconds 500
     $state = Query-State $ui $ctrl
-    Assert-True ($state -match "link=Offline") "native adapter popup menu opens and auto-closes; UI stays responsive"
+    Assert-True ($state -match "link=Offline;.*menu=0;") "adapter dropdown auto-closes and UI stays responsive"
     Assert-True (!$proc.HasExited) "process remains alive after popup menu"
 
     # --- Runtime theme switch (simulated) ---------------------------------------
@@ -315,6 +381,10 @@ try {
     $state = Query-State $ui $ctrl
     Assert-True ($state -match "dark=1") "runtime theme command switches to dark appearance"
     Save-Shot $ui "10-dark.png"
+    Click-Client $ui 205 320
+    Save-Shot $ui '10a-dropdown-dark.png'
+    [void](Send-Msg $ui $WM_KEYDOWN $VK_ESCAPE)
+    Assert-True ((Query-State $ui $ctrl) -match 'adapter=1;.*menu=0;') 'Escape dismisses the dropdown only'
     Post-Msg $ctrl $WM_APP_PREVIEW $CMD_THEME_LIGHT 0
     Start-Sleep -Milliseconds 220
     $state = Query-State $ui $ctrl
@@ -340,7 +410,13 @@ try {
     [void](Send-Msg $ui $WM_KEYDOWN $VK_RIGHT 0)
     $state = Wait-State $ui $ctrl "toggles=0101" 1500
     Assert-True ($true) "Right arrow on focused Toggle(3) enables close-to-tray"
+    $moving = $state -match 'timer=1'
     Start-Sleep -Milliseconds 300
+    $state = Query-State $ui $ctrl
+    Assert-True ($state -match 'timer=0;') 'switch timer stops at rest'
+    if ($moving) {
+        Assert-True ($state -match 'frames=(\d+);' -and [int]$Matches[1] -gt 1) 'switch animation produces intermediate frames'
+    }
     Save-Shot $ui "11-settings-tray-on.png"
     [void](Send-Msg $ui $WM_KEYDOWN $VK_ESCAPE 0)
     $state = Wait-State $ui $ctrl "page=0" 1500
@@ -374,14 +450,147 @@ try {
     Assert-True (($state -match "plen=9") -and (Get-Mask $pass2) -eq $BULLET) "reopened window restores masked synthetic password (length 9)"
     Save-Shot $ui2 "12-reopened.png"
 
+    # Keep the connecting state stable while checking its interaction with settings.
+    Post-Msg $ctrl $WM_APP_PREVIEW 2
+    $state = Wait-State $ui2 $ctrl 'link=Connecting;page=0' 2000
+    $animated = $state -match 'timer=1'
+    Post-Msg $ctrl $WM_APP_PREVIEW $CMD_OPEN_SETTINGS
+    $state = Wait-State $ui2 $ctrl 'page=1;.*timer=0' 2000
+    $angle = [regex]::Match($state, 'angle=(\d+)').Value
+    Save-Shot $ui2 '13-connecting-settings.png'
+    Start-Sleep -Milliseconds 300
+    $state = Query-State $ui2 $ctrl
+    Assert-True ($state -match 'link=Connecting;page=1;.*timer=0' -and $state.Contains($angle)) 'settings pauses spinner and preserves the settings frame'
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW $CMD_TOGGLE_SETTING 1)
+    $state = Wait-State $ui2 $ctrl 'page=1;.*toggles=1101;.*timer=0' 2000
+    Assert-True ($state.Contains($angle)) 'settings switch settles without ticking the connection spinner'
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW $CMD_TOGGLE_SETTING 0)
+    [void](Send-Msg $ui2 $WM_KEYDOWN $VK_ESCAPE)
+    $state = Wait-State $ui2 $ctrl 'link=Connecting;page=0' 2000
+    Save-Shot $ui2 '14-return-to-connecting.png'
+    if ($animated) {
+        Assert-True ($state -match 'timer=1') 'returning to connecting resumes spinner'
+        [void][NativeUi]::ShowWindowAsync($ui2, 6)
+        [void](Wait-State $ui2 $ctrl 'timer=0' 2000)
+        Assert-True ($true) 'minimizing connecting stops the animation timer'
+        Post-Msg $ctrl $WM_APP_OPEN
+        [void](Wait-State $ui2 $ctrl 'timer=1' 2000)
+        Assert-True ($true) 'restore resumes the animation timer'
+    } else {
+        Write-Host 'Reduced motion: spinner timer already inactive on this host'
+    }
+    Post-Msg $ctrl $WM_APP_PREVIEW 0
+    [void](Wait-State $ui2 $ctrl 'link=Offline' 2000)
+
+    # Double close/reopen without a remembered password, then retry the same session.
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW ($CMD_TOGGLE_SETTING + 1) 0)
+    [void](Send-Msg $pass2 $WM_KEYDOWN $VK_RETURN)
+    [void](Wait-State $ui2 $ctrl 'link=Online' 4000)
+    for ($i = 0; $i -lt 2; $i++) {
+        [void](Send-Msg $ui2 $WM_CLOSE)
+        Assert-True (![NativeUi]::IsWindow($ui2)) 'active main window closes to simulated tray'
+        Post-Msg $ctrl $WM_APP_OPEN
+        $ui2 = Wait-Window ([uint32]$proc.Id) 'DrcomNativeMainWnd'
+        $state = Wait-State $ui2 $ctrl 'link=Online;.*toggles=0001;.*mask=8226;.*plen=0$' 2000
+        Assert-True ($true) 'recreated window does not restore unremembered password'
+    }
+    Post-Msg $ctrl $WM_APP_PREVIEW 7
+    [void](Wait-State $ui2 $ctrl 'link=Connecting' 2500)
+    [void](Wait-State $ui2 $ctrl 'link=Online' 4000)
+    Assert-True ($true) 'same synthetic session reconnects despite two empty replacement EDITs'
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW ($CMD_TOGGLE_SETTING + 1) 1)
+    Post-Msg $ctrl $WM_APP_PREVIEW $CMD_DISCONNECT
+    [void](Wait-State $ui2 $ctrl 'link=Offline' 2000)
+    Post-Msg $ctrl $WM_APP_PREVIEW 7
+    Start-Sleep -Milliseconds 250
+    Assert-True ((Query-State $ui2 $ctrl) -match 'link=Offline') 'manual disconnect prevents a pending retry'
+    $state = Query-State $ui2 $ctrl
+    Assert-True ($state -match 'toggles=0101;.*mask=8226;.*plen=9$') 'newly remembered session returns to the same masked form without reopening'
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW 20)
+    [void](Wait-State $ui2 $ctrl 'link=Online' 4000)
+    Assert-True ($true) 'immediate reconnect uses the restored credential'
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW $CMD_DISCONNECT)
+    [void](Wait-State $ui2 $ctrl 'link=Offline' 2000)
+
+    # Confirm original prerequisite error survives all manual connect entry points.
+    $pass2 = (Find-Edits $ui2)[1]
+    foreach ($fault in 1..3) {
+        Post-Msg $ctrl $WM_APP_PREVIEW 9 $fault
+        [void](Wait-State $ui2 $ctrl 'link=Error;.*ready=0' 2000)
+        [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW 20)
+        [void](Send-Msg $pass2 $WM_KEYDOWN $VK_RETURN)
+        Post-Msg $ctrl 0x800B
+        Start-Sleep -Milliseconds 250
+        Assert-True ((Query-State $ui2 $ctrl) -match 'link=Error;.*ready=0') "prerequisite fault $fault blocks action, Enter and tray Connect"
+    }
+    Post-Msg $ctrl $WM_APP_PREVIEW 9 0
+    [void](Wait-State $ui2 $ctrl 'link=Offline;.*ready=1' 2000)
+
+    # Exercise the real TaskbarCreated dispatch without touching Explorer.
+    $taskbarCreated = [NativeUi]::RegisterWindowMessage('TaskbarCreated')
+    Post-Msg $ctrl $WM_APP_PREVIEW 8 1
+    Post-Msg $ui2 $WM_CLOSE
+    $dialog = Wait-Window ([uint32]$proc.Id) '#32770'
+    Assert-True ($dialog -ne [IntPtr]::Zero -and [NativeUi]::IsWindow($ui2)) 'unavailable tray refuses to hide the only UI'
+    Post-Msg $dialog $WM_CLOSE
+    Post-Msg $ctrl $WM_APP_PREVIEW 8 0
+    Start-Sleep -Milliseconds 200
+    [void](Send-Msg $ui2 $WM_CLOSE)
+    Assert-True (![NativeUi]::IsWindow($ui2)) 'recovered tray allows closing the UI again'
+    Post-Msg $ctrl $WM_APP_PREVIEW 8 1
+    Post-Msg $ctrl $taskbarCreated
+    Start-Sleep -Milliseconds 250
+    Assert-True ([NativeUi]::TopLevel([uint32]$proc.Id, 'DrcomNativeMainWnd', $false).Count -eq 0) 'one failed TaskbarCreated attempt does not pop a window'
+    $ui2 = Wait-Window ([uint32]$proc.Id) 'DrcomNativeMainWnd'
+    Assert-True ($ui2 -ne [IntPtr]::Zero) 'sustained tray failure restores the manually hidden window'
+    1..5 | ForEach-Object { Post-Msg $ctrl $WM_APP_OPEN }
+    Start-Sleep -Milliseconds 250
+    Assert-True ([NativeUi]::TopLevel([uint32]$proc.Id, 'DrcomNativeMainWnd', $false).Count -eq 1) 'repeated open requests after fallback leave exactly one window'
+    $state = Query-State $ui2 $ctrl
+    Assert-True ($state -match 'mask=8226;.*plen=9$') 'remember re-enabled while active survives blank inactive EDIT and tray restore'
+    Save-Shot $ui2 '15-tray-recovery.png'
+
+    # A username change must invalidate the previous account's password in the
+    # native EDIT and on every submit path, even after a preference save.
+    $form = Find-Edits $ui2
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW $CMD_TOGGLE_EYE)
+    Type-Ascii $form[0] '7'
+    $state = Query-State $ui2 $ctrl
+    Assert-True ($state -match 'eye=0;.*mask=8226;.*ulen=7;plen=0$') 'account change clears and masks the previous password'
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW 20)
+    [void](Wait-State $ui2 $ctrl 'link=Error' 1500)
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW 101 0)
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW 101 1)
+    [void](Send-Msg $ui2 $WM_APP_UI_PREVIEW 20)
+    Assert-True ((Query-State $ui2 $ctrl) -match 'link=Error;.*plen=0$') 'toggling remember cannot authorize the previous password'
+    [void](Send-Msg $ctrl 0x800B)
+    Assert-True ((Query-State $ui2 $ctrl) -match 'link=Error;.*plen=0$') 'tray connect also requires a new password'
+    Type-Ascii $form[1] 'replacement'
+    [void](Send-Msg $form[1] $WM_KEYDOWN $VK_RETURN)
+    [void](Wait-State $ui2 $ctrl 'link=Online' 4000)
+    Assert-True ($true) 'explicit replacement password allows the new account to connect'
+
     # --- Clean exit through controller closes UI and exits the process -----------
     Post-Msg $ctrl $WM_CLOSE 0
     if (!$proc.WaitForExit(4000)) { throw "controller did not exit after WM_CLOSE" }
     Assert-True ($proc.HasExited) "WM_CLOSE on controller exits process cleanly"
-    Write-Host ("SMOKE PASSED: {0} assertions" -f $passed)
 }
 finally {
     if ($proc -and !$proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
 }
+
+# A cold silent autostart is different from a manually hidden window.
+$silent = Start-Process -FilePath $Exe -ArgumentList '--ui-preview --preview-silent --preview-no-tray' -PassThru -WindowStyle Hidden
+try {
+    $ctrl = Wait-Window ([uint32]$silent.Id) 'DrcomNativeController' $false
+    Assert-True ($ctrl -ne [IntPtr]::Zero) 'silent preview with unavailable tray starts the controller'
+    1..4 | ForEach-Object { [void](Send-Msg $ctrl $taskbarCreated) }
+    Assert-True ([NativeUi]::TopLevel([uint32]$silent.Id, 'DrcomNativeMainWnd', $false).Count -eq 0) 'silent startup never restores a window that was not manually hidden'
+    Post-Msg $ctrl $WM_CLOSE
+    Assert-True ($silent.WaitForExit(4000)) 'silent preview exits on controller request'
+} finally {
+    if (!$silent.HasExited) { Stop-Process -Id $silent.Id -Force -ErrorAction SilentlyContinue }
+}
+Write-Host ('SMOKE PASSED: {0} assertions' -f $passed)

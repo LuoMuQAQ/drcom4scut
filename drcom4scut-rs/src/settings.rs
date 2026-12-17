@@ -3,7 +3,7 @@
 //! 行为对齐 .NET 版 `Services.cs:158-241` 的 `DpapiSettingsProtector` 与 `SettingsStore`：
 //! - CurrentUser 作用域的 DPAPI（`CryptProtectData` / `CryptUnprotectData`）；
 //! - 附加熵固定为字节串 `drcom4scutGUI/settings.v1`，标志位 `CRYPTPROTECT_UI_FORBIDDEN`；
-//! - 同目录临时文件 + rename 的原子写，写入后读回解密并做常量时间校验；
+//! - 同目录临时文件写入后读回解密并做常量时间校验，再原子 rename；
 //! - 可从旧版明文 `gui.json` 迁移，迁移成功后删除明文源文件，失败时保留明文。
 //!
 //! 核心函数全部显式接收 `&Path` 以便注入临时目录做单元测试；`save` / `load` /
@@ -73,24 +73,22 @@ pub fn migrate_legacy() -> Result<Settings, SettingsError> {
 }
 
 /// 把设置加密写入 `path`。流程：脱敏（for_persistence）→ JSON 序列化 → DPAPI 加密
-/// → 原子写 → 读回解密 → 常量时间比对校验。
+/// → 写入临时文件 → 读回解密校验 → 原子替换。
 ///
 /// 对应 .NET 版 `SettingsStore.Save`（`Services.cs:232-241`）。
 pub fn save_to(path: &Path, settings: &Settings) -> Result<(), SettingsError> {
     let json = serde_json::to_vec(&settings.for_persistence())
         .map_err(|e| SettingsError::new(format!("设置序列化失败：{e}")))?;
     let encrypted = dpapi_protect(&json)?;
-    atomic_write(path, &encrypted)
-        .map_err(|e| SettingsError::new(format!("写入设置文件失败：{e}")))?;
-
-    // 写入后读回解密，与原始明文做常量时间比对，防止静默损坏。
-    let read_back =
-        std::fs::read(path).map_err(|e| SettingsError::new(format!("写入后读回设置失败：{e}")))?;
-    let round_trip = dpapi_unprotect(&read_back)?;
-    if !constant_time_eq(&json, &round_trip) {
-        return Err(SettingsError::new("受保护设置写入校验失败。"));
-    }
-    Ok(())
+    atomic_write(path, &encrypted, |temp| {
+        let read_back = std::fs::read(temp)?;
+        let round_trip = dpapi_unprotect(&read_back).map_err(io::Error::other)?;
+        if !constant_time_eq(&json, &round_trip) {
+            return Err(io::Error::other("受保护设置写入校验失败。"));
+        }
+        Ok(())
+    })
+    .map_err(|e| SettingsError::new(format!("写入设置文件失败：{e}")))
 }
 
 /// 从 `path` 读取并解密设置。文件不存在返回 `Settings::default()`；
@@ -239,7 +237,7 @@ fn copy_blob(blob: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
 /// 原子写：同目录临时文件（`.{文件名}.{随机}.tmp`）→ 写入 + flush + sync → rename 覆盖。
 ///
 /// 对应 .NET 版 `CoreResources.AtomicWrite`（`Services.cs:120-139`）。
-fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+fn atomic_write(path: &Path, data: &[u8], verify: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => {
@@ -258,7 +256,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut last_conflict = None;
     for _ in 0..8 {
         let temp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), temp_suffix()));
-        match write_and_rename(&temp, path, data) {
+        match write_and_rename(&temp, path, data, &verify) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_conflict = Some(e),
             Err(e) => return Err(e),
@@ -270,22 +268,21 @@ fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 /// 写临时文件并 rename 到目标；任何失败都清理临时文件（对应 .NET 的 finally 清理）。
-fn write_and_rename(temp: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
+fn write_and_rename(
+    temp: &Path, target: &Path, data: &[u8], verify: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // CreateNew failure means this path is not ours; never unlink it.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(temp)?;
     let result = (|| -> io::Result<()> {
-        // CreateNew 语义：临时文件已存在即失败。
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp)?;
         file.write_all(data)?;
         file.flush()?;
-        // 对应 .NET Flush(true)：连同磁盘缓冲一并落盘后再 rename。
-        file.sync_all()?;
-        drop(file);
-        // Windows 上 rename 带替换语义（MOVEFILE_REPLACE_EXISTING），等价 File.Move(..., true)。
-        std::fs::rename(temp, target)?;
-        Ok(())
+        file.sync_all()
     })();
+    drop(file);
+    let result = result.and_then(|()| {
+        verify(temp)?;
+        std::fs::rename(temp, target)
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
     }
@@ -365,6 +362,23 @@ mod tests {
     /// 二进制安全的子串判断（密文不是合法 UTF-8，不能用字符串查找）。
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn write_with_failed_validation_preserves_original_and_cleans_own_temp() {
+        let dir = TempDir::new("rollback");
+        let dest = dir.join("settings.v1.dat");
+        let temp = dir.join("staging.tmp");
+        std::fs::write(&dest, b"original").unwrap();
+        assert!(write_and_rename(&temp, &dest, b"candidate", |p| {
+            assert_eq!(std::fs::read(p)?, b"candidate");
+            Err(io::Error::other("injected validation failure"))
+        }).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        assert!(!temp.exists());
+        std::fs::write(&temp, b"other writer").unwrap();
+        assert_eq!(write_and_rename(&temp, &dest, b"candidate", |_| unreachable!()).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&temp).unwrap(), b"other writer");
     }
 
     #[test]

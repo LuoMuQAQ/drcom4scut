@@ -36,7 +36,7 @@ public static class NativeCapture {
 "@
 [NativeCapture]::SetProcessDPIAware() | Out-Null
 if ([string]::IsNullOrWhiteSpace($Exe)) {
-    $Exe = Join-Path (Split-Path -Parent $PSScriptRoot) "target\debug\examples\ui_preview.exe"
+    $Exe = Join-Path (Split-Path -Parent $PSScriptRoot) "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe"
 }
 $proc = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -WindowStyle Hidden
 try {
@@ -59,6 +59,7 @@ try {
     $ok = [NativeCapture]::PrintWindow($hwnd, $hdc, 2)
     $g.ReleaseHdc($hdc)
     $g.Dispose()
+    if (!$ok) { $bmp.Dispose(); throw 'PrintWindow failed; screenshot not written' }
     $dir = Split-Path -Parent $Out
     if ($dir -and !(Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)

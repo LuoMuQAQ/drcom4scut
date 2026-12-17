@@ -4,8 +4,6 @@
 //! 打开 / 连接 / 断开 / 退出；提示文本随状态更新为「校园网 · {标题}」。
 //! 菜单动作通过自定义消息转发给主窗口处理，托盘模块自身不持有业务状态。
 
-use std::sync::atomic::{AtomicIsize, Ordering};
-
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{
@@ -14,7 +12,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, HICON,
+    GetWindowLongPtrW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+    TrackPopupMenu, GWLP_USERDATA, HICON,
     MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WNDCLASSW, WS_OVERLAPPED,
 };
 
@@ -27,19 +26,12 @@ const ID_CONNECT: u32 = 2;
 const ID_DISCONNECT: u32 = 3;
 const ID_EXIT: u32 = 4;
 
-static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-
-fn post_main(msg: u32) {
-    let main = MAIN_HWND.load(Ordering::Relaxed);
+unsafe fn post_main(hwnd: HWND, msg: u32) {
+    // Look up the owner after the modal popup returns. A retired tray window's
+    // command must not be forwarded through the replacement registration.
+    let main = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if main != 0 {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(HWND(main as *mut _)),
-                msg,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        let _ = PostMessageW(Some(HWND(main as *mut _)), msg, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -50,7 +42,7 @@ pub struct Tray {
 
 impl Tray {
     /// 创建托盘图标。调用方持有 icon，直到 Tray 被销毁。
-    pub fn create(main: HWND, icon: HICON) -> Option<Tray> {
+    pub fn create(main: HWND, icon: HICON, tooltip: &str) -> Option<Tray> {
         if icon.is_invalid() {
             return None;
         }
@@ -64,7 +56,6 @@ impl Tray {
                     lpfnWndProc: Some(tray_wndproc),
                     hInstance: hinstance.into(),
                     lpszClassName: class_name,
-                    style: CS_HREDRAW | CS_VREDRAW,
                     ..Default::default()
                 };
                 RegisterClassW(&wc);
@@ -86,8 +77,7 @@ impl Tray {
             )
             .ok()?;
 
-            // 消息专用窗口没有 user data 槽位可用性差异，直接存静态里。
-            MAIN_HWND.store(main.0 as isize, Ordering::Relaxed);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, main.0 as isize);
 
             let data = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -95,7 +85,7 @@ impl Tray {
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                 uCallbackMessage: WM_APP_TRAY,
                 hIcon: icon,
-                szTip: utf16_tip("校园网"),
+                szTip: utf16_tip(tooltip),
                 ..Default::default()
             };
             let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
@@ -130,9 +120,9 @@ impl Drop for Tray {
                 hWnd: self.hwnd,
                 ..Default::default()
             };
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = Shell_NotifyIconW(NIM_DELETE, &mut data);
             let _ = DestroyWindow(self.hwnd);
-            MAIN_HWND.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -153,7 +143,7 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             let mouse = lparam.0 as u32;
             match mouse {
                 WM_LBUTTONDBLCLK => {
-                    post_main(super::compact::WM_APP_OPEN);
+                    post_main(hwnd, super::compact::WM_APP_OPEN);
                 }
                 WM_RBUTTONUP => {
                     let mut point = Default::default();
@@ -180,14 +170,10 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                         if cmd.as_bool() {
                             let cmd_id = cmd.0 as u32;
                             match cmd_id {
-                                ID_OPEN => post_main(super::compact::WM_APP_OPEN),
-                                ID_CONNECT => {
-                                    // 对齐 .NET：菜单里的连接先显示窗口再连。
-                                    post_main(super::compact::WM_APP_OPEN);
-                                    post_main(super::compact::WM_APP_CONNECT);
-                                }
-                                ID_DISCONNECT => post_main(super::compact::WM_APP_DISCONNECT),
-                                ID_EXIT => post_main(super::compact::WM_APP_EXIT),
+                                ID_OPEN => post_main(hwnd, super::compact::WM_APP_OPEN),
+                                ID_CONNECT => post_main(hwnd, super::compact::WM_APP_CONNECT),
+                                ID_DISCONNECT => post_main(hwnd, super::compact::WM_APP_DISCONNECT),
+                                ID_EXIT => post_main(hwnd, super::compact::WM_APP_EXIT),
                                 _ => {}
                             }
                         }

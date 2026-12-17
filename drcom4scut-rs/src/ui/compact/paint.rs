@@ -1,7 +1,7 @@
 //! Palette, logical layout, cached fonts/bitmaps and the event-driven scene
 //! painter for the compact Win32 window.
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HFONT, HGDIOBJ,
@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 
 use crate::model::LinkState;
 use crate::ui::compact::assets::{self, Icon};
-use crate::ui::compact::window::{Focus, Hit, Ui};
+use crate::ui::compact::window::{spinner_patch_rect, Focus, Hit, Ui};
 use crate::ui::gdiplus;
 use crate::ui::winutil::{self, SvgBmp};
 
@@ -159,6 +159,19 @@ pub(super) fn contains(r: RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+const SWITCH_RADIUS: f32 = 11.0;
+
+// Sample the pixel center against the same rounded rectangle used for painting.
+pub(super) fn contains_round(r: RECT, dpi: u32, radius: f32, x: i32, y: i32) -> bool {
+    if !contains(r, x, y) {
+        return false;
+    }
+    let radius = (radius * dpi as f32 / 96.0).min(rect_w(r).min(rect_h(r)) as f32 / 2.0);
+    let dx = (radius - (x - r.left).min(r.right - 1 - x) as f32 - 0.5).max(0.0);
+    let dy = (radius - (y - r.top).min(r.bottom - 1 - y) as f32 - 0.5).max(0.0);
+    dx * dx + dy * dy <= radius * radius
+}
+
 /// Pixel geometry for the fixed logical layout at one effective DPI.
 pub(super) struct Layout {
     pub dpi: u32,
@@ -212,6 +225,12 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub fn switch_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.switch_tracks.iter().position(|&track| {
+            contains_round(track, self.dpi, SWITCH_RADIUS, x, y)
+        })
+    }
+
     pub fn new(dpi: u32, line_h: i32) -> Self {
         let w = dip(dpi, WIDTH);
         let h = dip(dpi, HEIGHT);
@@ -468,6 +487,11 @@ impl Dib {
                 return None;
             }
             let old = SelectObject(hdc, HGDIOBJ(hbmp.0));
+            if old.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                let _ = DeleteDC(hdc);
+                return None;
+            }
             Some(Self {
                 hdc,
                 hbmp,
@@ -635,6 +659,7 @@ impl Shapes {
             if c.fill_round(x, y, w, h, radius, color) {
                 return;
             }
+            self.canvas = None; // Release the HDC before the raw GDI fallback.
         }
         unsafe {
             use windows::Win32::Graphics::Gdi::*;
@@ -668,6 +693,7 @@ impl Shapes {
             if c.stroke_round(x, y, w, h, radius, width, color) {
                 return;
             }
+            self.canvas = None; // Release the HDC before the raw GDI fallback.
         }
         unsafe {
             use windows::Win32::Graphics::Gdi::*;
@@ -700,6 +726,7 @@ impl Shapes {
             if c.fill_rect(r.left as f32, r.top as f32, w, h, color) {
                 return;
             }
+            self.canvas = None; // Release the HDC before the raw GDI fallback.
         }
         unsafe {
             use windows::Win32::Graphics::Gdi::*;
@@ -719,6 +746,7 @@ impl Shapes {
             if c.fill_ellipse(r.left as f32, r.top as f32, w, h, color) {
                 return;
             }
+            self.canvas = None; // Release the HDC before the raw GDI fallback.
         }
         unsafe {
             use windows::Win32::Graphics::Gdi::*;
@@ -789,6 +817,7 @@ impl Shapes {
             ) {
                 return;
             }
+            self.canvas = None; // Release the HDC before the raw GDI fallback.
         }
         unsafe {
             use windows::Win32::Graphics::Gdi::*;
@@ -877,15 +906,7 @@ unsafe fn text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
     r.right - r.left
 }
 
-unsafe fn edit_text(hwnd: HWND) -> String {
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
-    if hwnd.0.is_null() {
-        return String::new();
-    }
-    let mut buf = [0u16; 512];
-    let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
-    String::from_utf16_lossy(&buf[..n.min(buf.len())])
-}
+
 
 unsafe fn blit_icon(
     gfx: &mut Gfx,
@@ -919,6 +940,124 @@ pub(super) fn draw_spinner_angle(
     drop(sh);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+    }
+}
+
+fn draw_switch(
+    sh: &mut Shapes, track: RECT, t: f32, theme: Theme, hot: bool, pressed: bool, focused: bool,
+) {
+    let dpi = sh.dpi;
+    let color = crate::ui::anim::lerp_color(theme.sub, theme.accent, t);
+    let color = if hot { blend(color, theme.text, if pressed { 52 } else { 28 }) } else { color };
+    sh.fill_round_dip(track, SWITCH_RADIUS, color);
+    if focused {
+        sh.stroke_round_dip(expand(track, dip(dpi, 3.0)), SWITCH_RADIUS + 3.0, 2.0, theme.accent);
+    }
+    let thumb = dip(dpi, 16.0);
+    let pad = dip(dpi, 3.0);
+    let travel = (rect_w(track) - 2 * pad - thumb).max(0);
+    let x = (track.left + pad) as f32 + travel as f32 * t;
+    let y = (track.top + track.bottom - thumb) as f32 * 0.5;
+    // Preserve subpixel positions throughout the motion, especially at 96 DPI.
+    if let Some(canvas) = sh.canvas.as_mut() {
+        if canvas.fill_ellipse(x, y, thumb as f32, thumb as f32, theme.paper) {
+            return;
+        }
+    }
+    let (left, top) = (x.round() as i32, y.round() as i32);
+    sh.fill_ellipse(RECT { left, top, right: left + thumb, bottom: top + thumb }, theme.paper);
+}
+
+/// Redraw only the moving tracks on the existing back buffer. The padding
+/// covers the keyboard ring, without touching text or dividers.
+pub(super) fn update_switches(ui: &mut Ui, changed: [bool; 4]) -> Option<RECT> {
+    if ui.scene_dirty || !ui.page_settings { return None; }
+    let dc = ui.gfx.as_ref()?.surface.as_ref()?.hdc;
+    let theme = Theme::for_dark(ui.dark);
+    let focused = ui.keyboard && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == ui.hwnd;
+    let mut sh = Shapes::new(dc, ui.dpi);
+    let mut dirty: Option<RECT> = None;
+    for (i, moving) in changed.iter().enumerate() {
+        if !moving { continue; }
+        let track = ui.layout.switch_tracks[i];
+        let area = expand(track, dip(ui.dpi, 6.0));
+        sh.fill_rect(area, theme.paper);
+        draw_switch(&mut sh, track, ui.switch_val[i], theme,
+            ui.hover == Hit::Toggle(i), ui.pressed == Some(Hit::Toggle(i)),
+            focused && ui.focus == Focus::Toggle(i));
+        dirty.get_or_insert(area).bottom = area.bottom;
+    }
+    dirty
+}
+
+pub(super) unsafe fn draw_dropdown(
+    gfx: &mut Gfx, dc: HDC, menu: &super::dropdown::Dropdown, theme: Theme,
+    hover: Hit, pressed: Option<Hit>,
+) {
+    use windows::Win32::Graphics::Gdi::{GdiFlush, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER};
+    let dpi = gfx.dpi;
+    let panel = menu.panel(dpi);
+    let slots = menu.first..menu.first + menu.rows();
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    {
+        let _ = GdiFlush();
+        let mut sh = Shapes::new(dc, dpi);
+        // Remove underlying controls even if the list contains only one device.
+        sh.fill_rect(edges(dpi, 0.0, 278.0, WIDTH, HEIGHT), theme.paper);
+        for (spread, alpha) in [(4.0, 5), (2.0, 10), (1.0, 16)] {
+            let mut shadow = expand(panel, dip(dpi, spread));
+            shadow.top += dip(dpi, 2.0);
+            shadow.bottom += dip(dpi, 2.0);
+            sh.fill_round_dip(shadow, 9.0 + spread, blend(theme.paper, theme.text, alpha));
+        }
+        sh.fill_round_dip(panel, 9.0, theme.paper);
+        sh.stroke_round_1px(panel, 9.0, theme.line);
+        for slot in slots.clone() {
+            let row = menu.row(dpi, slot);
+            let hot = if menu.keyboard { slot == menu.current } else { hover == Hit::OptionRow(slot) };
+            let selected = slot == menu.selected;
+            if selected || hot {
+                let base = if selected { theme.soft } else { theme.paper };
+                let amount = if pressed == Some(Hit::OptionRow(slot)) { 42 } else { 20 };
+                let color = if hot { blend(base, theme.accent, amount) } else { base };
+                sh.fill_round_dip(row, 5.0, color);
+            }
+            if slot > 0 {
+                let color = if menu.list[slot - 1].is_up { theme.good } else { theme.dim };
+                sh.circle_dip(row.right - dip(dpi, 57.0), rect_center(row).1, 2.75, color);
+            }
+        }
+        let total = menu.list.len() + 1;
+        if total > menu.rows() {
+            let h = rect_h(panel) - dip(dpi, 16.0);
+            let len = (h * menu.rows() as i32 / total as i32).max(dip(dpi, 10.0));
+            let y = panel.top + dip(dpi, 8.0)
+                + (h - len) * menu.first as i32 / (total - menu.rows()) as i32;
+            sh.fill_round_dip(RECT {
+                left: panel.right - dip(dpi, 7.0), right: panel.right - dip(dpi, 4.0),
+                top: y, bottom: y + len,
+            }, 1.5, theme.dim);
+        }
+    }
+    let _ = GdiFlush();
+    for slot in slots {
+        let row = menu.row(dpi, slot);
+        let selected = slot == menu.selected;
+        if selected {
+            blit_icon(gfx, dc, Icon::Tick, theme.accent, dip(dpi, 16.0),
+                (row.left + dip(dpi, 16.0), rect_center(row).1));
+        }
+        let label = if slot == 0 { "自动选择".to_owned() } else { menu.list[slot - 1].display_name() };
+        let name = RECT {
+            left: row.left + dip(dpi, 32.0), right: row.right - dip(dpi, 69.0), ..row
+        };
+        draw_text(dc, gfx.fonts.label, if selected { theme.accent } else { theme.text }, name, &label, flags);
+        if slot > 0 {
+            let up = menu.list[slot - 1].is_up;
+            let status = RECT { left: row.right - dip(dpi, 49.0), ..row };
+            draw_text(dc, gfx.fonts.small, if up { theme.good } else { theme.sub },
+                status, if up { "已连接" } else { "未连接" }, flags);
+        }
     }
 }
 
@@ -1023,7 +1162,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
             } else {
                 let focus_user = focus_hwnd == hwnd_user;
                 let focus_pass = focus_hwnd == hwnd_pass;
-                let focus_adapter = focus == Focus::Adapter && show_focus;
+                let focus_adapter = ui.dropdown.is_some() || (focus == Focus::Adapter && show_focus);
                 for (hit, r, focused) in [
                     (Hit::UserField, layout.field_user, focus_user),
                     (Hit::PassField, layout.field_pass, focus_pass),
@@ -1104,23 +1243,9 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
                     },
                     theme.line,
                 );
-                let track = layout.switch_tracks[i];
-                let t = switch_val[i].clamp(0.0, 1.0);
-                let color = crate::ui::anim::lerp_color(theme.sub, theme.accent, t);
-                sh.fill_round_dip(track, 11.0, color);
-                let thumb = dip(dpi, 16.0);
-                let travel = (track.right - track.left - dip(dpi, 6.0) - thumb).max(0);
-                let x = track.left + dip(dpi, 3.0) + (travel as f32 * t).round() as i32;
-                let y = (track.top + track.bottom - thumb) / 2;
-                sh.fill_ellipse(
-                    RECT {
-                        left: x,
-                        top: y,
-                        right: x + thumb,
-                        bottom: y + thumb,
-                    },
-                    theme.paper,
-                );
+                draw_switch(&mut sh, layout.switch_tracks[i], switch_val[i], theme,
+                    hover == Hit::Toggle(i), pressed == Some(Hit::Toggle(i)),
+                    show_focus && focus == Focus::Toggle(i));
             }
         }
 
@@ -1148,9 +1273,6 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
                 Focus::Remember if !page && !live => ring_out(&mut sh, layout.remember_box, 4.0),
                 Focus::Auto if !page && !live => ring_out(&mut sh, layout.auto_box, 4.0),
                 Focus::Action if !page => ring_out(&mut sh, layout.action, 8.0),
-                Focus::Toggle(i) if page && i < 4 => {
-                    ring_out(&mut sh, layout.switch_tracks[i], 11.0)
-                }
                 _ => {}
             }
         }
@@ -1162,7 +1284,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
     // 3. Native GDI text and cached SVG icons.
     let focus_user = !page && !live && focus_hwnd == hwnd_user;
     let focus_pass = !page && !live && focus_hwnd == hwnd_pass;
-    let focus_adapter = !page && !live && focus == Focus::Adapter && show_focus;
+    let focus_adapter = ui.dropdown.is_some() || (!page && !live && focus == Focus::Adapter && show_focus);
 
     if page {
         blit_icon(
@@ -1352,22 +1474,13 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
                 "网卡",
                 DT_VCENTER | DT_SINGLELINE | DT_LEFT,
             );
-            let account_raw = if hwnd_user.0.is_null() {
-                String::new()
-            } else {
-                edit_text(hwnd_user)
-            };
-            let account = if account_raw.trim().is_empty() {
-                "—".to_string()
-            } else {
-                account_raw
-            };
+            let account = if vm.account.is_empty() { "—" } else { vm.account.as_str() };
             draw_text(
                 dc,
                 gfx.fonts.body_medium,
                 theme.text,
                 layout.summary_value1,
-                &account,
+                account,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             draw_text(
@@ -1445,8 +1558,8 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
             blit_icon(
                 gfx,
                 dc,
-                Icon::Down,
-                theme.dim,
+                if ui.dropdown.is_some() { Icon::Up } else { Icon::Down },
+                if ui.dropdown.is_some() { theme.accent } else { theme.dim },
                 rect_w(layout.chevron).max(1),
                 rect_center(layout.chevron),
             );
@@ -1541,17 +1654,15 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
         }
     }
 
+    if let Some(menu) = &ui.dropdown {
+        draw_dropdown(gfx, dc, menu, theme, hover, pressed);
+    }
+
     // 4. Animated spinner: save the static patch once per frame, then overlay
     //    the rotating arc. Idle/static states never take this path.
     if !page && vm.link_state == LinkState::Connecting && !reduced {
         let center = layout.spinner_center;
-        let half = dip(dpi, 9.0).max(4);
-        let pr = RECT {
-            left: (center.0 - half).clamp(0, w - 1),
-            top: (center.1 - half).clamp(0, h - 1),
-            right: (center.0 + half + 1).clamp(1, w),
-            bottom: (center.1 + half + 1).clamp(1, h),
-        };
+        let pr = spinner_patch_rect(center, dpi, w, h);
         let pw = rect_w(pr);
         let ph = rect_h(pr);
         let recreate = !gfx

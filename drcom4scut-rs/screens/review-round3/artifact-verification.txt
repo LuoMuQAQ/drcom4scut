@@ -1,0 +1,8 @@
+manifest drcom4scutGUI-0.3.10.exe: amd64 0.3.10.0 PerMonitorV2 requireAdministrator
+manifest drcom4scut-Setup-0.3.10.exe: amd64 0.3.10.0 PerMonitorV2 asInvoker
+manifest uninstall.exe: amd64 0.3.10.0 PerMonitorV2 asInvoker
+  5572608  57ae39b2df033cfbde50b82eca8748077c92765d5761bd0633cc1fda9323779b  drcom4scutGUI-0.3.10.exe
+ 38657536  91c11c49ecb41b6a61fdcfdb99313d42f31c6b4f649c9f828e4f207458b5224b  setup/drcom4scut-Setup-0.3.10.exe
+ 14904320  924d4cd04b48867d8bab2256c3a2a44c834d2aba268582950c8b3167a8068c98  uninstall.exe
+  2796070  1470e40c9724f4d9924db9fd9cc5a2f89233d5b17fc7ad8defd401d5df0d5bc3  drcom4scut-Portable-0.3.10-win-x64.zip
+PASS: core 21b56c6684ee6bcbf37e41479eaf999ff8d82afc5cc9adb1d5b57e3c2cc39b73; payloads, fonts, manifests and SHA256SUMS

@@ -1,4 +1,4 @@
-Windows GUI 0.3.10 development build (native Win32 / GDI / GDI+, unreleased)
+Windows GUI 0.3.11 (native Win32 / GDI / GDI+)
 
 The visible client is a self-drawn Win32 window. It uses system fonts and has no
 GPUI, WebView2, Direct3D, embedded font payload, or continuous render loop.
@@ -23,16 +23,27 @@ publish-setup.ps1:
   the user explicitly wants that convenience copy refreshed.
 
 After publish-setup.ps1, run publish-portable.ps1 to create the portable ZIP
-from the versioned GUI. Both scripts print SHA-256 values.
+from the versioned GUI. Both scripts accept the same absolute -ReleaseDirectory
+for isolated output. Portable packaging writes SHA256SUMS-native-<version>.txt
+with paths relative to that directory (including setup/). Verify the complete
+payload and PE manifests without running any EXE:
+  python scripts/verify-native-release.py <ReleaseDirectory> <PayloadDirectory>
+Three opt-in lib tests touch a real legacy Run value or start the authentication
+core. Run those ignored tests only in a disposable offline Windows VM; the
+Setup/uninstall offscreen snapshot tests do not perform installation.
 
 UI verification and reproducible measurements (release preview harness):
   cargo build --release --example ui_preview
   powershell -NoProfile -File scripts\capture-states.ps1
   powershell -NoProfile -File scripts\ui-smoke.ps1
+  powershell -NoProfile -File scripts\ui-smoke.ps1 -MeasureSwitches
   powershell -NoProfile -File scripts\ui-dpi.ps1
   powershell -NoProfile -File scripts\measure-footprint.ps1
   powershell -NoProfile -File scripts\stress-cycle.ps1 -Cycles 100
-See NATIVE_UI_REPORT.md for the 2026-12-17 results and limitations.
+For the two opt-in installer rendering tests, set an output directory first:
+  $env:DRCOM_UI_ARTIFACT_DIR = Join-Path $PWD 'target\installer-snapshots'
+  cargo test --locked --target x86_64-pc-windows-gnu --features embedded-fonts --bin drcom4scut-Setup --bin uninstall render_heroui_ -- --ignored --test-threads=1
+See NATIVE_UI_REPORT.md and REVIEW_FIXES.md for results and limitations.
 
 Embedded core corresponding source:
 drcom4scut_0.3.1/vendor/drcom4scut-0.3.2
@@ -41,12 +52,11 @@ The core script defaults to drcom4scut-rs/resources/drcom4scut.exe; use -Destina
 The script downloads and verifies Npcap SDK 1.15, compiles core 0.3.2, and validates --version and SHA256.
 The verified binary is copied only after version/hash checks; historical .NET resources are preserved.
 Core SHA256: 21b56c6684ee6bcbf37e41479eaf999ff8d82afc5cc9adb1d5b57e3c2cc39b73
-Core version remains 0.3.2 to preserve accurate upstream provenance. GUI/release version is 0.3.10.
+Core version remains 0.3.2 to preserve accurate upstream provenance. GUI/release version is 0.3.11.
 See core PATCHES.md for the kernel cBPF/event-driven receive channel, hardware-filter fallback, wake handling, idle-wait and credential-handling patches and the GUI lifetime binding. The core exits after an EAPOL-Logoff when the GUI process handle or shutdown event is signaled.
 
 Release uploads: Setup, Portable ZIP, revision source ZIP, and SHA256SUMS.
-The published windows-v0.3.10 tag predates this native UI rewrite. Do not identify
-a local build as that release.
+Source revision: windows-v0.3.11.
 
 Terminal installation: run Setup --install [--install-dir PATH] [--launch] [--json] from an administrator terminal.
 The terminal mode requires a compatible x64 Npcap/WinPcap already installed and never opens installer/UAC windows.

@@ -1,5 +1,5 @@
 # Package the versioned GUI produced by publish-setup.ps1. No user data is read.
-param()
+param([string]$ReleaseDirectory = (Join-Path $PSScriptRoot 'release'))
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -7,8 +7,12 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $toml = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw -Encoding UTF8
 if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Missing package version' }
 $version = $Matches[1]
-$release = Join-Path $root 'release'
-$gui = Join-Path $release "drcom4scutGUI-$version.exe"
+$release = [IO.Path]::GetFullPath($ReleaseDirectory)
+$guiName = "drcom4scutGUI-$version.exe"
+$setupName = "setup/drcom4scut-Setup-$version.exe"
+$zipName = "drcom4scut-Portable-$version-win-x64.zip"
+$gui = Join-Path $release $guiName
+$setupBytes = [IO.File]::ReadAllBytes((Join-Path $release $setupName))
 $guiBytes = [IO.File]::ReadAllBytes($gui)
 if (![Text.Encoding]::ASCII.GetString($guiBytes).Contains("version=`"$version.0`"")) {
     throw 'Build the current version with publish-setup.ps1 before packaging.'
@@ -34,7 +38,7 @@ $sums = foreach ($entry in $files.GetEnumerator()) {
     '{0}  {1}' -f (Sha256 $entry.Value), $entry.Key
 }
 $files['SHA256SUMS.txt'] = [Text.Encoding]::UTF8.GetBytes(($sums -join "`n") + "`n")
-$zip = Join-Path $release "drcom4scut-Portable-$version-win-x64.zip"
+$zip = Join-Path $release $zipName
 $temporaryZip = "$zip.$([Guid]::NewGuid().ToString('N')).tmp"
 $folder = "drcom4scut-Portable-$version/"
 try {
@@ -65,7 +69,14 @@ try {
         }
     } finally { $archive.Dispose() }
     Move-Item -LiteralPath $temporaryZip -Destination $zip -Force
-    Write-Host ("Portable {0} bytes  {1}" -f (Get-Item -LiteralPath $zip).Length, (Sha256 ([IO.File]::ReadAllBytes($zip))))
+    $zipHash = Sha256 ([IO.File]::ReadAllBytes($zip))
+    $releaseSums = @(
+        ('{0}  {1}' -f (Sha256 $guiBytes), $guiName),
+        ('{0}  {1}' -f (Sha256 $setupBytes), $setupName),
+        ('{0}  {1}' -f $zipHash, $zipName)
+    )
+    [IO.File]::WriteAllText((Join-Path $release "SHA256SUMS-native-$version.txt"), ($releaseSums -join "`n") + "`n", [Text.Encoding]::ASCII)
+    Write-Host ("Portable {0} bytes  {1}" -f (Get-Item -LiteralPath $zip).Length, $zipHash)
 } finally {
     if (Test-Path -LiteralPath $temporaryZip) { Remove-Item -LiteralPath $temporaryZip -Force }
 }

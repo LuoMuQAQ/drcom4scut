@@ -368,14 +368,14 @@ fn inheritable_event() -> io::Result<HANDLE> {
 
 fn inherit_attribute_list(
     handles: &[HANDLE],
-) -> io::Result<(Vec<u8>, LPPROC_THREAD_ATTRIBUTE_LIST)> {
+) -> io::Result<(Vec<usize>, LPPROC_THREAD_ATTRIBUTE_LIST)> {
     let mut bytes = 0usize;
     // 第一次以空列表查询所需字节数，失败是预期结果。
     let _ = unsafe { InitializeProcThreadAttributeList(None, 1, Some(0), &mut bytes) };
     if bytes == 0 {
         return Err(io::Error::other("无法计算进程属性列表大小"));
     }
-    let mut buffer = vec![0u8; bytes];
+    let mut buffer = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
     let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
     unsafe { InitializeProcThreadAttributeList(Some(list), 1, Some(0), &mut bytes) }
         .map_err(|e| io::Error::other(format!("初始化进程属性列表失败：{e}")))?;
@@ -401,6 +401,8 @@ struct LaunchCleanup {
     event: HANDLE,
     job: HANDLE,
     info: PROCESS_INFORMATION,
+    // Keep the backing allocation alive through Drop on every error path.
+    attribute_buffer: Vec<usize>,
     attribute_list: Option<LPPROC_THREAD_ATTRIBUTE_LIST>,
     kill_process: bool,
 }
@@ -505,19 +507,19 @@ fn launch_core(
             return Err(error);
         }
     };
+    let inherited = [parent, event];
     let mut cleanup = LaunchCleanup {
         parent,
         event,
         job: HANDLE::default(),
         info: PROCESS_INFORMATION::default(),
+        attribute_buffer: Vec::new(),
         attribute_list: None,
         kill_process: false,
     };
-    let inherited = [cleanup.parent, cleanup.event];
     let (attribute_buffer, attribute_list) = inherit_attribute_list(&inherited)?;
+    cleanup.attribute_buffer = attribute_buffer;
     cleanup.attribute_list = Some(attribute_list);
-    // 缓冲必须活到 CreateProcess 返回；属性列表指向其中。
-    let _attribute_buffer = attribute_buffer;
 
     let command_line = build_command_line_with_extra(core_path, config_path, extra_args);
     let mut cmd_wide: Vec<u16> = command_line
@@ -799,6 +801,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "launches the authentication core; run only in an isolated offline Windows VM"]
     fn embedded_core_exits_when_watched_parent_dies() {
         use std::os::windows::io::AsRawHandle;
         let guard = TempDirGuard::new("parent-watch");
@@ -830,6 +833,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "launches the authentication core; run only in an isolated offline Windows VM"]
     fn shutdown_event_exits_core_before_the_hard_kill_timeout() {
         use std::os::windows::io::AsRawHandle;
         let guard = TempDirGuard::new("shutdown-event");
