@@ -193,26 +193,36 @@ small{display:block;font-size:12px;color:var(--sub);margin-top:3px}
 </svg>
 </div>
 <header class="title">
-<svg class="brand" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="校园网客户端标志-三环互联">
+<svg class="brand" xmlns="http://www.w3.org/2000/svg" viewBox="30 31.5 180 180" width="256" height="256" role="img" aria-label="校园网客户端标志-三环互联">
   <defs>
-    <!-- One constant-width lobe, repeated at 120 degrees. The wider mask
-         cuts the underpass with the same clearance at every crossing. -->
-    <path id="lobe" d="M -38.105 22 C -47 6.593 -51 -15 -51 -36 C -51 -71 -34 -100 0 -100
-                        C 34 -100 51 -71 51 -36 C 51 -15 47 6.593 38.105 22"/>
-    <mask id="weave" maskUnits="userSpaceOnUse" x="-128" y="-128" width="256" height="256">
-      <rect x="-128" y="-128" width="256" height="256" fill="white"/>
-      <path d="M -38.105 22 C -47 6.593 -51 -15 -51 -36 C -51 -71 -34 -100 0 -100"
-            transform="rotate(120)" fill="none" stroke="black" stroke-width="47"/>
+
+    <mask id="cut0t" maskUnits="userSpaceOnUse" x="-20" y="-20" width="280" height="280">
+      <rect x="-20" y="-20" width="280" height="280" fill="#fff"/>
+      <g fill="none" stroke="#000" stroke-width="24">
+        <path d="M 133.26 115.08 A 46 46 0 0 1 137.12 146.31"/>
+        <path d="M 60.94 102.33 A 46 46 0 0 1 89.92 90.06"/>
+      </g>
     </mask>
-    <g id="loop" mask="url(#weave)">
-      <use xlink:href="#lobe" fill="none" stroke="#0F6CBD" stroke-width="24" stroke-linecap="round"/>
-    </g>
+    <mask id="cut1t" maskUnits="userSpaceOnUse" x="-20" y="-20" width="280" height="280">
+      <rect x="-20" y="-20" width="280" height="280" fill="#fff"/>
+      <g fill="none" stroke="#000" stroke-width="24">
+        <path d="M 117.63 133.94 A 46 46 0 0 1 88.65 121.67"/>
+        <path d="M 164.83 77.69 A 46 46 0 0 1 160.97 108.92"/>
+      </g>
+    </mask>
+    <mask id="cut2t" maskUnits="userSpaceOnUse" x="-20" y="-20" width="280" height="280">
+      <rect x="-20" y="-20" width="280" height="280" fill="#fff"/>
+      <g fill="none" stroke="#000" stroke-width="24">
+        <path d="M 109.11 110.98 A 46 46 0 0 1 134.23 92.02"/>
+        <path d="M 134.23 179.98 A 46 46 0 0 1 109.11 161.02"/>
+      </g>
+    </mask>
   </defs>
-  <g transform="translate(135.356 135.356) scale(1.0943) rotate(15)">
-    <use xlink:href="#loop"/>
-    <use xlink:href="#loop" transform="rotate(120)"/>
-    <use xlink:href="#loop" transform="rotate(240)"/>
+  <g transform="translate(0 9.5)" fill="none" stroke="#0F6CBD" stroke-width="12">
+
+    <circle cx="120" cy="88" r="46" mask="url(#cut0t)"/>
+    <circle cx="147.713" cy="136" r="46" mask="url(#cut1t)"/>
+    <circle cx="92.287" cy="136" r="46" mask="url(#cut2t)"/>
   </g>
 </svg>
 <strong>drcom4scut</strong>

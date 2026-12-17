@@ -37,29 +37,12 @@ def read_manifest(exe):
     if not module:
         raise c.WinError(c.get_last_error())
     try:
-        def resource(kind, number):
-            res = kernel.FindResourceW(module, number, kind)
-            require(res, f"missing resource {kind}/{number}: {exe}")
-            size = kernel.SizeofResource(module, res)
-            data = kernel.LockResource(kernel.LoadResource(module, res))
-            require(size and data, f"unreadable resource {kind}/{number}: {exe}")
-            return c.string_at(data, size)
-
-        # Compare the actual shell resources, not a copy inside a Setup payload.
-        ico = (ROOT / "resources/app.ico").read_bytes()
-        group = resource(14, 1)  # RT_GROUP_ICON
-        require(group[:6] == ico[:6] and len(group) == 6 + 7 * 14, f"wrong icon group: {exe}")
-        for i, pixels in enumerate((256, 128, 64, 48, 32, 24, 16)):
-            entry = ico[6 + i * 16:6 + (i + 1) * 16]
-            item = group[6 + i * 14:6 + (i + 1) * 14]
-            require(entry[:2] == bytes([pixels % 256] * 2) and item[:2] == entry[:2],
-                    f"bad icon dimensions: {exe} {pixels}")
-            start = int.from_bytes(entry[12:], "little")
-            size = int.from_bytes(entry[8:12], "little")
-            require(resource(3, int.from_bytes(item[12:], "little")) == ico[start:start + size],
-                    f"stale icon: {exe} {pixels}")
-        print(f"icons {exe.name}: all seven sizes match app.ico")
-        return ET.fromstring(resource(24, 1).rstrip(b"\x00"))
+        res = kernel.FindResourceW(module, 1, 24)  # RT_MANIFEST, resource ID 1
+        require(res, f"missing manifest: {exe}")
+        size = kernel.SizeofResource(module, res)
+        data = kernel.LockResource(kernel.LoadResource(module, res))
+        require(size and data, f"unreadable manifest: {exe}")
+        return ET.fromstring(c.string_at(data, size).rstrip(b"\x00"))
     finally:
         kernel.FreeLibrary(module)
 

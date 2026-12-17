@@ -393,7 +393,7 @@ unsafe fn vector(dc: HDC, r: RECT, color: COLORREF, view_box: &str, stroke: f32,
     });
 }
 
-/// Shared client mark rendered at the installer's actual display size.
+/// The original three-ring brand artwork, rendered at its actual display size.
 pub fn logo(dc: HDC, r: RECT) {
     let size = (r.right - r.left).min(r.bottom - r.top);
     if size <= 0 {

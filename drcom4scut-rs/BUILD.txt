@@ -12,11 +12,6 @@ x86_64-pc-windows-gnu; GNU windres and ar must be on PATH.
 Use ASCII-only -BuildDirectory and -PayloadDirectory paths; the script accepts
 both as parameters to override its temp defaults.
 
-After editing resources/app.svg, regenerate resources/app.ico and verify it:
-  cargo run --locked --example build_icon
-  cargo test --locked --example build_icon
-The icon contains 256, 128, 64, 48, 32, 24 and 16 px entries.
-
 publish-setup.ps1:
 - builds drcom4scutGUI with default features (system fonts, no embedded fonts);
 - builds uninstall and Setup with --features embedded-fonts (installer fonts);
@@ -61,7 +56,7 @@ Core version remains 0.3.2 to preserve accurate upstream provenance. GUI/release
 See core PATCHES.md for the kernel cBPF/event-driven receive channel, hardware-filter fallback, wake handling, idle-wait and credential-handling patches and the GUI lifetime binding. The core exits after an EAPOL-Logoff when the GUI process handle or shutdown event is signaled.
 
 Release uploads: Setup, Portable ZIP, revision source ZIP, and SHA256SUMS.
-Source revision: windows-v0.3.11-logo.
+Source revision: windows-v0.3.11.
 
 Terminal installation: run Setup --install [--install-dir PATH] [--launch] [--json] from an administrator terminal.
 The terminal mode requires a compatible x64 Npcap/WinPcap already installed and never opens installer/UAC windows.
