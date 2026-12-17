@@ -845,10 +845,9 @@ pub fn ensure_icon_file() -> Option<std::path::PathBuf> {
     const ICON_BYTES: &[u8] = include_bytes!("../../resources/app.ico");
     let dir = crate::paths::root()?;
     let path = dir.join("app.ico");
-    let needs_write = match std::fs::metadata(&path) {
-        Ok(m) => m.len() != ICON_BYTES.len() as u64,
-        Err(_) => true,
-    };
+    // Same-version artwork updates can also produce equal-length ICO files.
+    let needs_write = !std::fs::metadata(&path).is_ok_and(|m| m.len() == ICON_BYTES.len() as u64)
+        || std::fs::read(&path).as_deref().ok() != Some(ICON_BYTES);
     if needs_write {
         std::fs::write(&path, ICON_BYTES).ok()?;
     }

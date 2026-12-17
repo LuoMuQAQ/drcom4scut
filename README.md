@@ -59,7 +59,7 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI、安装包和便携版的版本号为 **0.3.11**，源码标签为 [windows-v0.3.11](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.11)。
+Windows GUI、安装包和便携版的版本号为 **0.3.11**，源码标签为 [windows-v0.3.11-logo](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.11-logo)。
 
 内嵌认证核心基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），在上游之外加入环境变量凭据、移除密码日志，以及 GUI 退出时发送 EAPOL-Logoff 并随 GUI 结束。核心保持真实版本号，与 GUI 的发行版本独立；见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`。
 

@@ -23,7 +23,7 @@ pub fn campus_svg(dark: bool) -> Cow<'static, str> {
     )
 }
 
-/// Original three-ring logo, tinted with the approved light/dark brand color.
+/// Interwoven mark, tinted with the light/dark brand color.
 pub fn logo_svg(rgb: u32) -> String {
     APP_LOGO.replace("#0F6CBD", &format!("#{rgb:06x}"))
 }
