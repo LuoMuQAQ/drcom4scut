@@ -93,13 +93,21 @@ pub fn validate_options(
     Ok(dir)
 }
 
-/// Validate first; an unmarked nonempty directory is never cleaned automatically.
-pub fn prepare_install_dir(dir: &Path) -> Result<(), String> {
-    validate::reject_reparse_in_chain(dir).map_err(|e| e.message())?;
+/// Read-only checks must run before asking a working client to disconnect.
+fn preflight_install_dir(dir: &Path) -> Result<bool, String> {
+    validate::reject_reparse_in_chain(&dir.join("install-state.json")).map_err(|e| e.message())?;
     validate::reject_foreign_occupied(dir).map_err(|e| e.message())?;
-    if validate::is_our_install(dir) {
+    let upgrade = validate::is_our_install(dir);
+    if upgrade {
         let plan = plan_uninstall(&dir.join(UNINSTALL_EXE_NAME))?;
         preflight_owned(&plan)?;
+    }
+    Ok(upgrade)
+}
+
+/// Validate first; an unmarked nonempty directory is never cleaned automatically.
+pub fn prepare_install_dir(dir: &Path) -> Result<(), String> {
+    if preflight_install_dir(dir)? {
         for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -258,6 +266,21 @@ pub fn register_uninstall(opts: &InstallOptions, payload: &Payload) -> Result<()
     registry::write_uninstall_key(&opts.install_dir, size_kb.max(1), None)
 }
 
+fn reserve_for_install(
+    dir: &Path,
+    instance: &str,
+    timeout: std::time::Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<crate::platform::Guard, String> {
+    preflight_install_dir(dir)?;
+    let deadline = std::time::Instant::now() + timeout;
+    let client = process::reserve_client(instance, deadline, cancelled)?;
+    // The mutex can be released just before the GUI image is unmapped. Also
+    // check the installed files, without signaling our own reservation.
+    process::wait_owned(dir, deadline, false)?;
+    Ok(client)
+}
+
 /// Shared file/registration transaction for the GUI worker and terminal installer.
 /// Callers hold the maintenance lock and validate the selected directory first.
 pub fn install_package(
@@ -270,7 +293,13 @@ pub fn install_package(
     if cancelled() {
         return Err("安装已取消。".into());
     }
-    process::stop_owned(&opts.install_dir, std::time::Duration::from_secs(8))?;
+    report(10, "正在等待客户端下线并退出…");
+    let _client = reserve_for_install(
+        &opts.install_dir,
+        crate::platform::MUTEX_NAME,
+        std::time::Duration::from_secs(8),
+        cancelled,
+    )?;
     if cancelled() {
         return Err("安装已取消。".into());
     }
@@ -684,6 +713,85 @@ mod tests {
         install_files(&opts, &source, &payload(), true).unwrap();
         assert!(dest.join("data/users").join(source.sid).join("config").is_dir());
         std::fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[test]
+    fn install_waits_for_portable_client_even_when_target_has_no_running_gui() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for upgrade in [false, true] {
+            let dir = tmp("portable-client");
+            if upgrade {
+                let opts = InstallOptions {
+                    install_dir: dir.clone(),
+                    ..Default::default()
+                };
+                install_files(&opts, &origin("S-1-5-21-9"), &payload(), true).unwrap();
+            }
+            let name = format!(r"Local\drcom-install-test-{}", new_install_id());
+            let client = crate::platform::acquire(&name).unwrap();
+            let (tx, rx) = mpsc::channel();
+            client.on_exit(move || {
+                let _ = tx.send(());
+            });
+            let target = dir.clone();
+            let (acquired, ready) = mpsc::channel();
+            let (release, finish) = mpsc::channel();
+            let instance = name.clone();
+            let worker = std::thread::spawn(move || {
+                let _guard = reserve_for_install(&target, &instance, Duration::from_secs(4), &|| false)
+                    .unwrap();
+                acquired.send(()).unwrap();
+                finish.recv_timeout(Duration::from_secs(4)).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("missing portable exit request");
+            assert!(ready.try_recv().is_err(), "installer did not wait for shutdown");
+            drop(client);
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                crate::platform::acquire(&name),
+                Err(crate::platform::AlreadyRunning::InstanceRunning)
+            ));
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(crate::platform::acquire(&name).is_ok());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn install_refuses_an_unresponsive_portable_client_and_invalid_targets() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tmp("busy-client");
+        let name = format!(r"Local\drcom-install-test-{}", new_install_id());
+        let client = crate::platform::acquire(&name).unwrap();
+        let (tx, rx) = mpsc::channel();
+        client.on_exit(move || {
+            let _ = tx.send(());
+        });
+        let reserve = |cancelled: bool| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    reserve_for_install(&dir, &name, Duration::from_millis(150), &|| cancelled).err()
+                }).join().unwrap()
+            })
+        };
+        let other = dir.join("unrelated.txt");
+        std::fs::write(&other, b"preserve").unwrap();
+        assert!(reserve(false).is_some());
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        std::fs::remove_file(other).unwrap();
+        assert!(reserve(true).unwrap().contains("取消"));
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(reserve(false).unwrap().contains("仍在运行"));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        drop(client);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

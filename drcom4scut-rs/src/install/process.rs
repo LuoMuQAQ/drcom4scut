@@ -1,4 +1,4 @@
-//! 按映像路径查找/等待本安装所属进程。禁止按进程名批量终止。
+//! 安装时通过当前会话的单实例协议请求下线。文件占用检查只匹配已验证的安装路径。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -118,7 +118,48 @@ pub fn terminate_if_image(pid: u32, expected: &Path) -> bool {
     }
 }
 
+/// Portable and versioned GUIs share the local singleton even when no installed
+/// image exists. Wait for the owner to finish its own shutdown and keep the slot
+/// until the installer has committed the files and registered the installation.
+pub(super) fn reserve_client(
+    instance: &str,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<platform::Guard, String> {
+    let mut requested = false;
+    loop {
+        if cancelled() {
+            return Err("安装已取消。".into());
+        }
+        match platform::acquire(instance) {
+            Ok(guard) => return Ok(guard),
+            Err(platform::AlreadyRunning::InstanceRunning) => {}
+            Err(platform::AlreadyRunning::Win32(e)) => {
+                return Err(format!("无法确认客户端运行状态，请退出客户端后重试。{e}"));
+            }
+        }
+        // An older GUI can own the mutex before it publishes the exit event.
+        // Retry opening the event, but signal it only once.
+        if !requested {
+            requested = platform::Guard::wake_other(&platform::exit_event_name(instance));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("客户端仍在运行，请从托盘退出客户端后重试安装。".into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
 pub fn stop_owned(install_dir: &Path, timeout: Duration) -> Result<(), String> {
+    wait_owned(install_dir, Instant::now() + timeout, true)
+}
+
+pub(super) fn wait_owned(
+    install_dir: &Path,
+    deadline: Instant,
+    request_exit: bool,
+) -> Result<(), String> {
     let marker = install_dir.join("install-state.json");
     if !marker.exists() {
         return super::validate::reject_foreign_occupied(install_dir).map_err(|e| e.message());
@@ -131,15 +172,15 @@ pub fn stop_owned(install_dir: &Path, timeout: Duration) -> Result<(), String> {
     let gui = install_dir.join(super::GUI_EXE_NAME);
     super::validate::reject_reparse_in_chain(&gui).map_err(|e| e.message())?;
     let gui_pids = pids_with_image(&gui);
-    if !gui_pids.is_empty() {
+    if request_exit && !gui_pids.is_empty() {
         request_gui_exit();
     }
-    if !wait_pids_exit(&gui_pids, timeout) {
+    if !wait_pids_exit(&gui_pids, deadline.saturating_duration_since(Instant::now())) {
         return Err("客户端仍在等待认证资源释放，请稍后重试。".into());
     }
     if let Some(core) = state.verified_legacy_core(install_dir) {
         let pids = pids_with_image(&core);
-        if !wait_pids_exit(&pids, Duration::from_secs(3)) {
+        if !wait_pids_exit(&pids, deadline.saturating_duration_since(Instant::now())) {
             return Err("旧版认证核心尚未退出，请关闭后重试。".into());
         }
     }

@@ -55,6 +55,10 @@ pub fn wake_event_name(mutex_name: &str) -> String {
     format!("{mutex_name}-Show")
 }
 
+pub(crate) fn exit_event_name(mutex_name: &str) -> String {
+    format!("{mutex_name}-Exit")
+}
+
 /// 开机启动计划任务名（.NET `Services.cs:808` 的 TaskName）。
 pub const TASK_NAME: &str = "drcom4scutGUI";
 
@@ -164,7 +168,7 @@ pub fn acquire(name: &str) -> Result<Guard, AlreadyRunning> {
         return Err(error);
     }
 
-    let exit_wide = HSTRING::from(if name == MUTEX_NAME { EXIT_EVENT_NAME.to_owned() } else { format!("{name}-Exit") });
+    let exit_wide = HSTRING::from(exit_event_name(name));
     let exit_event = match unsafe { CreateEventW(Some(&sa), false, false, &exit_wide) } {
         Ok(handle) => handle,
         Err(e) => {
@@ -730,6 +734,7 @@ mod tests {
     #[test]
     fn production_names_match_dot_net() {
         assert_eq!(wake_event_name(MUTEX_NAME), WAKE_EVENT_NAME);
+        assert_eq!(exit_event_name(MUTEX_NAME), EXIT_EVENT_NAME);
     }
 
     #[test]

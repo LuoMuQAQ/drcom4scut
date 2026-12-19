@@ -33,8 +33,8 @@ const SECONDARY: isize = 3002;
 const CLOSE: isize = 3003;
 const MINIMIZE: isize = 3004;
 
-pub(crate) const DRIVER_READY: &str = "已检测到兼容的 x64 驱动，无需重复安装。";
-pub(crate) const DRIVER_REQUIRED: &str = "将下载 Npcap，请在官方窗口确认许可。";
+pub(crate) const DRIVER_READY: &str = "已检测到兼容的 x64 驱动。\n安装将退出当前客户端，校园网会暂时断开。";
+pub(crate) const DRIVER_REQUIRED: &str = "将下载 Npcap，请在官方窗口确认许可。\n安装将退出当前客户端，校园网会暂时断开。";
 
 pub(crate) struct State {
     is_dark: bool,
@@ -177,7 +177,7 @@ pub(crate) unsafe fn create_state(
         page: Page::Configure,
         options,
         detection,
-        driver_text: "正在检测兼容的 x64 驱动…".into(),
+        driver_text: "正在检测兼容的 x64 驱动…\n安装将退出当前客户端，校园网会暂时断开。".into(),
         work: None,
         launch_allowed: false,
         percent: 0,
