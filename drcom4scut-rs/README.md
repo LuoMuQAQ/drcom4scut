@@ -1,12 +1,14 @@
-# drcom4scut Windows GUI 0.4.0（本地开发版）
+# drcom4scut Windows GUI 0.4.0
 
 基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 原生图形客户端，使用 Rust / Win32 编写。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
 
 ## 下载和安装
 
-0.4.0 尚未发布。本地构建产物为 **drcom4scut-Setup-0.4.0.exe** 安装版；历史发行可在 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest) 查询。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
+[下载安装版 drcom4scut-Setup-0.4.0.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.0/drcom4scut-Setup-0.4.0.exe)。默认安装到 64 位 Program Files，也可自行选择本地目录。已安装的客户端会在原目录覆盖升级。
 
-也提供 **drcom4scut-Portable-0.4.0-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+[下载便携版 drcom4scut-Portable-0.4.0-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.0/drcom4scut-Portable-0.4.0-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+
+Windows 可执行文件未签名。可在 [0.4.0 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.0) 下载对应源码和 SHA-256 校验清单。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -67,7 +69,7 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI、安装包和便携版的版本号为 **0.4.0**（本地构建，未发布）。
+Windows GUI、安装包和便携版的版本号为 **0.4.0**，对应 Git 标签 `windows-v0.4.0`。
 
 进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；本轮验收见 `drcom4scut-rs/SINGLE_PROCESS_REPORT.md`。
 

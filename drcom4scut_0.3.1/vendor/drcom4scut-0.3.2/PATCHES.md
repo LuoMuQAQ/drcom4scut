@@ -1,6 +1,6 @@
 # Local v3 patch
 
-## Windows 0.4.0 (local, unpublished)
+## Windows 0.4.0
 
 The entries below describe the historical standalone executable through 0.3.12.
 For 0.4.0 the library is linked directly into the GUI. CLI argument resolution
