@@ -5,10 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{APP_VERSION, GUI_EXE_NAME, UNINSTALL_EXE_NAME};
-use crate::coreproc::CORE_SHA256;
 
 pub const PRODUCT_ID: &str = "drcom4scutGUI";
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -19,7 +18,8 @@ pub struct InstallState {
     pub version: String,
     pub install_dir: String,
     pub origin_sid: String,
-    pub core_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_sha256: Option<String>,
     #[serde(default)]
     pub owned_files: Vec<String>,
     #[serde(default)]
@@ -34,7 +34,6 @@ pub struct InstallState {
 
 impl InstallState {
     pub fn new(install_dir: &Path, origin_sid: &str, install_id: &str) -> Self {
-        let core_rel = format!("runtime/{CORE_SHA256}/drcom4scut.exe");
         Self {
             product_id: PRODUCT_ID.to_string(),
             state_version: STATE_VERSION,
@@ -42,17 +41,16 @@ impl InstallState {
             version: APP_VERSION.to_string(),
             install_dir: install_dir.to_string_lossy().into_owned(),
             origin_sid: origin_sid.to_string(),
-            core_sha256: CORE_SHA256.to_string(),
+            core_sha256: None,
             owned_files: vec![
                 GUI_EXE_NAME.to_string(),
                 UNINSTALL_EXE_NAME.to_string(),
                 "install-state.json".to_string(),
-                core_rel,
                 "licenses/NOTICE.txt".to_string(),
                 "licenses/GPL-3.0.txt".to_string(),
                 "licenses/lucide-LICENSE".to_string(),
             ],
-            owned_dirs: vec!["runtime".into(), "licenses".into(), "data".into()],
+            owned_dirs: vec!["licenses".into(), "data".into()],
             desktop_shortcut: true,
             start_menu_shortcut: true,
             driver_status: String::new(),
@@ -61,6 +59,29 @@ impl InstallState {
 
     pub fn new_for_test(install_dir: &Path, origin_sid: &str) -> Self {
         Self::new(install_dir, origin_sid, "test-install-id")
+    }
+
+    pub fn legacy_core_relative(&self) -> Option<String> {
+        if self.state_version != 1 {
+            return None;
+        }
+        let hash = self.core_sha256.as_ref()?;
+        (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| format!("runtime/{hash}/drcom4scut.exe"))
+    }
+
+    /// Never infer ownership from a filename. Verify the v1 identity, the
+    /// exact declared path, reparse-free ancestry, and actual content.
+    pub fn verified_legacy_core(&self, dir: &Path) -> Option<PathBuf> {
+        if validate_state(self).is_err() || !state_matches_dir(self, dir) {
+            return None;
+        }
+        let path = dir.join(self.legacy_core_relative()?);
+        super::validate::reject_reparse_in_chain(&path).ok()?;
+        let bytes = std::fs::read(&path).ok()?;
+        super::driver::sha256_hex(&bytes)
+            .eq_ignore_ascii_case(self.core_sha256.as_ref()?)
+            .then_some(path)
     }
 }
 
@@ -74,14 +95,11 @@ pub fn load_state(path: &Path) -> Result<InstallState, String> {
 
 /// JSON is an identity record, never an arbitrary filesystem deletion script.
 pub fn validate_state(state: &InstallState) -> Result<(), String> {
-    if state.product_id != PRODUCT_ID || state.state_version != STATE_VERSION {
+    if state.product_id != PRODUCT_ID || !matches!(state.state_version, 1 | STATE_VERSION) {
         return Err("安装身份产品或版本不匹配。".into());
     }
     if !valid_install_id(&state.install_id) || state.install_dir.is_empty() {
         return Err("安装身份缺少或包含无效字段。".into());
-    }
-    if state.core_sha256.len() != 64 || !state.core_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("安装身份核心哈希无效。".into());
     }
     let expected = InstallState::new(
         Path::new(&state.install_dir),
@@ -89,12 +107,21 @@ pub fn validate_state(state: &InstallState) -> Result<(), String> {
         &state.install_id,
     );
     let mut files = expected.owned_files;
-    files[3] = format!("runtime/{}/drcom4scut.exe", state.core_sha256);
-    if state.owned_files.iter().any(|p| !files.contains(p))
-        || state
-            .owned_dirs
-            .iter()
-            .any(|p| !expected.owned_dirs.contains(p))
+    let mut dirs = expected.owned_dirs;
+    if state.state_version == 1 {
+        files.push(
+            state
+                .legacy_core_relative()
+                .ok_or("安装身份核心哈希无效。")?,
+        );
+        dirs.push("runtime".into());
+    } else if state.core_sha256.is_some() {
+        return Err("新安装身份不得包含核心哈希。".into());
+    }
+    if state.owned_files.len() != files.len()
+        || files.iter().any(|p| !state.owned_files.contains(p))
+        || state.owned_dirs.len() != dirs.len()
+        || dirs.iter().any(|p| !state.owned_dirs.contains(p))
     {
         return Err("安装清单包含非本产品路径，已拒绝。".into());
     }

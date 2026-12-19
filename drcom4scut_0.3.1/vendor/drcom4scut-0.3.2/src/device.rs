@@ -1,21 +1,54 @@
-use pnet::datalink::{
-    Channel, Config, DataLinkReceiver, DataLinkSender, MacAddr, NetworkInterface, channel,
-    interfaces,
+#[cfg(windows)]
+use crate::npcap::interfaces;
+use ipnetwork::IpNetwork;
+use pnet_base::MacAddr;
+#[cfg(not(windows))]
+use pnet_datalink::{
+    Channel, Config, DataLinkReceiver, DataLinkSender, NetworkInterface, channel, interfaces,
 };
-use pnet::ipnetwork::IpNetwork;
-use std::cell::RefCell;
 use std::io::{Error, ErrorKind, Result};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
 
-pub struct Device {
-    pub interface: NetworkInterface,
-    pub mac: MacAddr,
-    pub ip_net: IpNetwork,
-    sender: RefCell<Box<dyn DataLinkSender>>,
-    receiver: RefCell<Box<dyn DataLinkReceiver>>,
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct NetworkInterface {
+    pub name: String,
+    pub index: u32,
+    pub mac: Option<MacAddr>,
+    pub ips: Vec<IpNetwork>,
 }
 
-unsafe impl Sync for Device {}
+#[cfg(windows)]
+pub trait DataLinkSender: Send {
+    fn build_and_send(
+        &mut self,
+        count: usize,
+        size: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> Option<Result<()>>;
+    fn send_to(&mut self, packet: &[u8], dst: Option<NetworkInterface>) -> Option<Result<()>>;
+}
+
+#[cfg(windows)]
+pub trait DataLinkReceiver: Send {
+    fn next(&mut self) -> Result<&[u8]>;
+}
+
+#[cfg(windows)]
+pub type CaptureChannel = (
+    Box<dyn DataLinkSender>,
+    Box<dyn DataLinkReceiver>,
+    Arc<dyn Fn() + Send + Sync>,
+);
+
+pub struct Device {
+    pub mac: MacAddr,
+    pub ip_net: IpNetwork,
+    sender: Mutex<Box<dyn DataLinkSender>>,
+    receiver: Mutex<Box<dyn DataLinkReceiver>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
 
 #[inline]
 fn filter_interface<P: FnMut(&NetworkInterface) -> bool>(f: P) -> Option<NetworkInterface> {
@@ -45,6 +78,20 @@ pub fn get_device(mac: Option<MacAddr>, ip: Option<IpAddr>) -> Result<Device> {
 }
 
 impl Device {
+    #[cfg(all(windows, feature = "offline-tests"))]
+    pub(crate) fn from_test_channel(
+        interface: NetworkInterface,
+        ip_net: IpNetwork,
+        (tx, rx, wake): CaptureChannel,
+    ) -> Self {
+        Self {
+            mac: interface.mac.unwrap(),
+            ip_net,
+            sender: Mutex::new(tx),
+            receiver: Mutex::new(rx),
+            wake,
+        }
+    }
     pub fn from_mac(mac: MacAddr, ip: Option<IpAddr>) -> Result<Device> {
         let interface = filter_interface(|e| match e.mac {
             Some(ref m) => *m == mac,
@@ -114,29 +161,25 @@ impl Device {
             ));
         }
         #[cfg(windows)]
-        let ch = crate::npcap::open_channel(&interface, interface.mac.unwrap()).or_else(|err| {
-            log::warn!(
-                "Npcap optimized capture failed on {}: {err}; falling back to the standard channel",
-                interface.name
-            );
-            channel(&interface, Config::default())
-        });
+        let (tx, rx, wake) = crate::npcap::open_channel(&interface, interface.mac.unwrap())?;
         #[cfg(not(windows))]
-        let ch = channel(&interface, Config::default());
-        match ch {
-            Ok(Channel::Ethernet(tx, rx)) => Ok(Device {
-                sender: RefCell::new(tx),
-                receiver: RefCell::new(rx),
-                mac: interface.mac.unwrap(),
-                ip_net,
-                interface,
-            }),
-            Ok(_) => Err(Error::other(format!(
-                "Created an unknown channel type on Device {}.",
-                interface.name
-            ))),
-            Err(err) => Err(err),
-        }
+        let (tx, rx, wake): (_, _, Arc<dyn Fn() + Send + Sync>) = match channel(
+            &interface,
+            Config {
+                read_timeout: Some(std::time::Duration::from_millis(250)),
+                ..Config::default()
+            },
+        )? {
+            Channel::Ethernet(tx, rx) => (tx, rx, Arc::new(|| {})),
+            _ => return Err(Error::other("Unknown channel type")),
+        };
+        Ok(Device {
+            sender: Mutex::new(tx),
+            receiver: Mutex::new(rx),
+            wake,
+            mac: interface.mac.unwrap(),
+            ip_net,
+        })
     }
 
     pub fn default() -> Result<Device> {
@@ -157,7 +200,7 @@ impl Device {
     }
 
     pub fn send(&self, data: Vec<u8>) -> Result<()> {
-        let mut sender = self.sender.borrow_mut();
+        let mut sender = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         let mut attempts = 0;
         const MAX_ATTEMPTS: u32 = 100;
         loop {
@@ -176,13 +219,17 @@ impl Device {
     }
 
     pub fn receive_eapol(&self) -> Result<Option<Vec<u8>>> {
-        receive_eapol_frame(self.receiver.borrow_mut().as_mut())
+        receive_eapol_frame(
+            self.receiver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut(),
+        )
     }
 
     /// Wake a receive thread that is waiting on the kernel read event.
     pub fn wake_receiver(&self) {
-        #[cfg(windows)]
-        crate::npcap::wake_receivers();
+        (self.wake)();
     }
 }
 

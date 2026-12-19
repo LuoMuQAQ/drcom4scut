@@ -1,14 +1,15 @@
 use chrono::NaiveTime;
+#[cfg(feature = "cli")]
 use clap::ArgMatches;
 use config::{Config, FileFormat, Value};
 use log::error;
-use pnet::datalink::MacAddr;
+use pnet_base::MacAddr;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::LazyLock;
 
+#[cfg(feature = "cli")]
 fn get_matches() -> ArgMatches {
     use clap::*;
     command!(crate_name!())
@@ -29,13 +30,9 @@ fn get_matches() -> ArgMatches {
         .get_matches()
 }
 
-static MATCHES: LazyLock<ArgMatches> = LazyLock::new(get_matches);
-pub static DEBUG: LazyLock<bool> = LazyLock::new(|| MATCHES.get_flag("debug"));
-pub static SETTINGS: LazyLock<Settings> = LazyLock::new(|| Settings::parse(&MATCHES));
-
 const DEFAULT_CONFIG_FILE: &str = include_str!("default_config.yml");
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
+#[derive(Hash, PartialEq, Eq, Clone)]
 pub struct Settings {
     pub mac: Option<MacAddr>,
     pub ip: Option<IpAddr>,
@@ -195,6 +192,7 @@ fn get_int_from_map(map: &HashMap<String, Value>, k: &str) -> Option<i64> {
     map.get(k)?.to_owned().into_int().ok()
 }
 
+#[cfg(feature = "log4rs")]
 fn get_bool_from_map(map: &HashMap<String, Value>, k: &str) -> Option<bool> {
     map.get(k)?.to_owned().into_bool().ok()
 }
@@ -203,102 +201,80 @@ fn get_map_from_map(map: &HashMap<String, Value>, k: &str) -> Option<HashMap<Str
     map.get(k)?.to_owned().into_table().ok()
 }
 
-fn get_str(matches: &ArgMatches, cfg: &Config, k: &str) -> Option<String> {
-    matches
-        .try_get_one::<String>(k)
-        .ok()
-        .flatten()
+fn get_str(overrides: &HashMap<String, String>, cfg: &Config, key: &str) -> Option<String> {
+    overrides
+        .get(key)
         .cloned()
-        .or_else(|| cfg.get_string(k).ok())
-        .filter(|s| !s.trim().is_empty())
-}
-
-fn get_credential(matches: &ArgMatches, cfg: &Config, key: &str, env_key: &str) -> Option<String> {
-    matches
-        .try_get_one::<String>(key)
-        .ok()
-        .flatten()
-        .cloned()
-        .or_else(|| std::env::var(env_key).ok())
         .or_else(|| cfg.get_string(key).ok())
         .filter(|s| !s.trim().is_empty())
 }
 
-fn get_u64(matches: &ArgMatches, cfg: &Config, k: &str) -> Option<u64> {
-    matches
-        .try_get_one::<u64>(k)
-        .ok()
-        .flatten()
-        .copied()
-        .or_else(|| cfg.get_int(k).ok().map(|x| x as u64))
-}
-
 impl Settings {
-    fn read_config(config_path: &str) -> Config {
-        //  使用path读取配置文件
-        let path = Path::new(config_path);
-        if !path.is_file() && std::fs::write(path, DEFAULT_CONFIG_FILE).is_err() {
-            error!("Can't create default config file 'config.yml', use default config.");
-        }
-        Config::builder()
-            .add_source(config::File::new(config_path, FileFormat::Yaml).required(false))
-            .build()
-            .expect("Can't read config file.")
-    }
-    fn resolve(mut settings: Settings, matches: &ArgMatches, cfg: Config) -> Settings {
-        // 解析配置文件
-        if let Some(s) = get_str(matches, &cfg, "mac") {
-            settings.mac = Some(MacAddr::from_str(&s).expect("Can't parse MAC address!"));
-        }
-
-        if let Some(s) = get_str(matches, &cfg, "ip") {
-            settings.ip = Some(IpAddr::from_str(&s).expect("Can't parse IP Address!"));
-        }
-
-        settings.username = get_credential(matches, &cfg, "username", "DRCOM_USERNAME")
-            .expect("Username is REQUIRED!");
-        settings.password = get_credential(matches, &cfg, "password", "DRCOM_PASSWORD")
-            .expect("Password is REQUIRED!");
-
-        if let Some(mut s) = matches.try_get_one::<String>("dns").ok().flatten().cloned() {
-            if (s.contains(']') && !s.contains("]:")) || !s.contains(':') {
-                s += ":53";
+    pub fn read_config(
+        path: &Path,
+        overrides: &HashMap<String, String>,
+    ) -> Result<Self, &'static str> {
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| "无法创建配置目录")?;
             }
-            settings
-                .dns
-                .push(SocketAddr::from_str(&s).expect("Can't parse DNS server to socket address!"));
+            std::fs::write(path, DEFAULT_CONFIG_FILE).map_err(|_| "无法创建配置文件")?;
+        }
+        let text = std::fs::read_to_string(path).map_err(|_| "无法读取配置文件")?;
+        let cfg = Config::builder()
+            .add_source(config::File::from_str(
+                DEFAULT_CONFIG_FILE,
+                FileFormat::Yaml,
+            ))
+            .add_source(config::File::from_str(&text, FileFormat::Yaml))
+            .build()
+            .map_err(|_| "配置 YAML 格式错误")?;
+        let mut settings = Settings::default();
+        if let Some(s) = get_str(overrides, &cfg, "mac") {
+            settings.mac = Some(MacAddr::from_str(&s).map_err(|_| "网卡 MAC 格式错误")?);
+        }
+        if let Some(s) = get_str(overrides, &cfg, "ip") {
+            settings.ip = Some(IpAddr::from_str(&s).map_err(|_| "IP 格式错误")?);
+        }
+        settings.username = get_str(overrides, &cfg, "username").ok_or("请填写学号")?;
+        settings.password = get_str(overrides, &cfg, "password").ok_or("请填写密码")?;
+        if settings.username.len() > 128 || settings.password.len() > 1024 {
+            return Err("凭据长度超限");
         }
         if let Ok(vs) = cfg.get_array("dns") {
             for v in vs {
-                let mut s = v.into_string().expect("Invalid DNS server!");
+                let mut s = v.into_string().map_err(|_| "DNS 格式错误")?;
                 if (s.contains(']') && !s.contains("]:")) || !s.contains(':') {
                     s += ":53";
                 }
-                let x =
-                    SocketAddr::from_str(&s).expect("Can't parse DNS server to socket address!");
+                let x = SocketAddr::from_str(&s).map_err(|_| "DNS 地址格式错误")?;
                 if !settings.dns.contains(&x) {
                     settings.dns.push(x);
                 }
             }
         }
 
-        if let Some(s) = get_str(matches, &cfg, "host") {
+        if let Some(s) = get_str(overrides, &cfg, "host") {
             settings.host = s;
         }
 
-        settings.hostname = get_str(matches, &cfg, "hostname").unwrap_or_else(|| {
+        settings.hostname = get_str(overrides, &cfg, "hostname").unwrap_or_else(|| {
             hostname::get()
-                .expect("Can't get current computer host name.")
-                .into_string()
-                .expect("Can't parse host name to String.")
+                .ok()
+                .map(|h| h.to_string_lossy().into_owned())
+                .unwrap_or_default()
         });
 
-        if let Some(s) = get_str(matches, &cfg, "time") {
-            settings.time = NaiveTime::parse_from_str(&s, "%H:%M")
-                .expect("Can't parse time String to NativeTime.");
+        if let Some(s) = get_str(overrides, &cfg, "time") {
+            settings.time =
+                NaiveTime::parse_from_str(&s, "%H:%M").map_err(|_| "恢复时间格式错误")?;
         }
 
-        if let Some(x) = get_u64(matches, &cfg, "reconnect") {
+        if let Some(x) = cfg
+            .get_int("reconnect")
+            .ok()
+            .and_then(|x| u64::try_from(x).ok())
+        {
             settings.reconnect = x;
         }
 
@@ -445,12 +421,84 @@ impl Settings {
             error!("Invalid config: heartbeat.udp_timeout must be >= 1, fallback to 12.");
             settings.heartbeat.udp_timeout = 12;
         }
-        settings
+        let fixed = &settings.data.misc_info;
+        if [
+            &fixed.unknown1,
+            &fixed.cks32_param,
+            &fixed.unknown2,
+            &fixed.os_major,
+            &fixed.os_minor,
+            &fixed.os_build,
+            &fixed.os_unknown,
+        ]
+        .iter()
+        .any(|field| field.len() != 4)
+            || fixed.version.len() > 64
+            || fixed.hash.len() > 64
+            || settings.data.response_identity.unknown.len() > 1024
+            || settings.data.response_md5_challenge.unknown.len() > 1024
+        {
+            return Err("认证报文配置字段长度无效");
+        }
+        Ok(settings)
     }
-    pub fn parse(matches: &ArgMatches) -> Settings {
-        let settings = Settings::default();
-        let path = matches.get_one::<String>("config").unwrap().to_owned();
-        let cfg = Settings::read_config(&path);
-        Settings::resolve(settings, matches, cfg)
+}
+
+#[cfg(feature = "cli")]
+pub fn cli_settings() -> Result<(Settings, bool), &'static str> {
+    let matches = get_matches();
+    let mut overrides = HashMap::new();
+    for key in [
+        "mac", "ip", "username", "password", "host", "hostname", "time",
+    ] {
+        if let Some(value) = matches.get_one::<String>(key) {
+            overrides.insert(key.to_owned(), value.clone());
+        }
+    }
+    for (key, env) in [
+        ("username", "DRCOM_USERNAME"),
+        ("password", "DRCOM_PASSWORD"),
+    ] {
+        if let Ok(value) = std::env::var(env) {
+            overrides.entry(key.into()).or_insert(value);
+        }
+    }
+    let path = Path::new(matches.get_one::<String>("config").unwrap());
+    Ok((
+        Settings::read_config(path, &overrides)?,
+        matches.get_flag("debug"),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_credentials_and_unicode_path_are_session_local() {
+        let dir = std::env::temp_dir().join(format!("drcom config 中文 {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yml");
+        std::fs::write(
+            &path,
+            "username: yaml-user\npassword: yaml-password\nreconnect: 5\n",
+        )
+        .unwrap();
+        let make = |name: &str| {
+            HashMap::from([
+                ("username".into(), name.into()),
+                ("password".into(), "sentinel-test-only".into()),
+            ])
+        };
+        let a = Settings::read_config(&path, &make("first")).unwrap();
+        let b = Settings::read_config(&path, &make("second")).unwrap();
+        assert!(a.username == "first" && b.username == "second" && a.reconnect == 5);
+        assert_eq!(a.dns.len(), 4);
+        let mut missing = make("third");
+        missing.insert("password".into(), String::new());
+        assert!(Settings::read_config(&path, &missing).is_err());
+        std::fs::write(&path, "password: [broken").unwrap();
+        assert!(Settings::read_config(&path, &make("third")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2209,7 +2209,6 @@ unsafe fn handle_preview_ui(hwnd: HWND, cmd: usize, arg: usize) {
 unsafe fn handle_close(hwnd: HWND) {
     close_dropdown(hwnd);
     let Some(controller) = with_ui(hwnd, |ui| ui.controller) else { return };
-    if !controller::finish_preferences(controller, true) { return; }
     sync_ui(hwnd);
     let Some((ctrl, minimize)) = with_ui(hwnd, |ui| {
         if ui.closing { return None; }
@@ -2219,7 +2218,7 @@ unsafe fn handle_close(hwnd: HWND) {
     mask_password(hwnd);
     if !minimize {
         if PostMessageW(Some(ctrl), super::WM_APP_EXIT, WPARAM(0), LPARAM(0)).is_ok() { return; }
-    } else if controller::request_close_to_tray(ctrl, hwnd, read_draft(hwnd)) {
+    } else if controller::finish_preferences(controller, true) && controller::request_close_to_tray(ctrl, hwnd, read_draft(hwnd)) {
         if DestroyWindow(hwnd).is_ok() { return; }
     }
     with_ui(hwnd, |ui| ui.closing = false);

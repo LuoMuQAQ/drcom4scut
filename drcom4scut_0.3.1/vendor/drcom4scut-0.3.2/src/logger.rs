@@ -1,11 +1,29 @@
 use crate::Settings;
 
 #[allow(unused_variables)]
-pub fn init(settings: &Settings) {
+pub fn init(settings: &Settings, debug: bool) -> LogGuard {
     #[cfg(not(feature = "log4rs"))]
     simple_logger::init();
     #[cfg(feature = "log4rs")]
-    init_log4rs(settings);
+    init_log4rs(settings, debug);
+    LogGuard
+}
+
+pub struct LogGuard;
+#[cfg(feature = "log4rs")]
+static HANDLE: std::sync::OnceLock<log4rs::Handle> = std::sync::OnceLock::new();
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "log4rs")]
+        if let Some(handle) = HANDLE.get() {
+            if let Ok(config) = log4rs::config::Config::builder()
+                .build(log4rs::config::Root::builder().build(log::LevelFilter::Off))
+            {
+                handle.set_config(config);
+            }
+        }
+    }
 }
 
 #[cfg(not(feature = "log4rs"))]
@@ -15,9 +33,7 @@ mod simple_logger {
     static LOGGER: SimpleLogger = SimpleLogger;
 
     pub fn init() {
-        log::set_logger(&LOGGER)
-            .map(|()| log::set_max_level(LevelFilter::Trace))
-            .expect("Failed to init logger!");
+        let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(LevelFilter::Trace));
     }
 
     struct SimpleLogger;
@@ -47,11 +63,10 @@ mod simple_logger {
 }
 
 #[cfg(feature = "log4rs")]
-fn init_log4rs(settings: &Settings) {
+fn init_log4rs(settings: &Settings, debug: bool) {
     if log::LevelFilter::Off == settings.log.level_filter {
         return;
     }
-    use crate::settings::DEBUG;
     use log4rs::{
         append::{
             console::ConsoleAppender,
@@ -66,7 +81,7 @@ fn init_log4rs(settings: &Settings) {
         config::{Appender, Config, Root},
         encode::pattern::PatternEncoder,
     };
-    let stdout = if *DEBUG || settings.log.enable_console {
+    let stdout = if debug || settings.log.enable_console {
         Some(
             ConsoleAppender::builder()
                 .encoder(Box::new(PatternEncoder::new(
@@ -124,17 +139,28 @@ fn init_log4rs(settings: &Settings) {
         root = root.appender("logfile");
     }
 
-    let config = config
-        .build(root.build(settings.log.level_filter))
-        .expect("Can't build log config!");
-
-    log4rs::init_config(config).expect("Can't init log config!");
+    if let Ok(config) = config.build(root.build(settings.log.level_filter)) {
+        if let Some(handle) = HANDLE.get() {
+            handle.set_config(config);
+        } else if let Ok(handle) = log4rs::init_config(config) {
+            let _ = HANDLE.set(handle);
+        }
+    }
 }
 
 #[test]
 fn test() {
     use log::{debug, error, info, trace, warn};
-    init(&Settings::default());
+    let settings = Settings::default();
+    #[cfg(feature = "log4rs")]
+    let settings = Settings {
+        log: crate::settings::Log {
+            enable_file: false,
+            ..settings.log.clone()
+        },
+        ..settings
+    };
+    let _guard = init(&settings, false);
     trace!("trace test");
     debug!("debug test");
     info!("info test");

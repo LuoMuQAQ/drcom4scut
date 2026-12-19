@@ -1,7 +1,7 @@
 use crate::eap::packet::eapol_types::{EAPOL_LOGOFF, EAPOL_START};
 use crate::util::{get_mac, put_mac};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use pnet::datalink::MacAddr;
+use pnet_base::MacAddr;
 
 pub struct Header {
     pub ethernet_header: Option<EthernetHeader>,

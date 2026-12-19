@@ -1,3 +1,4 @@
+use crate::session::{Context, SessionStatus};
 use std::cmp::min;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
@@ -9,10 +10,10 @@ use bytes::BytesMut;
 use chrono::Local;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded};
 use log::{debug, error, info};
-use pnet::datalink::MacAddr;
+use pnet_base::MacAddr;
 
 use crate::settings::Settings;
-use crate::socket::Socket;
+use crate::socket::Datagram;
 use crate::udp::packet::{
     Alive, HeaderType, HeartbeatType, MiscAlive, MiscHeartbeat1, MiscHeartbeat3, MiscInfo,
     decrypt_info,
@@ -37,7 +38,7 @@ fn write_with_retry<T>(
     None
 }
 
-#[derive(Default, Debug, PartialEq, Eq, Hash, Clone)]
+#[derive(Default, PartialEq, Eq, Hash, Clone)]
 struct ProcessData {
     counter: u8,
     rnd: Vec<u8>,
@@ -51,7 +52,7 @@ pub struct Process<'a> {
     ip: IpAddr,
     dns: SocketAddr,
     settings: &'a Settings,
-    socket: Arc<Socket>,
+    socket: Arc<dyn Datagram>,
     rx: Receiver<ChannelData>,
     alive: Arc<AtomicBool>,
     timeout: Arc<AtomicU8>,
@@ -60,20 +61,21 @@ pub struct Process<'a> {
     sleep: Arc<AtomicBool>,
     data: Arc<RwLock<ProcessData>>,
     idle_wait: IdleWait,
+    ctx: Context,
     receive_channel: Option<Receiver<Vec<u8>>>,
     send_channel: Option<Sender<(Vec<u8>, bool)>>,
     send_ts: Arc<AtomicI64>,
     cancel_resend: Arc<AtomicBool>,
-    receiver_handle: Option<Arc<JoinHandle<()>>>,
-    resender_handle: Option<Arc<JoinHandle<()>>>,
-    sender_handle: Option<Arc<JoinHandle<()>>>,
-    heartbeat_handle: Option<Arc<JoinHandle<()>>>,
+    receiver_handle: Option<JoinHandle<()>>,
+    resender_handle: Option<JoinHandle<()>>,
+    sender_handle: Option<JoinHandle<()>>,
+    heartbeat_handle: Option<JoinHandle<()>>,
 }
 
 impl<'a> Process<'a> {
     pub fn new(
         settings: &'a Settings,
-        socket: Arc<Socket>,
+        socket: Arc<dyn Datagram>,
         rx: Receiver<ChannelData>,
         mac: MacAddr,
         ip: IpAddr,
@@ -87,6 +89,7 @@ impl<'a> Process<'a> {
             sleep: Arc::new(AtomicBool::new(false)),
             data: Arc::new(RwLock::new(ProcessData::default())),
             idle_wait: IdleWait::new(),
+            ctx: Context::detached(),
             receive_channel: None,
             send_channel: None,
             send_ts: Arc::new(AtomicI64::new(0)),
@@ -104,6 +107,10 @@ impl<'a> Process<'a> {
         }
     }
 
+    pub(crate) fn set_context(&mut self, ctx: Context) {
+        self.ctx = ctx;
+    }
+
     fn start_receive_thread(&mut self) {
         if let Some(handle) = &self.receiver_handle {
             handle.thread().unpark();
@@ -111,69 +118,79 @@ impl<'a> Process<'a> {
         }
         let (tx, rx) = unbounded::<Vec<u8>>();
         self.receive_channel = Some(rx);
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
         let count = self.settings.retry.count;
         let interval = self.settings.retry.interval;
         let socket = self.socket.clone();
-        self.receiver_handle = Some(Arc::new(
-            thread::Builder::new()
-                .name("UDP-Receiver".to_owned())
-                .spawn(move || {
-                    let duration = Duration::from_millis(interval as u64);
-                    let mut cnt = 0;
-                    let mut consecutive_errors = 0;
-                    loop {
-                        if quit.load(Ordering::Relaxed) {
-                            debug!("UDP-Receiver thread quit!");
-                            return;
+        self.receiver_handle = Some(
+            match self.ctx.spawn("UDP-Receiver", move || {
+                let duration = Duration::from_millis(interval as u64);
+                let mut cnt = 0;
+                let mut consecutive_errors = 0;
+                loop {
+                    if ctx.cancelled() || quit.load(Ordering::Relaxed) {
+                        debug!("UDP-Receiver thread quit!");
+                        return;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        thread::park();
+                        continue;
+                    }
+                    // 检查 Socket 有效性
+                    if consecutive_errors > 5 && !socket.is_valid() {
+                        error!("UDP Socket appears invalid, signaling quit.");
+                        set_and_wake(&quit, &wake);
+                        return;
+                    }
+                    match socket.receive(&quit, &ctx) {
+                        Ok(v) => {
+                            cnt = 0;
+                            consecutive_errors = 0;
+                            if tx.send(v).is_err() {
+                                error!("Unexpected! Receive channel is disconnected!");
+                                set_and_wake(&quit, &wake);
+                            }
                         }
-                        if stop.load(Ordering::Relaxed) {
-                            thread::park();
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            // Read timeout just means 30s of silence, not an
+                            // error. Keep waiting without counting it.
+                            debug!("Receive timeout (idle), keep waiting.");
                             continue;
                         }
-                        // 检查 Socket 有效性
-                        if consecutive_errors > 5 && !socket.is_valid() {
-                            error!("UDP Socket appears invalid, signaling quit.");
-                            set_and_wake(&quit, &wake);
-                            return;
-                        }
-                        match socket.receive() {
-                            Ok(v) => {
-                                cnt = 0;
-                                consecutive_errors = 0;
-                                if tx.send(v).is_err() {
-                                    error!("Unexpected! Receive channel is disconnected!");
-                                    set_and_wake(&quit, &wake);
-                                }
+                        Err(e) => {
+                            if ctx.cancelled() || quit.load(Ordering::Acquire) {
+                                return;
                             }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                                ) =>
-                            {
-                                // Read timeout just means 30s of silence, not an
-                                // error. Keep waiting without counting it.
-                                debug!("Receive timeout (idle), keep waiting.");
-                                continue;
-                            }
-                            Err(e) => {
-                                error!("Receive error: {e}");
-                                cnt += 1;
-                                consecutive_errors += 1;
-                                if cnt > count {
-                                    set_and_wake(&quit, &wake);
-                                } else {
-                                    thread::sleep(duration);
+                            ctx.event(SessionStatus::Recovering);
+                            error!("Receive error: {e}");
+                            cnt += 1;
+                            consecutive_errors += 1;
+                            if cnt > count {
+                                set_and_wake(&quit, &wake);
+                            } else {
+                                if ctx.wait_worker(&quit, duration) {
+                                    return;
                                 }
                             }
                         }
                     }
-                })
-                .expect("Can't create UDP-Receiver thread."),
-        ));
+                }
+            }) {
+                Ok(h) => h,
+                Err(_) => {
+                    self.ctx.fail();
+                    return;
+                }
+            },
+        );
     }
 
     fn start_send_thread(&mut self) {
@@ -186,63 +203,66 @@ impl<'a> Process<'a> {
         }
         let (tx, rx) = unbounded::<(Vec<u8>, bool)>();
         self.send_channel = Some(tx.clone());
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
         let interval = self.settings.retry.interval;
         let send_ts = self.send_ts.clone();
         let cancel_resend = self.cancel_resend.clone();
-        let resender_handle = Arc::new(
-            thread::Builder::new()
-                .name("UDP-ReSender".to_owned())
-                .spawn(move || {
-                    loop {
-                        if quit.load(Ordering::Relaxed) {
-                            debug!("UDP-Resender thread quit!");
-                            return;
-                        }
-                        if stop.load(Ordering::Relaxed) {
-                            thread::park();
-                            continue;
-                        }
-                        while cancel_resend.load(Ordering::Acquire) {
-                            if quit.load(Ordering::Acquire) {
-                                return;
-                            }
-                            thread::park();
-                        }
-                        if quit.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        let wait_ts = send_ts.load(Ordering::Acquire)
-                            - Local::now().timestamp_millis()
-                            + (interval as i64);
-                        if wait_ts > 0 {
-                            thread::sleep(Duration::from_millis(wait_ts as u64));
-                        } else if wait_ts > -interval as i64 {
-                            debug!("Resending...");
-                            cancel_resend.store(true, Ordering::Release);
-                            if tx.send((Vec::new(), true)).is_err() {
-                                error!("Unexpected! Send channel is disconnected!");
-                                set_and_wake(&quit, &wake);
-                            }
-                        } else {
-                            // wait_ts <= -interval: system slept or clock jumped,
-                            // reset the base timestamp and resend immediately
-                            // instead of busy-spinning.
-                            debug!("Clock jump detected, resending immediately...");
-                            send_ts.store(Local::now().timestamp_millis(), Ordering::Release);
-                            cancel_resend.store(true, Ordering::Release);
-                            if tx.send((Vec::new(), true)).is_err() {
-                                error!("Unexpected! Send channel is disconnected!");
-                                set_and_wake(&quit, &wake);
-                            }
-                        }
+        let resender_handle = match self.ctx.spawn("UDP-ReSender", move || {
+            loop {
+                if ctx.cancelled() || quit.load(Ordering::Relaxed) {
+                    debug!("UDP-Resender thread quit!");
+                    return;
+                }
+                if stop.load(Ordering::Relaxed) {
+                    thread::park();
+                    continue;
+                }
+                while cancel_resend.load(Ordering::Acquire) {
+                    if ctx.cancelled() || quit.load(Ordering::Acquire) {
+                        return;
                     }
-                })
-                .expect("Can't create UDP-ReSender thread."),
-        );
-        self.resender_handle = Some(resender_handle.clone());
+                    thread::park();
+                }
+                if ctx.cancelled() || quit.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                    continue;
+                }
+                let wait_ts = send_ts.load(Ordering::Acquire) - Local::now().timestamp_millis()
+                    + (interval as i64);
+                if wait_ts > 0 {
+                    thread::park_timeout(Duration::from_millis(wait_ts as u64));
+                } else if wait_ts > -interval as i64 {
+                    debug!("Resending...");
+                    cancel_resend.store(true, Ordering::Release);
+                    if tx.send((Vec::new(), true)).is_err() {
+                        error!("Unexpected! Send channel is disconnected!");
+                        set_and_wake(&quit, &wake);
+                    }
+                } else {
+                    // wait_ts <= -interval: system slept or clock jumped,
+                    // reset the base timestamp and resend immediately
+                    // instead of busy-spinning.
+                    debug!("Clock jump detected, resending immediately...");
+                    send_ts.store(Local::now().timestamp_millis(), Ordering::Release);
+                    cancel_resend.store(true, Ordering::Release);
+                    if tx.send((Vec::new(), true)).is_err() {
+                        error!("Unexpected! Send channel is disconnected!");
+                        set_and_wake(&quit, &wake);
+                    }
+                }
+            }
+        }) {
+            Ok(h) => h,
+            Err(_) => {
+                self.ctx.fail();
+                return;
+            }
+        };
+        let resend_thread = resender_handle.thread().clone();
+        self.resender_handle = Some(resender_handle);
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
@@ -251,72 +271,83 @@ impl<'a> Process<'a> {
         let interval = self.settings.retry.interval;
         let send_ts = self.send_ts.clone();
         let cancel_resend = self.cancel_resend.clone();
-        self.sender_handle = Some(Arc::new(
-            thread::Builder::new()
-                .name("UDP-Sender".to_owned())
-                .spawn(move || {
-                    let duration = Duration::from_millis(interval as u64);
-                    let mut data = Vec::new();
-                    let mut resend = false;
-                    loop {
-                        if quit.load(Ordering::Relaxed) {
-                            debug!("UDP-Sender thread quit!");
-                            return;
+        self.sender_handle = Some(
+            match self.ctx.spawn("UDP-Sender", move || {
+                let duration = Duration::from_millis(interval as u64);
+                let mut data = Vec::new();
+                let mut resend = false;
+                loop {
+                    if ctx.cancelled() || quit.load(Ordering::Relaxed) {
+                        debug!("UDP-Sender thread quit!");
+                        return;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        thread::park();
+                        continue;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok((v, b)) => {
+                            debug!("Sender received.");
+                            if !v.is_empty() {
+                                data = v;
+                                resend = b;
+                            }
                         }
-                        if stop.load(Ordering::Relaxed) {
-                            thread::park();
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            if ctx.cancelled() || quit.load(Ordering::Acquire) {
+                                return;
+                            }
+                            set_and_wake(&quit, &wake);
+                            error!("Unexpected! Send channel is disconnected!");
                             continue;
                         }
-                        match rx.recv_timeout(Duration::from_millis(200)) {
-                            Ok((v, b)) => {
-                                debug!("Sender received.");
-                                if !v.is_empty() {
-                                    data = v;
-                                    resend = b;
-                                }
-                            }
-                            Err(RecvTimeoutError::Timeout) => continue,
-                            Err(RecvTimeoutError::Disconnected) => {
-                                if quit.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                set_and_wake(&quit, &wake);
-                                error!("Unexpected! Send channel is disconnected!");
-                                continue;
-                            }
+                    }
+                    let mut cnt = 0;
+                    loop {
+                        if ctx.cancelled()
+                            || quit.load(Ordering::Relaxed)
+                            || stop.load(Ordering::Relaxed)
+                        {
+                            break;
                         }
-                        let mut cnt = 0;
-                        loop {
-                            if quit.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+
+                        match socket.send(data.clone(), &quit, &ctx) {
+                            Ok(_) => {
+                                send_ts.store(Local::now().timestamp_millis(), Ordering::Release);
+                                cancel_resend.store(!resend, Ordering::Release);
+                                if resend {
+                                    resend_thread.unpark();
+                                }
                                 break;
                             }
-                            debug!("Sender is sending packet: {}", hex::encode(&data[..]));
-                            match socket.send(data.clone()) {
-                                Ok(_) => {
-                                    send_ts
-                                        .store(Local::now().timestamp_millis(), Ordering::Release);
-                                    cancel_resend.store(!resend, Ordering::Release);
-                                    if resend {
-                                        resender_handle.thread().unpark();
-                                    }
-                                    break;
+                            Err(e) => {
+                                if ctx.cancelled() || quit.load(Ordering::Acquire) {
+                                    return;
                                 }
-                                Err(e) => {
-                                    error!("Send error: {e}");
-                                    cnt += 1;
-                                    if cnt > count {
-                                        set_and_wake(&quit, &wake);
-                                    } else {
-                                        thread::sleep(duration);
+                                ctx.event(SessionStatus::Recovering);
+                                error!("Send error: {e}");
+                                cnt += 1;
+                                if cnt > count {
+                                    set_and_wake(&quit, &wake);
+                                } else {
+                                    if ctx.wait_worker(&quit, duration) {
+                                        return;
                                     }
                                 }
                             }
                         }
-                        debug!("Sender sent packet.");
                     }
-                })
-                .expect("Can't create UDP-Sender thread."),
-        ));
+                    debug!("Sender sent packet.");
+                }
+            }) {
+                Ok(h) => h,
+                Err(_) => {
+                    self.ctx.fail();
+                    return;
+                }
+            },
+        );
     }
 
     fn receive(&self) -> Option<Vec<u8>> {
@@ -398,10 +429,13 @@ impl<'a> Process<'a> {
         self.stop.store(false, Ordering::Release);
         self.start_receive_thread();
         self.start_send_thread();
+        if self.ctx.cancelled() {
+            return State::Quit;
+        }
         self.login_start();
-        while !self.stop.load(Ordering::Acquire) {
+        while !self.ctx.cancelled() && !self.stop.load(Ordering::Acquire) {
             self.poll_eap();
-            if self.quit.load(Ordering::Acquire) {
+            if self.ctx.cancelled() || self.quit.load(Ordering::Acquire) {
                 debug!("UDP-Process thread quit!");
                 return State::Quit;
             }
@@ -441,16 +475,16 @@ impl<'a> Process<'a> {
                     continue;
                 }
             };
-            debug!("Receive packet: {}", hex::encode(&raw[..]));
+
             match HeaderType::from_vec(&raw[..]) {
                 HeaderType::Invalid => continue,
-                HeaderType::Unknown => error!("Unknown packet: {}", hex::encode(&raw[..])),
-                HeaderType::UnknownMisc => error!("Unknown Misc packet: {}", hex::encode(&raw[..])),
+                HeaderType::Unknown => error!("Unknown packet"),
+                HeaderType::UnknownMisc => error!("Unknown Misc packet"),
                 HeaderType::UnknownMessage => {
-                    error!("Unknown Message packet: {}", hex::encode(&raw[..]))
+                    error!("Unknown Message packet")
                 }
                 HeaderType::MiscAlive => {
-                    error!("Unexpected packet MiscAlive: {}", hex::encode(&raw[..]))
+                    error!("Unexpected packet MiscAlive")
                 }
                 HeaderType::MiscResponseAlive => {
                     self.cancel_resend();
@@ -467,7 +501,7 @@ impl<'a> Process<'a> {
                     self.send_misc_info();
                 }
                 HeaderType::MiscInfo => {
-                    error!("Unexpected packet MiscInfo: {}", hex::encode(&raw[..]))
+                    error!("Unexpected packet MiscInfo")
                 }
                 HeaderType::MiscResponseInfo => {
                     self.cancel_resend();
@@ -493,13 +527,10 @@ impl<'a> Process<'a> {
                         4 => {
                             info!("Receive MiscHeartbeat4.");
                             self.timeout.store(0, Ordering::Release);
+                            self.ctx.event(SessionStatus::Healthy);
                             info!("Heartbeat done.");
                         }
-                        x => error!(
-                            "Unexpected packet MiscHeartbeat Type{}: {}",
-                            x,
-                            hex::encode(&raw[..])
-                        ),
+                        x => error!("Unexpected packet MiscHeartbeat Type{}", x),
                     }
                 }
                 HeaderType::MiscResponseHeartbeatAlive => {
@@ -508,12 +539,11 @@ impl<'a> Process<'a> {
                     self.send_misc_heartbeat_1();
                 }
                 HeaderType::MessageServerInformation => {
-                    let (s, _) = encoding_rs::GB18030.decode_without_bom_handling(&raw[4..]);
-                    info!("Server Information: {s}");
+                    info!("Server information received");
                 }
             }
         }
-        if self.quit.load(Ordering::Acquire) {
+        if self.ctx.cancelled() || self.quit.load(Ordering::Acquire) {
             State::Quit
         } else if self.sleep.load(Ordering::Relaxed) {
             State::Sleep
@@ -539,7 +569,10 @@ impl<'a> Process<'a> {
         let started = Instant::now();
         loop {
             self.poll_eap();
-            if self.quit.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+            if self.ctx.cancelled()
+                || self.quit.load(Ordering::Acquire)
+                || self.stop.load(Ordering::Acquire)
+            {
                 return;
             }
             if !self
@@ -552,6 +585,7 @@ impl<'a> Process<'a> {
                 break;
             }
             if started.elapsed() >= Duration::from_secs(90) {
+                self.ctx.event(SessionStatus::Recovering);
                 error!("Timed out waiting SUCCESS from EAP, restarting UDP process.");
                 self.quit.store(true, Ordering::Release);
                 return;
@@ -587,6 +621,7 @@ impl<'a> Process<'a> {
             handle.thread().unpark();
             return;
         }
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
@@ -594,10 +629,10 @@ impl<'a> Process<'a> {
         let timeout = self.timeout.clone();
         let udp_timeout = self.settings.heartbeat.udp_timeout;
         let count = min(self.settings.retry.count, u8::MAX as i32) as u8;
-        self.heartbeat_handle = Some(Arc::new(thread::Builder::new().name("UDP-Heartbeat".to_owned()).spawn(move || {
+        self.heartbeat_handle = Some(match self.ctx.spawn("UDP-Heartbeat", move || {
             let duration = std::time::Duration::from_secs(udp_timeout as u64);
             loop {
-                if quit.load(Ordering::Relaxed) {
+                if ctx.cancelled() || quit.load(Ordering::Relaxed) {
                     debug!("UDP-Heartbeat thread quit!");
                     return;
                 }
@@ -606,16 +641,17 @@ impl<'a> Process<'a> {
                     continue;
                 }
                 set_and_wake(&alive, &wake);
-                thread::sleep(duration);
+                if ctx.wait_worker(&quit, duration) { return; }
+                if ctx.cancelled() || quit.load(Ordering::Acquire) { return; }
                 let cnt = timeout.load(Ordering::Relaxed);
                 if cnt > count {
                     error!("Heartbeat timeout. No Misc Heartbeat packet received for {}s. Restarting UDP process.", udp_timeout * cnt as i32);
                     set_and_wake(&quit, &wake);
                     return;
                 }
-                timeout.store(cnt + 1, Ordering::Release);
+                timeout.store(cnt.saturating_add(1), Ordering::Release);
             }
-        }).expect("Can't create UDP-Heartbeat thread.")));
+        }) { Ok(h) => h, Err(_) => { self.ctx.fail(); return; } });
     }
 
     fn send_misc_alive(&mut self) {
@@ -675,7 +711,7 @@ impl<'a> Process<'a> {
         let data = &mut BytesMut::with_capacity(40);
         match write_with_retry(&self.data, 10) {
             Some(mut dt) => {
-                dt.counter += 1;
+                dt.counter = dt.counter.wrapping_add(1);
                 dt.rnd = random_vec(2);
                 MiscHeartbeat1 {
                     counter: dt.counter,
@@ -697,7 +733,7 @@ impl<'a> Process<'a> {
         let data = &mut BytesMut::with_capacity(40);
         match write_with_retry(&self.data, 10) {
             Some(mut dt) => {
-                dt.counter += 1;
+                dt.counter = dt.counter.wrapping_add(1);
                 MiscHeartbeat3 {
                     counter: dt.counter,
                     rnd: dt.rnd.clone(),
@@ -743,6 +779,7 @@ impl Drop for Process<'_> {
         // Also runs during unwinding. Wake parked workers so retired sockets
         // and channels can be released; receive/retry waits already have limits.
         self.quit.store(true, Ordering::Release);
+        self.ctx.wake_workers();
         self.stop.store(true, Ordering::Release);
         for handle in [
             &self.receiver_handle,
@@ -755,6 +792,20 @@ impl Drop for Process<'_> {
         {
             handle.thread().unpark();
         }
+        self.send_channel.take();
+        for handle in [
+            &mut self.receiver_handle,
+            &mut self.resender_handle,
+            &mut self.sender_handle,
+            &mut self.heartbeat_handle,
+        ]
+        .into_iter()
+        .filter_map(Option::take)
+        {
+            if handle.join().is_err() {
+                self.ctx.fail();
+            }
+        }
     }
 }
 
@@ -762,6 +813,7 @@ impl Drop for Process<'_> {
 mod reconnect_tests {
     use super::*;
     use crate::eap_relay::EapRelay;
+    use crate::socket::Socket;
     use std::net::UdpSocket;
 
     fn fixture(
@@ -770,7 +822,7 @@ mod reconnect_tests {
     ) -> (Process<'_>, Receiver<(Vec<u8>, bool)>) {
         // Bind loopback only, without starting packet workers or contacting any
         // server. Capture the outgoing handshake intent in an in-memory queue.
-        let socket = Socket::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let socket = Socket::new(UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
         let mut p = Process::new(
             settings,
             Arc::new(socket),
@@ -788,6 +840,19 @@ mod reconnect_tests {
         ChannelData {
             state: State::Success,
             data: vec![byte; 16],
+        }
+    }
+
+    #[test]
+    fn heartbeat_counter_wraps_on_long_lived_sessions() {
+        let settings = Settings::default();
+        let (mut udp, outgoing) = fixture(&settings, EapRelay::default().subscribe());
+        udp.data.write().unwrap().flux = vec![0; 4];
+        for round in 0..=128u16 {
+            udp.send_misc_heartbeat_1();
+            udp.send_misc_heartbeat_3();
+            assert_eq!(outgoing.try_recv().unwrap().0[1], (round * 2 + 1) as u8);
+            assert_eq!(outgoing.try_recv().unwrap().0[1], (round * 2 + 2) as u8);
         }
     }
 
@@ -848,12 +913,16 @@ mod reconnect_tests {
         let (send, outgoing) = crossbeam_channel::bounded(0);
         udp.send_channel = Some(send);
         let (finish_worker, worker_wait) = unbounded::<()>();
-        let worker = Arc::new(thread::spawn(move || {
-            let _ = worker_wait.recv();
-        }));
-        udp.receiver_handle = Some(worker.clone());
-        udp.resender_handle = Some(worker.clone());
-        udp.sender_handle = Some(worker);
+        for slot in [
+            &mut udp.receiver_handle,
+            &mut udp.resender_handle,
+            &mut udp.sender_handle,
+        ] {
+            let wait = worker_wait.clone();
+            *slot = Some(thread::spawn(move || {
+                let _ = wait.recv();
+            }));
+        }
         control.send(success(1)).unwrap();
         let alive = udp.alive.clone();
         let wake = udp.idle_wait.notifier();
@@ -918,17 +987,12 @@ mod reconnect_tests {
         let (_tx, rx) = unbounded();
         let (mut udp, _) = fixture(&settings, rx);
         udp.start_send_thread();
-        let sender = udp.sender_handle.as_ref().unwrap().clone();
-        let resender = udp.resender_handle.as_ref().unwrap().clone();
+        let started = Instant::now();
         // Exercise workers after they have had a chance to enter idle waits,
         // not only the easier case where quit is set before either starts.
         thread::sleep(Duration::from_millis(30));
         drop(udp);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !(sender.is_finished() && resender.is_finished()) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(sender.is_finished() && resender.is_finished());
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }
 

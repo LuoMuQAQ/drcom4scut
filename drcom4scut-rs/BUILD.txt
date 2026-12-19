@@ -1,9 +1,9 @@
-Windows GUI 0.3.12 (native Win32 / GDI / GDI+)
+Windows GUI 0.4.0 (local, unpublished) (native Win32 / GDI / GDI+)
 
 The visible client is a self-drawn Win32 window. It uses system fonts and has no
 GPUI, WebView2, Direct3D, embedded font payload, or continuous render loop.
-The hidden controller owns settings, tray, authentication health and the core
-process; the main window and all painting resources are created on demand and
+The hidden controller owns settings, tray, authentication health and the in-process
+authentication session; the main window and all painting resources are created on demand and
 destroyed when the window closes to the tray.
 
 Build and package with drcom4scut-rs/publish-setup.ps1.
@@ -27,9 +27,8 @@ for isolated output. Portable packaging writes SHA256SUMS-native-<version>.txt
 with paths relative to that directory (including setup/). Verify the complete
 payload and PE manifests without running any EXE:
   python scripts/verify-native-release.py <ReleaseDirectory> <PayloadDirectory>
-Three opt-in lib tests touch a real legacy Run value or start the authentication
-core. Run those ignored tests only in a disposable offline Windows VM; the
-Setup/uninstall offscreen snapshot tests do not perform installation.
+Do not run ignored tests indiscriminately: the legacy Run value and real device
+tests require a disposable environment. The offscreen snapshot tests only render.
 
 UI verification and reproducible measurements (release preview harness):
   cargo build --release --example ui_preview
@@ -44,15 +43,23 @@ For the two opt-in installer rendering tests, set an output directory first:
   cargo test --locked --target x86_64-pc-windows-gnu --bin drcom4scut-Setup --bin uninstall render_compact_ -- --ignored --test-threads=1
 See NATIVE_UI_REPORT.md and REVIEW_FIXES.md for results and limitations.
 
-Embedded core corresponding source:
-drcom4scut_0.3.1/vendor/drcom4scut-0.3.2
-Core build script: drcom4scut_0.3.1/build-core.ps1
-The core script defaults to drcom4scut-rs/resources/drcom4scut.exe; use -Destination only for an explicit alternative.
-The script downloads and verifies Npcap SDK 1.15, compiles core 0.3.2, and validates --version and SHA256.
-The verified binary is copied only after version/hash checks; historical .NET resources are preserved.
-Core SHA256: 21b56c6684ee6bcbf37e41479eaf999ff8d82afc5cc9adb1d5b57e3c2cc39b73
-Core version remains 0.3.2 to preserve accurate upstream provenance. GUI/release version is 0.3.12.
-See core PATCHES.md for the kernel cBPF/event-driven receive channel, hardware-filter fallback, wake handling, idle-wait and credential-handling patches and the GUI lifetime binding. The core exits after an EAPOL-Logoff when the GUI process handle or shutdown event is signaled.
+Linked authentication library source:
+ drcom4scut_0.3.1/vendor/drcom4scut-0.3.2
+ Core version remains 0.3.2; source commit ef20ae5c71744eb9e096f5e586713490ba01f4ee.
+ No SDK, Packet.lib, or independent core executable required. Packet.dll is loaded
+ at runtime from the system directory. GUI uses unwind release profile.
+ Standalone CLI: drcom4scut_0.3.1/build-core.ps1 builds in a new isolated output
+ with locked dependencies and reports its actual hash and version. Not used by GUI.
+ Historical 0.3.12 embedded core SHA256:
+ 21b56c6684ee6bcbf37e41479eaf999ff8d82afc5cc9adb1d5b57e3c2cc39b73
+ For historical reproduction use the original script and source at cdd5b98 in
+ a separate checkout; never copy its output into the current GUI.
+ Offline session example:
+   cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --features offline-tests --example session_smoke
+   session_smoke.exe --cycles 100 --out <new isolated directory>
+ Repeat fault scenarios in one process to check handle counts after cleanup:
+   session_smoke.exe --cycles 1 --rounds 4 --out <new isolated directory>
+ See SINGLE_PROCESS_REPORT.md for evidence and limitations.
 
 Release uploads: Setup, Portable ZIP, revision source ZIP, and SHA256SUMS.
 Release tag format: windows-v<version>.

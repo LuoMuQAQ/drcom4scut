@@ -1,7 +1,7 @@
 //! Compact 352 × 392 DIP Win32 client.
 //!
 //! A hidden top-level controller owns the single-instance endpoints, settings,
-//! tray, core process, health monitor and reconnect policy for the whole
+//! tray, authentication session, health monitor and reconnect policy for the whole
 //! lifetime of the process. The visible window and every GDI/GDI+ resource are
 //! created on demand by `window.rs` and destroyed when the user closes the
 //! window to the tray or exits. With no visible window the process owns no

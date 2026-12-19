@@ -4,14 +4,12 @@
 
 pub mod controller;
 pub mod health;
-pub mod logtail;
 pub mod model;
 pub mod paths;
 
 pub mod adapters;
-pub mod coreproc;
 pub mod install;
-pub mod logparse;
+pub mod legacy_core;
 pub mod platform;
 pub mod settings;
 

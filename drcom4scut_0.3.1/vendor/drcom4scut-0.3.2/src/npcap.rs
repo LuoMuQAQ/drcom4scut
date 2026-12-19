@@ -1,21 +1,24 @@
 //! Windows-only Npcap capture channel with kernel cBPF and event-driven reads.
 //!
-//! The production path keeps `pnet::datalink`'s public types but talks to the
-//! loaded `Packet.dll` directly: an outer-EAPOL/destination-MAC cBPF runs in
+//! The production path dynamically loads the system copy of `Packet.dll`.
+//! An outer-EAPOL/destination-MAC cBPF runs in
 //! the driver, the receive thread waits on the Npcap read event instead of
 //! issuing empty reads, and a wake event releases the thread on stop/quit.
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
+use crate::device::{CaptureChannel, DataLinkReceiver, DataLinkSender, NetworkInterface};
+use pnet_base::MacAddr;
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::io;
 use std::mem;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Arc;
 
 use log::{debug, warn};
-use pnet::datalink::{Channel, DataLinkReceiver, DataLinkSender, MacAddr, NetworkInterface};
 
 type LPADAPTER = *mut c_void;
 type LPPACKET = *mut c_void;
@@ -82,23 +85,220 @@ struct Packet {
     io_complete: u8,
 }
 
-type LoopbackFn = unsafe extern "C" fn(LPADAPTER, u32) -> u8;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverError {
+    Missing,
+    WrongArchitecture,
+    MissingExport,
+    LoadFailed,
+}
 
-#[link(name = "Packet")]
-unsafe extern "C" {
-    fn PacketOpenAdapter(adapter_name: *mut c_char) -> LPADAPTER;
-    fn PacketCloseAdapter(adapter: LPADAPTER);
-    fn PacketSetHwFilter(adapter: LPADAPTER, filter: u32) -> u8;
-    fn PacketSetBuff(adapter: LPADAPTER, size: c_int) -> u8;
-    fn PacketSetMinToCopy(adapter: LPADAPTER, size: c_int) -> u8;
-    fn PacketSetReadTimeout(adapter: LPADAPTER, timeout: c_int) -> u8;
-    fn PacketSetBpf(adapter: LPADAPTER, program: *const BpfProgram) -> u8;
-    fn PacketGetReadEvent(adapter: LPADAPTER) -> HANDLE;
-    fn PacketAllocatePacket() -> LPPACKET;
-    fn PacketInitPacket(packet: LPPACKET, buffer: PVOID, length: u32);
-    fn PacketFreePacket(packet: LPPACKET);
-    fn PacketReceivePacket(adapter: LPADAPTER, packet: LPPACKET, sync: u8) -> u8;
-    fn PacketSendPacket(adapter: LPADAPTER, packet: LPPACKET, sync: u8) -> u8;
+impl std::fmt::Display for DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "缺少系统 Packet.dll，请安装 Npcap",
+            Self::WrongArchitecture => "Packet.dll 不是 x64 版本",
+            Self::MissingExport => "Packet.dll 缺少必要的驱动接口",
+            Self::LoadFailed => "无法加载系统 Packet.dll",
+        })
+    }
+}
+impl std::error::Error for DriverError {}
+
+// Module is held by every adapter and packet allocation. Function pointers
+// are resolved only from an absolute system path and never outlive Library.
+struct Library(usize);
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::FreeLibrary(self.0 as _);
+        }
+    }
+}
+
+macro_rules! packet_api {
+    ($($name:ident($($ty:ty),*) $(-> $ret:ty)?;)* @optional $($opt:ident($($oty:ty),*) $(-> $oret:ty)?;)*) => {
+        struct PacketApi {
+            _library: Library,
+            $($name: unsafe extern "C" fn($($ty),*) $(-> $ret)?,)*
+            $($opt: Option<unsafe extern "C" fn($($oty),*) $(-> $oret)?>,)*
+        }
+        impl PacketApi {
+            fn load(path: &Path) -> Result<Self, DriverError> {
+                use windows_sys::Win32::System::LibraryLoader::*;
+                if !path.is_file() { return Err(DriverError::Missing); }
+                let bytes = std::fs::read(path).map_err(|_| DriverError::LoadFailed)?;
+                let pe = bytes.get(60..64).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or(DriverError::WrongArchitecture)?;
+                if bytes.get(..2) != Some(b"MZ") || bytes.get(pe..pe.saturating_add(6)) != Some(b"PE\0\0\x64\x86") { return Err(DriverError::WrongArchitecture); }
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                let raw = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+                if raw.is_null() { return Err(DriverError::LoadFailed); }
+                let library = Library(raw as usize);
+                unsafe {
+                    Ok(Self {
+                        $($name: mem::transmute::<_, unsafe extern "C" fn($($ty),*) $(-> $ret)?>(GetProcAddress(raw, concat!(stringify!($name), "\0").as_ptr()).ok_or(DriverError::MissingExport)?),)*
+                        $($opt: GetProcAddress(raw, concat!(stringify!($opt), "\0").as_ptr()).map(|p| mem::transmute::<_, unsafe extern "C" fn($($oty),*) $(-> $oret)?>(p)),)*
+                        _library: library,
+                    })
+                }
+            }
+        }
+    }
+}
+packet_api! {
+    PacketOpenAdapter(*mut c_char) -> LPADAPTER;
+    PacketCloseAdapter(LPADAPTER);
+    PacketGetAdapterNames(*mut c_char, *mut u32) -> u8;
+    PacketSetHwFilter(LPADAPTER, u32) -> u8;
+    PacketSetBuff(LPADAPTER, c_int) -> u8;
+    PacketSetReadTimeout(LPADAPTER, c_int) -> u8;
+    PacketAllocatePacket() -> LPPACKET;
+    PacketInitPacket(LPPACKET, PVOID, u32);
+    PacketFreePacket(LPPACKET);
+    PacketReceivePacket(LPADAPTER, LPPACKET, u8) -> u8;
+    PacketSendPacket(LPADAPTER, LPPACKET, u8) -> u8;
+    @optional
+    PacketSetMinToCopy(LPADAPTER, c_int) -> u8;
+    PacketSetBpf(LPADAPTER, *const BpfProgram) -> u8;
+    PacketGetReadEvent(LPADAPTER) -> HANDLE;
+    PacketSetLoopbackBehavior(LPADAPTER, u32) -> u8;
+}
+
+pub fn system_dir() -> Result<PathBuf, DriverError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return Err(DriverError::LoadFailed);
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer[..length],
+    )))
+}
+
+fn packet_paths() -> Result<[PathBuf; 2], DriverError> {
+    let system = system_dir()?;
+    Ok([
+        system.join("Npcap").join("Packet.dll"),
+        system.join("Packet.dll"),
+    ])
+}
+
+fn load_api() -> Result<Arc<PacketApi>, DriverError> {
+    let mut error = DriverError::Missing;
+    for path in packet_paths()? {
+        match PacketApi::load(&path) {
+            Ok(api) => return Ok(Arc::new(api)),
+            Err(e) if e != DriverError::Missing => error = e,
+            Err(_) => {}
+        }
+    }
+    Err(error)
+}
+
+pub fn driver_status() -> Result<(), DriverError> {
+    load_api().map(|_| ())
+}
+
+pub fn probe_packet_path(path: &Path) -> Result<(), DriverError> {
+    // Load only the trusted spelling, even if the caller used mixed separators.
+    let requested = path.to_string_lossy().replace('/', "\\");
+    let trusted = packet_paths()?
+        .into_iter()
+        .find(|p| p.to_string_lossy().eq_ignore_ascii_case(&requested))
+        .ok_or(DriverError::LoadFailed)?;
+    PacketApi::load(&trusted).map(|_| ())
+}
+
+pub fn interfaces() -> Vec<NetworkInterface> {
+    use ipnetwork::IpNetwork;
+    use std::net::{IpAddr, Ipv4Addr};
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
+    use windows_sys::Win32::Networking::WinSock::*;
+    let Ok(api) = load_api() else {
+        return Vec::new();
+    };
+    let mut names = vec![0u8; 4096];
+    let mut len = names.len() as u32;
+    unsafe {
+        if (api.PacketGetAdapterNames)(names.as_mut_ptr().cast(), &mut len) == 0 {
+            if len == 0 || len > 1024 * 1024 {
+                return Vec::new();
+            }
+            names.resize(len as usize, 0);
+            if (api.PacketGetAdapterNames)(names.as_mut_ptr().cast(), &mut len) == 0 {
+                return Vec::new();
+            }
+        }
+    }
+    let names: Vec<_> = names
+        .split(|b| *b == 0)
+        .take_while(|s| !s.is_empty())
+        .map(String::from_utf8_lossy)
+        .collect();
+    let mut size = 15000u32;
+    for _ in 0..3 {
+        let mut buffer = vec![0u64; size.div_ceil(8) as usize];
+        let mut node = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // Windows owns the linked list only within this aligned buffer.
+        // Match the previous pnet Windows enumeration (GetAdaptersInfo,
+        // which returns IPv4 addresses/prefixes) and its automatic selection.
+        let code = unsafe { GetAdaptersAddresses(AF_INET as u32, 0, ptr::null(), node, &mut size) };
+        if code == 111 {
+            continue;
+        }
+        if code != 0 {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        unsafe {
+            while let Some(raw) = node.as_ref() {
+                node = raw.Next;
+                if raw.PhysicalAddressLength != 6 || raw.AdapterName.is_null() {
+                    continue;
+                }
+                let id = std::ffi::CStr::from_ptr(raw.AdapterName.cast()).to_string_lossy();
+                let Some(name) = names.iter().find(|name| {
+                    name.to_ascii_lowercase()
+                        .ends_with(&id.to_ascii_lowercase())
+                }) else {
+                    continue;
+                };
+                let [a, b, c, d, e, f, ..] = raw.PhysicalAddress;
+                let mut ips = Vec::new();
+                let mut addr = raw.FirstUnicastAddress;
+                while let Some(entry) = addr.as_ref() {
+                    addr = entry.Next;
+                    let sa = entry.Address.lpSockaddr;
+                    if sa.is_null() {
+                        continue;
+                    }
+                    let ip = match (*sa).sa_family {
+                        AF_INET => IpAddr::V4(Ipv4Addr::from(
+                            (*sa.cast::<SOCKADDR_IN>())
+                                .sin_addr
+                                .S_un
+                                .S_addr
+                                .to_ne_bytes(),
+                        )),
+                        _ => continue,
+                    };
+                    if let Ok(net) = IpNetwork::new(ip, entry.OnLinkPrefixLength) {
+                        ips.push(net);
+                    }
+                }
+                result.push(NetworkInterface {
+                    name: name.to_string(),
+                    index: raw.Anonymous1.Anonymous.IfIndex,
+                    mac: Some(MacAddr(a, b, c, d, e, f)),
+                    ips,
+                });
+            }
+        }
+        return result;
+    }
+    Vec::new()
 }
 
 #[link(name = "kernel32")]
@@ -113,8 +313,6 @@ unsafe extern "system" {
     fn ResetEvent(handle: HANDLE) -> i32;
     fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32, ms: u32) -> u32;
     fn CloseHandle(handle: HANDLE) -> i32;
-    fn GetModuleHandleA(name: *const u8) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
 }
 
 struct Handle(HANDLE);
@@ -301,47 +499,31 @@ fn decode_records(buffer: &[u8], received: usize) -> Vec<(usize, usize)> {
     frames
 }
 
-fn loopback_function() -> Option<LoopbackFn> {
-    static FUNCTION: OnceLock<Option<LoopbackFn>> = OnceLock::new();
-    *FUNCTION.get_or_init(|| unsafe {
-        let module = GetModuleHandleA(b"Packet.dll\0".as_ptr());
-        if module.is_null() {
-            return None;
+fn disable_loopback(api: &PacketApi, adapter: LPADAPTER) {
+    if let Some(function) = api.PacketSetLoopbackBehavior {
+        unsafe {
+            function(adapter, NPF_DISABLE_LOOPBACK);
         }
-        let address = GetProcAddress(module, b"PacketSetLoopbackBehavior\0".as_ptr());
-        if address.is_null() {
-            None
-        } else {
-            Some(mem::transmute::<*mut c_void, LoopbackFn>(address))
-        }
-    })
-}
-
-fn disable_loopback(adapter: LPADAPTER) {
-    match loopback_function() {
-        Some(function) => unsafe {
-            if function(adapter, NPF_DISABLE_LOOPBACK) == 0 {
-                debug!("PacketSetLoopbackBehavior failed; keeping the driver default");
-            }
-        },
-        None => debug!("PacketSetLoopbackBehavior is unavailable; keeping the driver default"),
     }
 }
 
-fn install_bpf(adapter: LPADAPTER, mac: [u8; 6]) -> io::Result<()> {
+fn install_bpf(api: &PacketApi, adapter: LPADAPTER, mac: [u8; 6]) -> io::Result<()> {
     let program = eapol_for_mac_bpf(mac);
     let block = BpfProgram {
         bf_len: program.len() as u32,
         bf_insns: program.as_ptr(),
     };
-    if unsafe { PacketSetBpf(adapter, &block) } == 0 {
+    if !api
+        .PacketSetBpf
+        .is_some_and(|f| unsafe { f(adapter, &block) != 0 })
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-fn set_read_timeout(adapter: LPADAPTER, timeout: c_int) -> io::Result<()> {
-    if unsafe { PacketSetReadTimeout(adapter, timeout) } == 0 {
+fn set_read_timeout(api: &PacketApi, adapter: LPADAPTER, timeout: c_int) -> io::Result<()> {
+    if unsafe { (api.PacketSetReadTimeout)(adapter, timeout) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -350,33 +532,36 @@ fn set_read_timeout(adapter: LPADAPTER, timeout: c_int) -> io::Result<()> {
 
 struct Adapter {
     raw: LPADAPTER,
+    api: Arc<PacketApi>,
 }
 
 impl Drop for Adapter {
     fn drop(&mut self) {
         unsafe {
-            PacketCloseAdapter(self.raw);
+            (self.api.PacketCloseAdapter)(self.raw);
         }
     }
 }
 
+// Packet.dll supports concurrent send/receive on an adapter; its handle is
+// immutable after open and closed only after both owners release their Arc.
 unsafe impl Send for Adapter {}
 unsafe impl Sync for Adapter {}
 
 struct PacketHandle {
     raw: LPPACKET,
+    api: Arc<PacketApi>,
 }
 
 impl Drop for PacketHandle {
     fn drop(&mut self) {
         unsafe {
-            PacketFreePacket(self.raw);
+            (self.api.PacketFreePacket)(self.raw);
         }
     }
 }
 
 unsafe impl Send for PacketHandle {}
-unsafe impl Sync for PacketHandle {}
 
 struct Sender {
     adapter: Arc<Adapter>,
@@ -401,13 +586,15 @@ impl DataLinkSender for Sender {
         for packet in self.buffer[..total].chunks_mut(packet_size) {
             func(packet);
             unsafe {
-                PacketInitPacket(
+                (self.packet.api.PacketInitPacket)(
                     self.packet.raw,
                     packet.as_mut_ptr() as PVOID,
                     packet_size as u32,
                 );
             }
-            if unsafe { PacketSendPacket(self.adapter.raw, self.packet.raw, 0) } == 0 {
+            if unsafe { (self.adapter.api.PacketSendPacket)(self.adapter.raw, self.packet.raw, 0) }
+                == 0
+            {
                 return Some(Err(io::Error::last_os_error()));
             }
         }
@@ -421,9 +608,6 @@ impl DataLinkSender for Sender {
     }
 }
 
-unsafe impl Send for Sender {}
-unsafe impl Sync for Sender {}
-
 struct WakeHandle {
     event: Handle,
 }
@@ -436,21 +620,6 @@ impl WakeHandle {
     }
     fn wake(&self) {
         self.event.set();
-    }
-}
-
-static WAKE_HANDLES: Mutex<Vec<Weak<WakeHandle>>> = Mutex::new(Vec::new());
-
-/// Wake the receive thread if it is waiting on the driver read event.
-pub fn wake_receivers() {
-    let handles = WAKE_HANDLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(Weak::upgrade)
-        .collect::<Vec<_>>();
-    for handle in handles {
-        handle.wake();
     }
 }
 
@@ -474,25 +643,28 @@ impl Receiver {
         let Some(read_event) = self.read_event else {
             return Ok(true);
         };
-        let handles = [read_event, self.wake.event.raw()];
-        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, EVENT_WAIT_MS) } {
-            WAIT_OBJECT_0 => Ok(true),
-            value if value == WAIT_OBJECT_0 + 1 => {
+        let handles = [self.wake.event.raw(), read_event];
+        match wait_action(unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, EVENT_WAIT_MS) })
+        {
+            ReadAction::Receive => Ok(true),
+            ReadAction::Interrupt => {
                 self.wake.event.reset();
                 Err(io::Error::from(io::ErrorKind::Interrupted))
             }
-            WAIT_TIMEOUT => Ok(false),
-            _ => Err(io::Error::last_os_error()),
+            ReadAction::PollOnly => Ok(false),
+            ReadAction::Failed => Err(io::Error::last_os_error()),
         }
     }
 
     fn read_once(&mut self) -> io::Result<bool> {
-        let result = unsafe { PacketReceivePacket(self.adapter.raw, self.packet.raw, 0) };
+        let result =
+            unsafe { (self.adapter.api.PacketReceivePacket)(self.adapter.raw, self.packet.raw, 0) };
         if result == 0 {
             return Err(io::Error::last_os_error());
         }
         let received = unsafe { (*(self.packet.raw as *const Packet)).bytes_received as usize };
         if received == 0 {
+            // The driver's event is independent from our stop wake event.
             if let Some(event) = self.read_event {
                 unsafe {
                     ResetEvent(event);
@@ -517,29 +689,31 @@ impl DataLinkReceiver for Receiver {
             if should_read && self.read_once()? {
                 continue;
             }
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
     }
 }
 
-unsafe impl Send for Receiver {}
-unsafe impl Sync for Receiver {}
-
 /// Open the production capture channel: kernel EAPOL cBPF, no loopback, large
 /// buffer, and event-driven reads. If the driver rejects the BPF program the
 /// channel stays usable with the legacy 250 ms read and the user-space gate.
-pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Channel> {
+pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<CaptureChannel> {
+    let api = load_api().map_err(io::Error::other)?;
     let name = CString::new(interface.name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has NUL"))?;
-    let raw = unsafe { PacketOpenAdapter(name.as_ptr() as *mut c_char) };
+    let raw = unsafe { (api.PacketOpenAdapter)(name.as_ptr() as *mut c_char) };
     if raw.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let adapter = Arc::new(Adapter { raw });
+    let adapter = Arc::new(Adapter {
+        raw,
+        api: api.clone(),
+    });
 
     // Prefer hardware directed/multicast filtering; fall back to the old
     // promiscuous mode only when the adapter rejects the narrower filter.
     if unsafe {
-        PacketSetHwFilter(
+        (api.PacketSetHwFilter)(
             adapter.raw,
             NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST,
         )
@@ -550,23 +724,34 @@ pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Ch
             "PacketSetHwFilter directed|multicast failed on {}: {error}; using promiscuous mode",
             interface.name
         );
-        if unsafe { PacketSetHwFilter(adapter.raw, NDIS_PACKET_TYPE_PROMISCUOUS) } == 0 {
+        if unsafe { (api.PacketSetHwFilter)(adapter.raw, NDIS_PACKET_TYPE_PROMISCUOUS) } == 0 {
             return Err(io::Error::last_os_error());
         }
     }
-    if unsafe { PacketSetBuff(adapter.raw, READ_BUFFER_SIZE as c_int) } == 0 {
-        return Err(io::Error::last_os_error());
+    let large_buffer = unsafe { (api.PacketSetBuff)(adapter.raw, READ_BUFFER_SIZE as c_int) } != 0;
+    if !large_buffer {
+        warn!("64 KiB driver buffer rejected; using compatibility capture buffer");
+        if unsafe { (api.PacketSetBuff)(adapter.raw, 4096) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    if unsafe { PacketSetMinToCopy(adapter.raw, 1) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let min_copy = api
+        .PacketSetMinToCopy
+        .is_some_and(|f| unsafe { f(adapter.raw, 1) != 0 });
 
-    let read_event = unsafe { PacketGetReadEvent(adapter.raw) };
+    let read_event = api
+        .PacketGetReadEvent
+        .map(|f| unsafe { f(adapter.raw) })
+        .unwrap_or(0);
     let read_event = (read_event != 0).then_some(read_event);
-    let kernel_filter = match install_bpf(adapter.raw, [mac.0, mac.1, mac.2, mac.3, mac.4, mac.5]) {
+    let kernel_filter = match install_bpf(
+        &api,
+        adapter.raw,
+        [mac.0, mac.1, mac.2, mac.3, mac.4, mac.5],
+    ) {
         Ok(()) => {
             debug!("Installed outer-EAPOL kernel filter on {}", interface.name);
-            disable_loopback(adapter.raw);
+            disable_loopback(&api, adapter.raw);
             true
         }
         Err(err) => {
@@ -579,9 +764,9 @@ pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Ch
     };
 
     let mut event_driven = false;
-    if kernel_filter {
+    if kernel_filter && min_copy && large_buffer {
         if read_event.is_some() {
-            match set_read_timeout(adapter.raw, -1) {
+            match set_read_timeout(&api, adapter.raw, -1) {
                 Ok(()) => event_driven = true,
                 Err(err) => warn!(
                     "PacketSetReadTimeout(-1) failed on {}: {err}; falling back to 250 ms reads",
@@ -596,7 +781,7 @@ pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Ch
         }
     }
     if !event_driven {
-        set_read_timeout(adapter.raw, READ_POLL_MS as c_int).map_err(|err| {
+        set_read_timeout(&api, adapter.raw, READ_POLL_MS as c_int).map_err(|err| {
             io::Error::other(format!(
                 "PacketSetReadTimeout({READ_POLL_MS}) failed on {}: {err}",
                 interface.name
@@ -605,13 +790,16 @@ pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Ch
     }
 
     let mut read_buffer = vec![0u8; READ_BUFFER_SIZE];
-    let read_packet = unsafe { PacketAllocatePacket() };
+    let read_packet = unsafe { (api.PacketAllocatePacket)() };
     if read_packet.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let read_packet = PacketHandle { raw: read_packet };
+    let read_packet = PacketHandle {
+        raw: read_packet,
+        api: api.clone(),
+    };
     unsafe {
-        PacketInitPacket(
+        (api.PacketInitPacket)(
             read_packet.raw,
             read_buffer.as_mut_ptr() as PVOID,
             READ_BUFFER_SIZE as u32,
@@ -619,13 +807,16 @@ pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Ch
     }
 
     let mut write_buffer = vec![0u8; WRITE_BUFFER_SIZE];
-    let write_packet = unsafe { PacketAllocatePacket() };
+    let write_packet = unsafe { (api.PacketAllocatePacket)() };
     if write_packet.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let write_packet = PacketHandle { raw: write_packet };
+    let write_packet = PacketHandle {
+        raw: write_packet,
+        api: api.clone(),
+    };
     unsafe {
-        PacketInitPacket(
+        (api.PacketInitPacket)(
             write_packet.raw,
             write_buffer.as_mut_ptr() as PVOID,
             WRITE_BUFFER_SIZE as u32,
@@ -633,11 +824,6 @@ pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Ch
     }
 
     let wake = WakeHandle::new()?;
-    WAKE_HANDLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Arc::downgrade(&wake));
-
     let sender = Box::new(Sender {
         adapter: adapter.clone(),
         buffer: write_buffer,
@@ -650,9 +836,9 @@ pub fn open_channel(interface: &NetworkInterface, mac: MacAddr) -> io::Result<Ch
         frames: VecDeque::new(),
         read_event,
         event_driven,
-        wake,
+        wake: wake.clone(),
     });
-    Ok(Channel::Ethernet(sender, receiver))
+    Ok((sender, receiver, Arc::new(move || wake.wake())))
 }
 
 #[cfg(test)]
@@ -677,6 +863,92 @@ mod tests {
         assert_eq!(mem::align_of::<BpfInsn>(), 4);
         assert_eq!(mem::size_of::<BpfProgram>(), 16);
         assert_eq!(mem::size_of::<BpfHeader>(), 20);
+    }
+
+    #[test]
+    fn installer_and_runtime_accept_the_same_system_packet_paths() {
+        let system = system_dir().unwrap();
+        for candidate in [
+            system.join("Npcap").join("Packet.dll"),
+            system.join("Npcap/Packet.dll"),
+            system.join("Packet.dll"),
+        ] {
+            assert_eq!(
+                probe_packet_path(&candidate),
+                PacketApi::load(&candidate).map(|_| ()),
+                "installer rejected a runtime driver candidate: {candidate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_loader_reports_missing_wrong_arch_and_missing_exports() {
+        let dir = std::env::temp_dir().join(format!("drcom-driver-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Packet.dll");
+        assert!(matches!(PacketApi::load(&path), Err(DriverError::Missing)));
+        let mut fake = vec![0u8; 80];
+        fake[..2].copy_from_slice(b"MZ");
+        fake[60..64].copy_from_slice(&64u32.to_le_bytes());
+        fake[64..70].copy_from_slice(b"PE\0\0\x4c\x01");
+        std::fs::write(&path, fake).unwrap();
+        assert!(matches!(
+            PacketApi::load(&path),
+            Err(DriverError::WrongArchitecture)
+        ));
+        assert!(matches!(
+            PacketApi::load(&system_dir().unwrap().join("kernel32.dll")),
+            Err(DriverError::MissingExport)
+        ));
+        assert_eq!(probe_packet_path(&path), Err(DriverError::LoadFailed));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn dynamic_loader_accepts_required_only_packet_exports() {
+        // Compile a disposable, inert DLL. Only symbol lookup is exercised;
+        // the test never calls an adapter or packet entry point.
+        let dir =
+            std::env::temp_dir().join(format!("drcom-optional-exports-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_file = dir.join("fixture.c");
+        let dll = dir.join("Packet.dll");
+        let exports = [
+            "PacketOpenAdapter",
+            "PacketCloseAdapter",
+            "PacketGetAdapterNames",
+            "PacketSetHwFilter",
+            "PacketSetBuff",
+            "PacketSetReadTimeout",
+            "PacketAllocatePacket",
+            "PacketInitPacket",
+            "PacketFreePacket",
+            "PacketReceivePacket",
+            "PacketSendPacket",
+        ];
+        let code = exports
+            .iter()
+            .map(|name| format!("__declspec(dllexport) void {name}(void) {{}}\n"))
+            .collect::<String>();
+        std::fs::write(&c_file, code).unwrap();
+        let result = std::process::Command::new("gcc")
+            .arg("-shared")
+            .arg(&c_file)
+            .arg("-o")
+            .arg(&dll)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "fixture DLL did not compile");
+        let api = PacketApi::load(&dll).expect("optional exports must not prevent loading");
+        assert!(
+            api.PacketSetBpf.is_none()
+                && api.PacketGetReadEvent.is_none()
+                && api.PacketSetLoopbackBehavior.is_none()
+                && api.PacketSetMinToCopy.is_none()
+        );
+        drop(api);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -748,9 +1020,10 @@ mod tests {
 
     #[test]
     fn timeout_and_wake_actions_do_not_read() {
-        assert_eq!(wait_action(WAIT_OBJECT_0), ReadAction::Receive);
-        assert_eq!(wait_action(WAIT_OBJECT_0 + 1), ReadAction::Interrupt);
+        assert_eq!(wait_action(WAIT_OBJECT_0), ReadAction::Interrupt);
+        assert_eq!(wait_action(WAIT_OBJECT_0 + 1), ReadAction::Receive);
         assert_eq!(wait_action(WAIT_TIMEOUT), ReadAction::PollOnly);
+        assert_eq!(wait_action(u32::MAX), ReadAction::Failed);
     }
 
     #[test]
@@ -763,19 +1036,19 @@ mod tests {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadAction {
     Receive,
     PollOnly,
     Interrupt,
+    Failed,
 }
 
-#[cfg(test)]
 fn wait_action(result: u32) -> ReadAction {
     match result {
-        WAIT_OBJECT_0 => ReadAction::Receive,
-        value if value == WAIT_OBJECT_0 + 1 => ReadAction::Interrupt,
-        _ => ReadAction::PollOnly,
+        WAIT_OBJECT_0 => ReadAction::Interrupt,
+        value if value == WAIT_OBJECT_0 + 1 => ReadAction::Receive,
+        WAIT_TIMEOUT => ReadAction::PollOnly,
+        _ => ReadAction::Failed,
     }
 }

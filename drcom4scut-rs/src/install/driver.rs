@@ -133,7 +133,7 @@ pub fn path_is_trusted_system32(path: &Path, system_root: &Path) -> bool {
 }
 
 pub fn classify_probes(probes: &[DllProbe], registry_present: bool) -> DriverStatus {
-    // The embedded core imports Packet.dll; wpcap.dll alone cannot satisfy it.
+    // The in-process backend uses Packet.dll; wpcap.dll alone is insufficient.
     if probes.iter().any(|p| {
         p.usable_x64()
             && p.path
@@ -219,39 +219,13 @@ pub fn detect_with<H: DriverHost>(host: &H) -> DriverStatus {
     classify_probes(&probes, host.registry_present())
 }
 
-pub fn npcap_search_dirs(system_root: &Path) -> Vec<PathBuf> {
-    vec![
-        system_root.join("System32").join("Npcap"),
-        system_root.join("System32"),
-    ]
-}
-
-/// 核心导入 Packet.dll；把 System32\Npcap 放到 PATH 最前，兼容未勾选 WinPcap 模式的安装。
-pub fn prepend_npcap_path(path_value: &str, system_root: &Path) -> String {
-    let npcap = system_root.join("System32").join("Npcap");
-    let extra = npcap.to_string_lossy();
-    let lower = path_value.to_ascii_lowercase();
-    if lower
-        .split(';')
-        .any(|p| p.trim_end_matches('\\') == extra.to_ascii_lowercase())
-    {
-        return path_value.to_string();
-    }
-    if extra.is_empty() {
-        path_value.to_string()
-    } else if path_value.is_empty() {
-        extra.into_owned()
-    } else {
-        format!("{extra};{path_value}")
-    }
-}
-
 pub struct RealDriverHost;
 
 impl DriverHost for RealDriverHost {
     fn system_root(&self) -> PathBuf {
-        std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
+        drcom_core::system_dir()
+            .ok()
+            .and_then(|dir| dir.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
     }
 
@@ -349,37 +323,10 @@ fn probe_dll_real(path: &Path, system_root: &Path) -> DllProbe {
 }
 
 fn try_load_packet(path: &Path) -> Option<(bool, bool)> {
-    use windows::Win32::Foundation::FreeLibrary;
-    use windows::Win32::System::LibraryLoader::{
-        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-        LOAD_LIBRARY_SEARCH_SYSTEM32,
-    };
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let module = LoadLibraryExW(
-            windows::core::PCWSTR(wide.as_ptr()),
-            None,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-        .ok()?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let exports = if name == "packet.dll" {
-            GetProcAddress(module, windows::core::s!("PacketOpenAdapter")).is_some()
-                && GetProcAddress(module, windows::core::s!("PacketGetAdapterNames")).is_some()
-        } else {
-            GetProcAddress(module, windows::core::s!("pcap_findalldevs")).is_some()
-                || GetProcAddress(module, windows::core::s!("pcap_open_live")).is_some()
-        };
-        let _ = FreeLibrary(module);
-        Some((true, exports))
+    match drcom_core::probe_packet_path(path) {
+        Ok(()) => Some((true, true)),
+        Err(drcom_core::DriverError::MissingExport) => Some((true, false)),
+        Err(_) => None,
     }
 }
 
@@ -656,6 +603,7 @@ mod tests {
     struct MockHost {
         root: PathBuf,
         registry: bool,
+        service: bool,
         probes: Vec<DllProbe>,
         download_ok: bool,
         publisher: String,
@@ -668,6 +616,9 @@ mod tests {
         }
         fn registry_present(&self) -> bool {
             self.registry
+        }
+        fn driver_service_present(&self, _path: &Path) -> bool {
+            self.service
         }
         fn probe_dll(&self, path: &Path) -> DllProbe {
             self.probes
@@ -783,9 +734,10 @@ mod tests {
     fn detect_with_mock_available() {
         let root = PathBuf::from(r"C:\Windows");
         let packet = root.join("System32").join("Npcap").join("Packet.dll");
-        let host = MockHost {
+        let mut host = MockHost {
             root: root.clone(),
             registry: true,
+            service: true,
             probes: vec![usable(packet)],
             download_ok: true,
             publisher: "Insecure.Com LLC".into(),
@@ -793,15 +745,8 @@ mod tests {
         };
         assert_eq!(detect_with(&host), DriverStatus::Available);
         assert_eq!(host.run_installer(Path::new("x"), &[]).unwrap(), 0);
-    }
-
-    #[test]
-    fn prepend_path_puts_npcap_first() {
-        let root = PathBuf::from(r"C:\Windows");
-        let out = prepend_npcap_path(r"C:\Windows\System32;C:\Windows", &root);
-        assert!(out.starts_with(r"C:\Windows\System32\Npcap;"));
-        let again = prepend_npcap_path(&out, &root);
-        assert_eq!(again, out);
+        host.service = false;
+        assert_ne!(detect_with(&host), DriverStatus::Available);
     }
 
     #[test]

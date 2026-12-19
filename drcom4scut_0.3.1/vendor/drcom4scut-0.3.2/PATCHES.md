@@ -1,5 +1,21 @@
 # Local v3 patch
 
+## Windows 0.4.0 (local, unpublished)
+
+The entries below describe the historical standalone executable through 0.3.12.
+For 0.4.0 the library is linked directly into the GUI. CLI argument resolution
+is feature-gated; GUI credentials are explicit per-session values. Packet.dll
+is loaded from the system directory, with required and optional exports;
+IP Helper adapter identities are matched to Packet device names. The original
+kernel filter, EAP packet codec and UDP heartbeat codec remain in this crate.
+Session owners cancel and join their worker groups; normal termination attempts
+one final Logoff after normal sends are closed. No parent process watcher or
+runtime core executable is required. Process termination, native driver faults,
+and power loss cannot guarantee Logoff or GUI survival. The separate CLI build
+is maintained by the new isolated `build-core.ps1` and is not a GUI build input.
+Offline results and remaining live-network acceptance items are recorded in
+`drcom4scut-rs/SINGLE_PROCESS_REPORT.md`.
+
 Source: SeaLoong/drcom4scut commit `ef20ae5c71744eb9e096f5e586713490ba01f4ee` (crate 0.3.2).
 
 Changes from that commit:

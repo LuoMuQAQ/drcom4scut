@@ -1,3 +1,4 @@
+use crate::session::{Context, SessionStatus};
 use std::cmp::min;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,10 +11,11 @@ use chrono::Local;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use log::{debug, error, info, warn};
 use md5::Digest;
-use pnet::datalink::MacAddr;
+use pnet_base::MacAddr;
 
 use crate::device::Device;
 use crate::eap::packet::*;
+use crate::eap_relay::EapRelay;
 use crate::settings::Settings;
 use crate::util::{ChannelData, IdleWait, State, ip_to_vec, set_and_wake};
 
@@ -32,7 +34,7 @@ enum NotificationAction {
     Sleep,
 }
 
-#[derive(Default, Debug, PartialEq, Eq, Hash, Clone)]
+#[derive(Default, PartialEq, Eq, Hash, Clone)]
 struct ProcessData {
     ip: Vec<u8>,
     md5_extra_data: Vec<u8>,
@@ -44,24 +46,26 @@ pub struct Process<'a> {
     eth_header: EthernetHeader,
     settings: &'a Settings,
     device: Arc<Device>,
-    tx: Sender<ChannelData>,
+    relay: Arc<EapRelay>,
+    auth_valid: bool,
     timeout: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
     data: ProcessData,
     idle_wait: IdleWait,
+    ctx: Context,
     receive_channel: Option<Receiver<Vec<u8>>>,
     send_channel: Option<Sender<(Vec<u8>, bool)>>,
     send_ts: Arc<AtomicI64>,
     cancel_resend: Arc<AtomicBool>,
-    receiver_handle: Option<Arc<JoinHandle<()>>>,
-    resender_handle: Option<Arc<JoinHandle<()>>>,
-    sender_handle: Option<Arc<JoinHandle<()>>>,
-    heartbeat_handle: Option<Arc<JoinHandle<()>>>,
+    receiver_handle: Option<JoinHandle<()>>,
+    resender_handle: Option<JoinHandle<()>>,
+    sender_handle: Option<JoinHandle<()>>,
+    heartbeat_handle: Option<JoinHandle<()>>,
 }
 
 impl Process<'_> {
-    pub fn new(settings: &Settings, device: Arc<Device>, tx: Sender<ChannelData>) -> Process<'_> {
+    pub fn new(settings: &Settings, device: Arc<Device>, relay: Arc<EapRelay>) -> Process<'_> {
         Process {
             eth_header: EthernetHeader {
                 destination: MULTICAST_MAC,
@@ -72,13 +76,15 @@ impl Process<'_> {
                 ip: ip_to_vec(&device.ip_net.ip()),
                 ..Default::default()
             },
-            tx,
+            relay,
+            auth_valid: false,
             timeout: Arc::new(AtomicU8::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
             quit: Arc::new(AtomicBool::new(false)),
             settings,
             device,
             idle_wait: IdleWait::new(),
+            ctx: Context::detached(),
             receive_channel: None,
             send_channel: None,
             send_ts: Arc::new(AtomicI64::new(0)),
@@ -90,6 +96,10 @@ impl Process<'_> {
         }
     }
 
+    pub(crate) fn set_context(&mut self, ctx: Context) {
+        self.ctx = ctx;
+    }
+
     fn start_receive_thread(&mut self) {
         if let Some(handle) = &self.receiver_handle {
             handle.thread().unpark();
@@ -97,50 +107,61 @@ impl Process<'_> {
         }
         let (tx, rx) = unbounded::<Vec<u8>>();
         self.receive_channel = Some(rx);
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
         let count = self.settings.retry.count;
         let interval = self.settings.retry.interval;
         let device = self.device.clone();
-        self.receiver_handle = Some(Arc::new(
-            thread::Builder::new()
-                .name("EAP-Receiver".to_owned())
-                .spawn(move || {
-                    let duration = Duration::from_millis(interval as u64);
-                    let mut cnt = 0;
-                    loop {
-                        if quit.load(Ordering::Relaxed) {
-                            debug!("EAP-Receiver thread quit!");
-                            return;
-                        }
-                        if stop.load(Ordering::Relaxed) {
-                            thread::park();
-                        }
-                        match device.receive_eapol() {
-                            Ok(frame) => {
-                                cnt = 0;
-                                if let Some(v) = frame {
-                                    if tx.send(v).is_err() {
-                                        error!("Unexpected! Receive channel is disconnected!");
-                                        set_and_wake(&quit, &wake);
-                                    }
+        self.receiver_handle = Some(
+            match self.ctx.spawn("EAP-Receiver", move || {
+                let duration = Duration::from_millis(interval as u64);
+                let mut cnt = 0;
+                loop {
+                    if ctx.cancelled() || quit.load(Ordering::Relaxed) {
+                        debug!("EAP-Receiver thread quit!");
+                        return;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        thread::park();
+                        continue;
+                    }
+                    match device.receive_eapol() {
+                        Ok(frame) => {
+                            cnt = 0;
+                            if let Some(v) = frame {
+                                if tx.send(v).is_err() {
+                                    error!("Unexpected! Receive channel is disconnected!");
+                                    set_and_wake(&quit, &wake);
                                 }
                             }
-                            Err(e) => {
-                                error!("Receive error: {e}");
-                                cnt += 1;
-                                if cnt > count {
-                                    set_and_wake(&quit, &wake);
-                                } else {
-                                    thread::sleep(duration);
+                        }
+                        Err(e) => {
+                            if ctx.cancelled() || quit.load(Ordering::Acquire) {
+                                return;
+                            }
+                            ctx.event(SessionStatus::Recovering);
+                            error!("Receive error: {e}");
+                            cnt += 1;
+                            if cnt > count {
+                                set_and_wake(&quit, &wake);
+                            } else {
+                                if ctx.wait_worker(&quit, duration) {
+                                    return;
                                 }
                             }
                         }
                     }
-                })
-                .expect("Can't create EAP-Receiver thread."),
-        ));
+                }
+            }) {
+                Ok(h) => h,
+                Err(_) => {
+                    self.ctx.fail();
+                    return;
+                }
+            },
+        );
     }
 
     fn start_send_thread(&mut self) {
@@ -153,56 +174,63 @@ impl Process<'_> {
         }
         let (tx, rx) = unbounded::<(Vec<u8>, bool)>();
         self.send_channel = Some(tx.clone());
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
         let interval = self.settings.retry.interval;
         let send_ts = self.send_ts.clone();
         let cancel_resend = self.cancel_resend.clone();
-        let resender_handle = Arc::new(
-            thread::Builder::new()
-                .name("EAP-Resender".to_owned())
-                .spawn(move || {
-                    loop {
-                        if quit.load(Ordering::Relaxed) {
-                            debug!("EAP-Resender thread quit!");
-                            return;
-                        }
-                        if stop.load(Ordering::Relaxed) {
-                            thread::park();
-                        }
-                        while cancel_resend.load(Ordering::Acquire) {
-                            thread::park();
-                        }
-                        let wait_ts = send_ts.load(Ordering::Acquire)
-                            - Local::now().timestamp_millis()
-                            + (interval as i64);
-                        if wait_ts > 0 {
-                            thread::sleep(Duration::from_millis(wait_ts as u64));
-                        } else if wait_ts > -interval as i64 {
-                            debug!("Resending...");
-                            cancel_resend.store(true, Ordering::Release);
-                            if tx.send((Vec::new(), true)).is_err() {
-                                error!("Unexpected! Send channel is disconnected!");
-                                set_and_wake(&quit, &wake);
-                            }
-                        } else {
-                            // wait_ts <= -interval: system slept or clock jumped,
-                            // reset the base timestamp and resend immediately
-                            // instead of busy-spinning.
-                            debug!("Clock jump detected, resending immediately...");
-                            send_ts.store(Local::now().timestamp_millis(), Ordering::Release);
-                            cancel_resend.store(true, Ordering::Release);
-                            if tx.send((Vec::new(), true)).is_err() {
-                                error!("Unexpected! Send channel is disconnected!");
-                                set_and_wake(&quit, &wake);
-                            }
-                        }
+        let resender_handle = match self.ctx.spawn("EAP-Resender", move || {
+            loop {
+                if ctx.cancelled() || quit.load(Ordering::Relaxed) {
+                    debug!("EAP-Resender thread quit!");
+                    return;
+                }
+                if stop.load(Ordering::Relaxed) {
+                    thread::park();
+                    continue;
+                }
+                while cancel_resend.load(Ordering::Acquire) {
+                    if ctx.cancelled() || quit.load(Ordering::Acquire) {
+                        return;
                     }
-                })
-                .expect("Can't create EAP-ReSender thread."),
-        );
-        self.resender_handle = Some(resender_handle.clone());
+                    thread::park();
+                }
+                let wait_ts = send_ts.load(Ordering::Acquire) - Local::now().timestamp_millis()
+                    + (interval as i64);
+                if wait_ts > 0 {
+                    thread::park_timeout(Duration::from_millis(wait_ts as u64));
+                } else if wait_ts > -interval as i64 {
+                    debug!("Resending...");
+                    cancel_resend.store(true, Ordering::Release);
+                    if tx.send((Vec::new(), true)).is_err() {
+                        error!("Unexpected! Send channel is disconnected!");
+                        set_and_wake(&quit, &wake);
+                    }
+                } else {
+                    // wait_ts <= -interval: system slept or clock jumped,
+                    // reset the base timestamp and resend immediately
+                    // instead of busy-spinning.
+                    debug!("Clock jump detected, resending immediately...");
+                    send_ts.store(Local::now().timestamp_millis(), Ordering::Release);
+                    cancel_resend.store(true, Ordering::Release);
+                    if tx.send((Vec::new(), true)).is_err() {
+                        error!("Unexpected! Send channel is disconnected!");
+                        set_and_wake(&quit, &wake);
+                    }
+                }
+            }
+        }) {
+            Ok(h) => h,
+            Err(_) => {
+                self.ctx.fail();
+                return;
+            }
+        };
+        let resend_thread = resender_handle.thread().clone();
+        self.resender_handle = Some(resender_handle);
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
@@ -211,67 +239,80 @@ impl Process<'_> {
         let interval = self.settings.retry.interval;
         let send_ts = self.send_ts.clone();
         let cancel_resend = self.cancel_resend.clone();
-        self.sender_handle = Some(Arc::new(
-            thread::Builder::new()
-                .name("EAP-Sender".to_owned())
-                .spawn(move || {
-                    let duration = Duration::from_millis(interval as u64);
-                    let mut data = Vec::new();
-                    let mut resend = false;
+        self.sender_handle = Some(
+            match self.ctx.spawn("EAP-Sender", move || {
+                let duration = Duration::from_millis(interval as u64);
+                let mut data = Vec::new();
+                let mut resend = false;
+                loop {
+                    if ctx.cancelled() || quit.load(Ordering::Relaxed) {
+                        debug!("EAP-Sender thread quit!");
+                        return;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        thread::park();
+                        continue;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok((v, b)) => {
+                            debug!("Sender received.");
+                            if !v.is_empty() {
+                                data = v;
+                                resend = b;
+                            }
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => {
+                            set_and_wake(&quit, &wake);
+                            error!("Unexpected! Send channel is disconnected!");
+                            continue;
+                        }
+                    }
+                    let mut cnt = 0;
                     loop {
-                        if quit.load(Ordering::Relaxed) {
-                            debug!("EAP-Sender thread quit!");
-                            return;
+                        if ctx.cancelled()
+                            || quit.load(Ordering::Relaxed)
+                            || stop.load(Ordering::Relaxed)
+                        {
+                            break;
                         }
-                        if stop.load(Ordering::Relaxed) {
-                            thread::park();
-                        }
-                        match rx.recv() {
-                            Ok((v, b)) => {
-                                debug!("Sender received.");
-                                if !v.is_empty() {
-                                    data = v;
-                                    resend = b;
+
+                        match device.send(data.clone()) {
+                            Ok(_) => {
+                                send_ts.store(Local::now().timestamp_millis(), Ordering::Release);
+                                cancel_resend.store(!resend, Ordering::Release);
+                                if resend {
+                                    resend_thread.unpark();
                                 }
-                            }
-                            Err(_) => {
-                                set_and_wake(&quit, &wake);
-                                error!("Unexpected! Send channel is disconnected!");
-                                continue;
-                            }
-                        }
-                        let mut cnt = 0;
-                        loop {
-                            if quit.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                                 break;
                             }
-                            debug!("Sender is sending packet: {}", hex::encode(&data[..]));
-                            match device.send(data.clone()) {
-                                Ok(_) => {
-                                    send_ts
-                                        .store(Local::now().timestamp_millis(), Ordering::Release);
-                                    cancel_resend.store(!resend, Ordering::Release);
-                                    if resend {
-                                        resender_handle.thread().unpark();
-                                    }
-                                    break;
+                            Err(e) => {
+                                if ctx.cancelled() || quit.load(Ordering::Acquire) {
+                                    return;
                                 }
-                                Err(e) => {
-                                    error!("Send error: {e}");
-                                    cnt += 1;
-                                    if cnt > count {
-                                        set_and_wake(&quit, &wake);
-                                    } else {
-                                        thread::sleep(duration);
+                                ctx.event(SessionStatus::Recovering);
+                                error!("Send error: {e}");
+                                cnt += 1;
+                                if cnt > count {
+                                    set_and_wake(&quit, &wake);
+                                } else {
+                                    if ctx.wait_worker(&quit, duration) {
+                                        return;
                                     }
                                 }
                             }
                         }
-                        debug!("Sender sent packet.");
                     }
-                })
-                .expect("Can't create EAP-Sender thread."),
-        ));
+                    debug!("Sender sent packet.");
+                }
+            }) {
+                Ok(h) => h,
+                Err(_) => {
+                    self.ctx.fail();
+                    return;
+                }
+            },
+        );
     }
 
     fn receive(&self) -> Option<Vec<u8>> {
@@ -311,24 +352,31 @@ impl Process<'_> {
         self.stop.store(false, Ordering::Release);
         self.start_receive_thread();
         self.start_send_thread();
+        if self.ctx.cancelled() {
+            return State::Quit;
+        }
         self.login_start();
         let mut ret = false;
-        while !self.stop.load(Ordering::Acquire) {
-            if self.quit.load(Ordering::Acquire) {
+        while !self.ctx.cancelled() && !self.stop.load(Ordering::Acquire) {
+            if self.ctx.cancelled() || self.quit.load(Ordering::Acquire) {
                 debug!("EAP-Process thread quit!");
-                if let Err(e) = self.tx.try_send(ChannelData {
+                self.relay.publish(ChannelData {
                     state: State::Quit,
                     data: Vec::new(),
-                }) {
-                    error!("Can't send STOP message to UDP receiver. {e}");
-                }
+                });
                 self.device.wake_receiver();
                 return State::Quit;
             }
             // Health check: a worker thread that finished without quit being
             // set has died unexpectedly (e.g. panicked); quit and reconnect.
-            if self.receiver_handle.as_ref().is_some_and(|h| h.is_finished())
-                || self.resender_handle.as_ref().is_some_and(|h| h.is_finished())
+            if self
+                .receiver_handle
+                .as_ref()
+                .is_some_and(|h| h.is_finished())
+                || self
+                    .resender_handle
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
                 || self.sender_handle.as_ref().is_some_and(|h| h.is_finished())
             {
                 error!("Worker thread died unexpectedly, restarting EAP process.");
@@ -371,7 +419,7 @@ impl Process<'_> {
                     if header.eap_header.is_none() {
                         continue;
                     }
-                    debug!("Received: {}", hex::encode(&raw));
+
                     let eap_header = header.eap_header.unwrap();
                     match eap_header.code {
                         eap_codes::REQUEST => {
@@ -386,12 +434,11 @@ impl Process<'_> {
                                     match self.on_request_notification(&eap_header, bytes) {
                                         NotificationAction::Sleep => {
                                             ret = true;
-                                            if let Err(e) = self.tx.try_send(ChannelData {
+                                            self.ctx.schedule(self.settings.time);
+                                            self.relay.publish(ChannelData {
                                                 state: State::Sleep,
                                                 data: Vec::new(),
-                                            }) {
-                                                error!("Can't send SLEEP message to UDP receiver. {e}");
-                                            }
+                                            });
                                             self.stop.store(true, Ordering::Release);
                                         }
                                         NotificationAction::Stop => {
@@ -410,6 +457,15 @@ impl Process<'_> {
                         }
                         eap_codes::SUCCESS => self.on_success(),
                         eap_codes::FAILURE => {
+                            // Login's initial Logoff can legitimately receive FAILURE.
+                            if self.auth_valid {
+                                self.auth_valid = false;
+                                self.ctx.event(SessionStatus::Recovering);
+                                self.relay.publish(ChannelData {
+                                    state: State::Stop,
+                                    data: Vec::new(),
+                                });
+                            }
                             debug!("Received: FAILURE");
                         }
                         _ => error!("Unexpected packet EAP Code: {}", eap_header.code.0),
@@ -435,8 +491,18 @@ impl Process<'_> {
     fn login_start(&mut self) {
         self.timeout.store(0, Ordering::Release);
         self.data.response_identity_packet = None;
+        if self.auth_valid {
+            self.auth_valid = false;
+            self.relay.publish(ChannelData {
+                state: State::Stop,
+                data: Vec::new(),
+            });
+        }
+        self.relay.begin_authentication();
         self.send_logoff();
-        thread::sleep(Duration::from_secs(2));
+        if self.ctx.wait(Duration::from_secs(2)) {
+            return;
+        }
         self.send_start();
     }
 
@@ -446,6 +512,7 @@ impl Process<'_> {
         if let Some(ref mut v) = self.data.response_identity_packet {
             v[19] = eap_header.identifier;
             let v = v.clone();
+            self.ctx.event(SessionStatus::Authenticated);
             info!("Send Heartbeat(Response, Identity) packet.");
             self.send(v, false);
         } else if eap_header.identifier > 1 {
@@ -478,7 +545,7 @@ impl Process<'_> {
                 return NotificationAction::Continue;
             }
         };
-        error!("{s}");
+
         if let Some(s) = s.strip_prefix("userid error") {
             if let Ok(x) = i32::from_str(s) {
                 match x {
@@ -495,9 +562,7 @@ impl Process<'_> {
                     0 => error!("Username or password invalid."),
                     5 => error!("This account is suspended."),
                     9 => error!("This account might be expended."),
-                    11 => error!(
-                        "You are not allowed to perform a radius authentication."
-                    ),
+                    11 => error!("You are not allowed to perform a radius authentication."),
                     16 => {
                         error!("You are not allowed to access the internet now.");
                         return NotificationAction::Sleep;
@@ -539,14 +604,14 @@ impl Process<'_> {
 
     fn on_success(&mut self) {
         self.cancel_resend();
+        self.ctx.event(SessionStatus::Authenticated);
         info!("802.1X Authorization success!");
         // notify UDP process should start
-        if let Err(e) = self.tx.try_send(ChannelData {
+        self.auth_valid = true;
+        self.relay.publish(ChannelData {
             state: State::Success,
             data: self.data.md5.clone(),
-        }) {
-            error!("Can't send SUCCESS message to UDP receiver. {e}");
-        }
+        });
         self.start_heartbeat_thread();
     }
 
@@ -555,51 +620,52 @@ impl Process<'_> {
             handle.thread().unpark();
             return;
         }
+        let ctx = self.ctx.clone();
         let wake = self.idle_wait.notifier();
         let quit = self.quit.clone();
         let stop = self.stop.clone();
         let timeout = self.timeout.clone();
         let eap_timeout = self.settings.heartbeat.eap_timeout;
         let count = min(self.settings.retry.count, u8::MAX as i32) as u8;
-        let tx = self.tx.clone();
-        self.heartbeat_handle = Some(Arc::new(
-            thread::Builder::new()
-                .name("EAP-Heartbeat".to_owned())
-                .spawn(move || {
-                    let duration = Duration::from_secs(eap_timeout as u64);
-                    loop {
-                        if quit.load(Ordering::Relaxed) {
-                            debug!("EAP-Heartbeat thread quit!");
-                            return;
-                        }
-                        if stop.load(Ordering::Relaxed) {
-                            thread::park();
-                        }
-                        thread::sleep(duration);
-                        let cnt = timeout.load(Ordering::Relaxed);
-                        if cnt > count {
-                            error!(
-                                "Heartbeat timeout! No Request, Identity packet received for {}s.",
-                                eap_timeout * cnt as i32
-                            );
-                            set_and_wake(&stop, &wake);
-                            if tx
-                                .send(ChannelData {
-                                    state: State::Stop,
-                                    data: Vec::new(),
-                                })
-                                .is_err()
-                            {
-                                error!("Can't send STOP message to UDP receiver.");
-                                set_and_wake(&quit, &wake);
-                                continue;
-                            }
-                        }
-                        timeout.store(cnt + 1, Ordering::Relaxed);
+        let relay = self.relay.clone();
+        self.heartbeat_handle = Some(
+            match self.ctx.spawn("EAP-Heartbeat", move || {
+                let duration = Duration::from_secs(eap_timeout as u64);
+                loop {
+                    if ctx.cancelled() || quit.load(Ordering::Relaxed) {
+                        debug!("EAP-Heartbeat thread quit!");
+                        return;
                     }
-                })
-                .expect("Can't create EAP-Heartbeat thread!"),
-        ));
+                    if stop.load(Ordering::Relaxed) {
+                        thread::park();
+                        continue;
+                    }
+                    if ctx.wait_worker(&quit, duration) {
+                        return;
+                    }
+                    let cnt = timeout.load(Ordering::Relaxed);
+                    if cnt > count {
+                        error!(
+                            "Heartbeat timeout! No Request, Identity packet received for {}s.",
+                            eap_timeout * cnt as i32
+                        );
+                        set_and_wake(&stop, &wake);
+                        ctx.event(SessionStatus::Recovering);
+                        relay.publish(ChannelData {
+                            state: State::Stop,
+                            data: Vec::new(),
+                        });
+                    }
+                    timeout.store(cnt.saturating_add(1), Ordering::Relaxed);
+                }
+            }) {
+                Ok(h) => h,
+                Err(_) => {
+                    self.ctx.fail();
+                    return;
+                }
+            },
+        );
     }
 
     fn send_logoff(&mut self) {
@@ -705,7 +771,33 @@ impl Process<'_> {
 impl Drop for Process<'_> {
     fn drop(&mut self) {
         self.quit.store(true, Ordering::Release);
+        self.ctx.wake_workers();
         self.device.wake_receiver();
+        self.send_channel.take();
+        for h in [
+            &self.receiver_handle,
+            &self.resender_handle,
+            &self.sender_handle,
+            &self.heartbeat_handle,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            h.thread().unpark();
+        }
+        for h in [
+            &mut self.receiver_handle,
+            &mut self.resender_handle,
+            &mut self.sender_handle,
+            &mut self.heartbeat_handle,
+        ]
+        .into_iter()
+        .filter_map(Option::take)
+        {
+            if h.join().is_err() {
+                self.ctx.fail();
+            }
+        }
     }
 }
 

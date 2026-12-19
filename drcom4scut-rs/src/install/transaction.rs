@@ -30,10 +30,9 @@ pub struct Transaction {
 impl Transaction {
     pub fn begin(dest: &Path) -> Result<Self, String> {
         let staging = dest.join(".install-staging");
-        if staging.exists() {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
-        std::fs::create_dir_all(&staging).map_err(|e| format!("无法创建暂存目录：{e}"))?;
+        // Only prepare_install_dir may clear a validated, stale install cache.
+        // Never adopt or remove another transaction's staging files here.
+        std::fs::create_dir(&staging).map_err(|e| format!("无法创建暂存目录：{e}"))?;
         Ok(Self {
             dest: dest.to_path_buf(),
             staging,
@@ -52,10 +51,15 @@ impl Transaction {
     }
 
     pub fn commit(&mut self) -> Result<(), String> {
-        let files = collect_files(&self.staging)?;
+        let mut files = collect_files(&self.staging)?;
+        // The identity is the final file in the transaction, with all old
+        // backups retained until it has been replaced successfully.
+        files.sort_by_key(|f| f == "install-state.json");
         for rel in &files {
             let from = self.staging.join(rel);
             let to = self.dest.join(rel);
+            super::validate::reject_reparse_in_chain(&from).map_err(|e| e.message())?;
+            super::validate::reject_reparse_in_chain(&to).map_err(|e| e.message())?;
             if let Some(parent) = to.parent() {
                 if !parent.exists() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -66,17 +70,25 @@ impl Transaction {
             }
             if to.exists() {
                 let bak = to.with_extension("bak-upgrade");
+                super::validate::reject_reparse_in_chain(&bak).map_err(|e| e.message())?;
+                if bak.exists() {
+                    return Err(format!("升级备份已存在：{}", bak.display()));
+                }
                 std::fs::copy(&to, &bak).map_err(|e| format!("备份失败：{e}"))?;
+                if let Err(e) = replace_file(&from, &to) {
+                    let _ = std::fs::remove_file(&bak);
+                    return Err(format!("提交 {rel} 失败：{e}"));
+                }
                 self.journal.backups.push(BackupEntry {
                     original: to.to_string_lossy().into_owned(),
                     backup: bak.to_string_lossy().into_owned(),
                 });
             } else {
+                replace_file(&from, &to).map_err(|e| format!("提交 {rel} 失败：{e}"))?;
                 self.journal
                     .created_files
                     .push(to.to_string_lossy().into_owned());
             }
-            std::fs::copy(&from, &to).map_err(|e| format!("提交 {rel} 失败：{e}"))?;
         }
         self.journal.committed = true;
         for b in &self.journal.backups {
@@ -88,19 +100,50 @@ impl Transaction {
 
     /// 失败回滚：新文件删除，升级备份恢复。不触碰 data\ 与共享驱动。
     pub fn rollback(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
         for f in self.journal.created_files.iter().rev() {
             let p = Path::new(f);
             if is_protected_user_path(p, &self.dest) {
                 continue;
             }
-            let _ = std::fs::remove_file(p);
+            if let Err(e) = std::fs::remove_file(p) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!("{}：{e}", p.display()));
+                }
+            }
         }
-        for b in &self.journal.backups {
-            let _ = std::fs::copy(&b.backup, &b.original);
-            let _ = std::fs::remove_file(&b.backup);
+        for b in self.journal.backups.iter().rev() {
+            if let Err(e) = replace_file(Path::new(&b.backup), Path::new(&b.original)) {
+                errors.push(format!("{}：{e}", b.original));
+            }
+        }
+        if !errors.is_empty() {
+            // Preserve recovery bytes when a locked file prevents rollback.
+            return Err(errors.join("；"));
         }
         let _ = std::fs::remove_dir_all(&self.staging);
+        for d in self.journal.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
         Ok(())
+    }
+}
+
+fn replace_file(from: &Path, to: &Path) -> windows::core::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // The staging directory and installed target share a volume. The identity
+    // file is replaced atomically rather than truncated while being written.
+    unsafe {
+        MoveFileExW(
+            windows::core::PCWSTR(from.as_ptr()),
+            windows::core::PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
     }
 }
 
@@ -151,6 +194,17 @@ mod tests {
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn second_transaction_cannot_replace_live_staging() {
+        let dest = tmp("busy");
+        let mut tx = Transaction::begin(&dest).unwrap();
+        tx.stage_file("payload", b"first").unwrap();
+        assert!(Transaction::begin(&dest).is_err());
+        assert_eq!(std::fs::read(tx.staging.join("payload")).unwrap(), b"first");
+        tx.rollback().unwrap();
+        std::fs::remove_dir(dest).unwrap();
     }
 
     #[test]

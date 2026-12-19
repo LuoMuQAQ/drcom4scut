@@ -260,6 +260,6 @@ mod tests {
             r"C:\Program Files\drcom4scutGUI\drcom4scutGUI.exe"
         );
         assert_eq!(install_location(&dir), r"C:\Program Files\drcom4scutGUI\");
-        assert_eq!(version_parts(), (0, 3));
+        assert_eq!(version_parts(), (0, 4));
     }
 }

@@ -3,7 +3,7 @@
 //! - **便携版**（EXE 旁没有可信 `install-state.json`）：数据根仍为
 //!   `%LOCALAPPDATA%\drcom4scutGUI`，与历史契约一致。
 //! - **安装版**（EXE 旁存在通过校验的安装身份文件）：数据根为
-//!   `<InstallDir>\data\users\<SID>`，核心在 `<InstallDir>\runtime\<sha>\`。
+//!   `<InstallDir>\data\users\<SID>`。
 //!   不得悄悄回落到 LocalAppData。
 //!
 //! 路径由 EXE 所在目录决定，不使用进程当前工作目录。
@@ -35,8 +35,6 @@ pub struct PathContext {
     pub user_sid: String,
     /// 用户可写数据根（设置、配置、日志、图标释放）。
     pub data_root: PathBuf,
-    /// 受保护核心根目录（其下再按 SHA 分子目录）。
-    pub runtime_root: PathBuf,
 }
 
 static CONTEXT: OnceLock<PathContext> = OnceLock::new();
@@ -90,7 +88,6 @@ fn portable_context(exe_dir: &Path, user_sid: &str) -> PathContext {
         exe_dir: exe_dir.to_path_buf(),
         install_dir: None,
         user_sid: user_sid.to_string(),
-        runtime_root: data_root.join("runtime"),
         data_root,
     }
 }
@@ -102,7 +99,6 @@ fn installed_context(exe_dir: &Path, user_sid: &str, _state: &InstallState) -> P
         install_dir: Some(exe_dir.to_path_buf()),
         user_sid: user_sid.to_string(),
         data_root: exe_dir.join("data").join("users").join(user_sid),
-        runtime_root: exe_dir.join("runtime"),
     }
 }
 
@@ -141,21 +137,6 @@ pub fn settings_file() -> Option<PathBuf> {
 /// 交给核心的配置文件。
 pub fn config_file() -> Option<PathBuf> {
     Some(root()?.join("config").join("config.yml"))
-}
-
-/// 核心日志（GUI 只读，不写）。
-pub fn core_log_file() -> Option<PathBuf> {
-    Some(root()?.join("logs").join("latest.log"))
-}
-
-/// 释放出来的核心可执行文件目录：按核心 SHA-256 分目录。
-pub fn runtime_dir(core_sha256: &str) -> Option<PathBuf> {
-    Some(current_context().runtime_root.join(core_sha256))
-}
-
-/// 已释放的核心可执行文件完整路径。
-pub fn core_exe(core_sha256: &str) -> Option<PathBuf> {
-    Some(runtime_dir(core_sha256)?.join("drcom4scut.exe"))
 }
 
 /// 旧版明文设置（迁移用，位于 exe 同目录）。
@@ -250,17 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_dir_is_keyed_by_sha() {
-        let sha = "1838ad6c20c99d84d8a6d2ee603dda133a2314209b65ed9cdd31d0247c8f1052";
-        let ctx = portable_context(Path::new(r"C:\tmp\app"), "S-1-5-21-1");
-        set_context_for_test(ctx);
-        let exe = core_exe(sha).unwrap();
-        assert!(exe.ends_with("drcom4scut.exe"));
-        assert!(exe.parent().unwrap().ends_with(sha));
-        clear_context_for_test();
-    }
-
-    #[test]
     fn installed_layout_uses_sid_and_exe_dir() {
         let dir = unique_dir("installed");
         let sid = "S-1-5-21-1000-2000-3000-1001";
@@ -269,7 +239,6 @@ mod tests {
         let ctx = detect_context_from(&dir, sid);
         assert_eq!(ctx.kind, AppModeKind::Installed);
         assert_eq!(ctx.data_root, dir.join("data").join("users").join(sid));
-        assert_eq!(ctx.runtime_root, dir.join("runtime"));
         assert_eq!(
             ctx.data_root.file_name().unwrap(),
             std::ffi::OsStr::new(sid)
@@ -318,7 +287,6 @@ mod tests {
             &InstallState::new_for_test(&dir, "S-1-5-21-B"),
         );
         assert_ne!(a.data_root, b.data_root);
-        assert_eq!(a.runtime_root, b.runtime_root);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

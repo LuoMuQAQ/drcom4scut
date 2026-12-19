@@ -1,96 +1,23 @@
+# Standalone CLI maintenance build. GUI publication links the Rust library and
+# never calls this script. Use a new isolated output directory by default.
 param(
-    # Native GUI is the maintained target; legacy .NET requires an explicit path.
-    [string] $Destination = (Join-Path $PSScriptRoot '..\drcom4scut-rs\resources\drcom4scut.exe')
+    [string] $OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('drcom-cli-' + [guid]::NewGuid().ToString('N')))
 )
-
 $ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-
-$root = $PSScriptRoot
-$source = Join-Path $root 'vendor\drcom4scut-0.3.2'
-$destination = [System.IO.Path]::GetFullPath($Destination)
-$staging = Join-Path $env:TEMP 'drcom4scut-v3-core-build'
-$sdkArchive = Join-Path $staging 'npcap-sdk-1.15.zip'
-$sdkUrl = 'https://npcap.com/dist/npcap-sdk-1.15.zip'
-$sdkSha256 = '52c7b9fb4abee3ad9fe739bb545c3efe77b731c8e127122bdf328eafdae3ed4f'
-$expectedCoreSha256 = '21b56c6684ee6bcbf37e41479eaf999ff8d82afc5cc9adb1d5b57e3c2cc39b73'
-$sourceDateEpoch = '1788546015'
-$rustToolchain = 'nightly-2026-09-06-x86_64-pc-windows-gnu'
-$rustCommit = 'f248f4038796913873f11ca65b1b901e311c8dae'
-
-function Get-Sha256([string] $Path) {
-    $stream = [System.IO.File]::OpenRead($Path)
-    try {
-        $algorithm = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            return ([System.BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
-        }
-        finally {
-            $algorithm.Dispose()
-        }
-    }
-    finally {
-        $stream.Dispose()
-    }
-}
-
-if (-not (Test-Path -LiteralPath (Join-Path $source 'Cargo.lock') -PathType Leaf)) {
-    throw "Vendored core source not found: $source"
-}
-
-New-Item -ItemType Directory -Path $staging -Force | Out-Null
-Get-ChildItem -LiteralPath $source -Force |
-    Where-Object { $_.Name -ne 'target' -and $_.Name -ne 'Packet.lib' } |
-    Copy-Item -Destination $staging -Recurse -Force
-
-if (-not (Test-Path -LiteralPath $sdkArchive -PathType Leaf)) {
-    Invoke-WebRequest -Uri $sdkUrl -OutFile $sdkArchive
-}
-$actualSdkHash = Get-Sha256 $sdkArchive
-if ($actualSdkHash -ne $sdkSha256) {
-    throw "Npcap SDK hash mismatch. Expected $sdkSha256, received $actualSdkHash"
-}
-
-$sdkDirectory = Join-Path $staging 'npcap-sdk'
-Expand-Archive -LiteralPath $sdkArchive -DestinationPath $sdkDirectory -Force
-Copy-Item -LiteralPath (Join-Path $sdkDirectory 'Lib\x64\Packet.lib') -Destination (Join-Path $staging 'Packet.lib')
-
-$rustDetails = (& rustc "+$rustToolchain" --version --verbose 2>&1 | Out-String)
-if ($LASTEXITCODE -ne 0 -or $rustDetails -notmatch [regex]::Escape("commit-hash: $rustCommit")) {
-    throw "Required Rust toolchain is unavailable or unexpected: $rustToolchain ($rustCommit)"
-}
-
-$previousLibraryPath = $env:LIBRARY_PATH
-$previousRustFlags = $env:RUSTFLAGS
-$previousSourceDateEpoch = $env:SOURCE_DATE_EPOCH
-try {
-    $env:LIBRARY_PATH = $staging
-    $env:RUSTFLAGS = ((@($previousRustFlags, '-C link-arg=-Wl,--no-insert-timestamp') |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ' ')
-    $env:SOURCE_DATE_EPOCH = $sourceDateEpoch
-    & cargo "+$rustToolchain" build `
-        --manifest-path (Join-Path $staging 'Cargo.toml') `
-        --release `
-        --locked `
-        --target x86_64-pc-windows-gnu
-    if ($LASTEXITCODE -ne 0) { throw "Core build failed with exit code $LASTEXITCODE" }
-}
-finally {
-    $env:LIBRARY_PATH = $previousLibraryPath
-    $env:RUSTFLAGS = $previousRustFlags
-    $env:SOURCE_DATE_EPOCH = $previousSourceDateEpoch
-}
-
-$built = Join-Path $staging 'target\x86_64-pc-windows-gnu\release\drcom4scut.exe'
-if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "Core build output missing: $built" }
-$version = (& $built --version 2>&1 | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $version -ne 'drcom4scut 0.3.2') {
-    throw "Core version validation failed: $version"
-}
-
-$hash = Get-Sha256 $built
-if ($hash -ne $expectedCoreSha256) {
-    throw "Core reproducibility check failed. Expected $expectedCoreSha256, received $hash"
-}
-Copy-Item -LiteralPath $built -Destination $destination -Force
-Write-Host "Built and validated $version ($hash)" -ForegroundColor Green
+$source = Join-Path $PSScriptRoot 'vendor\drcom4scut-0.3.2'
+$output = [IO.Path]::GetFullPath($OutputDirectory)
+if ($output -match '[^\x00-\x7F]' -or (Test-Path -LiteralPath $output)) { throw 'Choose a new ASCII-only CLI output directory.' }
+New-Item -ItemType Directory -Path $output | Out-Null
+$toolchain = 'nightly-2026-09-06-x86_64-pc-windows-gnu'
+$details = (& rustc "+$toolchain" --version --verbose | Out-String)
+if ($LASTEXITCODE -ne 0 -or $details -notmatch 'f248f4038796913873f11ca65b1b901e311c8dae') { throw 'Unexpected toolchain' }
+$env:CARGO_TARGET_DIR = Join-Path $output 'target'
+$env:SOURCE_DATE_EPOCH = '1788546015'
+$env:RUSTFLAGS = '-C link-arg=-Wl,--no-insert-timestamp'
+& cargo "+$toolchain" build --manifest-path (Join-Path $source 'Cargo.toml') --locked --release --target x86_64-pc-windows-gnu --bin drcom4scut
+if ($LASTEXITCODE -ne 0) { throw 'CLI build failed' }
+$exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-gnu\release\drcom4scut.exe'
+# --version exits during argument parsing and does not start authentication.
+if ((& $exe --version | Out-String).Trim() -ne 'drcom4scut 0.3.2' -or $LASTEXITCODE -ne 0) { throw 'CLI version mismatch' }
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+Write-Host "CLI 0.3.2 SHA256 $hash $exe"

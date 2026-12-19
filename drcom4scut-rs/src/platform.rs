@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::io::Read;
 use std::thread::JoinHandle;
+#[cfg(test)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -478,16 +479,15 @@ pub fn remove_legacy_run_value() {
 /// Npcap 可用性。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NpcapStatus {
-    /// x64 的 wpcap.dll 可用，核心可直接工作。
+    /// 已检测到可用的 x64 Packet.dll 和驱动服务。
     Available,
-    /// 安装了 Npcap/WinPcap 但缺少 x64 的 wpcap.dll（通常为安装时未勾选
-    /// 「WinPcap API 兼容模式」），对应 UI 提示重装并启用兼容模式。
+    /// 检测到安装痕迹，但当前驱动未通过 x64 可用性检查。
     FoundButNotX64,
     /// 完全未安装，需要引导用户去 NPCAP_DOWNLOAD_URL 下载。
     Missing,
 }
 
-/// 检测本机 Npcap/WinPcap 状态（x64 PE + 受信任系统路径加载 + Packet/pcap 导出）。
+/// 检查 x64 PE、受信任系统路径、Packet 必需导出及驱动服务。
 pub fn npcap_status() -> NpcapStatus {
     use crate::install::driver::{detect_with, DriverStatus, RealDriverHost};
     match detect_with(&RealDriverHost) {
@@ -503,7 +503,8 @@ pub fn npcap_registry_present() -> bool {
         || registry_key_exists(HKEY_LOCAL_MACHINE, WINPCAP_REG_KEY, REG_SAM_FLAGS(0))
 }
 
-/// [`npcap_status`] 的可注入版本：系统根目录由参数给定，便于单元测试。
+/// 仅用于检查目录布局。实际启动时必须调用 [`npcap_status`] 验证导出和服务。
+#[cfg(test)]
 pub fn npcap_status_with(system_root: &Path) -> NpcapStatus {
     let has_x64_dll = npcap_dll_present(system_root);
     let has_registry = registry_key_exists(HKEY_LOCAL_MACHINE, NPCAP_REG_KEY, KEY_WOW64_64KEY)
@@ -511,7 +512,7 @@ pub fn npcap_status_with(system_root: &Path) -> NpcapStatus {
     classify_npcap(has_x64_dll, has_registry)
 }
 
-/// 纯判定逻辑：x64 的 wpcap.dll 优先；注册表能证明装过则视为缺 x64 DLL；否则未安装。
+#[cfg(test)]
 fn classify_npcap(has_x64_dll: bool, has_registry: bool) -> NpcapStatus {
     if has_x64_dll {
         NpcapStatus::Available
@@ -522,16 +523,17 @@ fn classify_npcap(has_x64_dll: bool, has_registry: bool) -> NpcapStatus {
     }
 }
 
-/// 检查 `%SystemRoot%\System32\Npcap\wpcap.dll` 或 `%SystemRoot%\System32\wpcap.dll`。
+/// 检查 `%SystemRoot%\System32\Npcap\Packet.dll` 或 `%SystemRoot%\System32\Packet.dll`。
 ///
 /// 本程序是 64 位进程，`System32` 即真实 64 位系统目录，不涉及 WOW64 重定向。
+#[cfg(test)]
 fn npcap_dll_present(system_root: &Path) -> bool {
     system_root
         .join("System32")
         .join("Npcap")
-        .join("wpcap.dll")
+        .join("Packet.dll")
         .is_file()
-        || system_root.join("System32").join("wpcap.dll").is_file()
+        || system_root.join("System32").join("Packet.dll").is_file()
 }
 
 /// 判断注册表键是否存在。`extra` 可传 `KEY_WOW64_64KEY` 指定 64 位视图。
@@ -651,6 +653,8 @@ mod tests {
         let dir = root.join("System32").join("Npcap");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("wpcap.dll"), b"stub").unwrap();
+        assert!(!npcap_dll_present(&root));
+        std::fs::write(dir.join("Packet.dll"), b"stub").unwrap();
         assert!(npcap_dll_present(&root));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -660,7 +664,7 @@ mod tests {
         let root = temp_system_root("system32");
         let dir = root.join("System32");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("wpcap.dll"), b"stub").unwrap();
+        std::fs::write(dir.join("Packet.dll"), b"stub").unwrap();
         assert!(npcap_dll_present(&root));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -670,7 +674,7 @@ mod tests {
         let root = temp_system_root("absent");
         assert!(!npcap_dll_present(&root));
         // 同名目录不应被误判为 DLL。
-        std::fs::create_dir_all(root.join("System32").join("wpcap.dll")).unwrap();
+        std::fs::create_dir_all(root.join("System32").join("Packet.dll")).unwrap();
         assert!(!npcap_dll_present(&root));
         std::fs::remove_dir_all(&root).unwrap();
     }

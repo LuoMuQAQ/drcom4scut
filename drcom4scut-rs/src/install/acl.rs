@@ -15,7 +15,7 @@ use windows::Win32::Security::{
 
 use super::sid::is_plausible_sid;
 
-/// 安装根、runtime、licenses、uninstall/GUI：SYSTEM+Administrators 完全控制，Users 读执行。
+/// 安装根、licenses、uninstall/GUI：SYSTEM+Administrators 完全控制，Users 读执行。
 pub fn install_tree_sddl() -> String {
     // FA = FILE_ALL_ACCESS；0x1200a9 = FILE_GENERIC_READ|FILE_GENERIC_EXECUTE
     "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)".to_string()

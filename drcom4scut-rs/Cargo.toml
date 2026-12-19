@@ -1,6 +1,6 @@
 [package]
 name = "drcom4scut-gui"
-version = "0.3.12"
+version = "0.4.0"
 edition = "2021"
 description = "校园网认证客户端 GUI（Rust / Win32 原生界面）"
 license = "GPL-3.0-or-later"
@@ -23,8 +23,14 @@ path = "src/bin/uninstall.rs"
 default = []
 # Optional legacy font resources. All release binaries use system fonts.
 embedded-fonts = ["dep:flate2"]
+offline-tests = ["drcom_core/offline-tests"]
+
+[[example]]
+name = "session_smoke"
+required-features = ["offline-tests"]
 
 [dependencies]
+drcom_core = { package = "drcom4scut", path = "../drcom4scut_0.3.1/vendor/drcom4scut-0.3.2", default-features = false, features = ["log4rs"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -36,7 +42,6 @@ windows = { version = "0.61", features = [
     "Win32_Security_WinTrust",
     "Win32_System_Threading",
     "Win32_System_Services",
-    "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
     "Win32_System_LibraryLoader",
@@ -69,6 +74,6 @@ flate2 = { version = "1", optional = true }
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
 overflow-checks = false

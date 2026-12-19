@@ -3,12 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use chrono::{Local, NaiveTime};
 use crossbeam_channel::{Receiver, Select, Sender, bounded};
-use pnet::datalink::MacAddr;
+use pnet_base::MacAddr;
 use rand::random;
 
-const SEC: Duration = Duration::from_secs(1);
 // Preserve the old maximum idle sleep for worker liveness checks. Packet and
 // control events do not wait for this timer; a panic may not send any signal.
 const WORKER_CHECK_INTERVAL: Duration = Duration::from_millis(10);
@@ -86,17 +84,6 @@ pub fn get_mac(data: &mut Bytes) -> MacAddr {
     mac.4 = data.get_u8();
     mac.5 = data.get_u8();
     mac
-}
-
-#[inline]
-pub fn sleep_at(time: NaiveTime) {
-    let mut dt = Local::now().date_naive().and_time(time);
-    while dt < Local::now().naive_local() {
-        dt += chrono::Duration::days(1);
-    }
-    while dt > Local::now().naive_local() {
-        std::thread::sleep(SEC);
-    }
 }
 
 #[inline]

@@ -55,10 +55,4 @@ mod tests {
         assert!(!is_amd64_pe(b""));
         assert!(!is_amd64_pe(&synthetic_pe(IMAGE_FILE_MACHINE_I386)));
     }
-
-    #[test]
-    fn embedded_core_is_amd64() {
-        let bytes = crate::coreproc::CORE_BYTES;
-        assert!(is_amd64_pe(bytes), "嵌入核心必须是 x64 PE");
-    }
 }

@@ -142,6 +142,7 @@ fn worker_main(dir: PathBuf, nonce: String) -> i32 {
         if origin::cancel_requested(&dir) {
             return Err("安装已取消。".into());
         }
+        let mut migration_notice = None;
         if driver_only {
             let state = identity::load_state(&opts.install_dir.join("install-state.json"))?;
             if !identity::state_matches_dir(&state, &opts.install_dir) {
@@ -150,7 +151,7 @@ fn worker_main(dir: PathBuf, nonce: String) -> i32 {
         } else {
             progress(&dir, 8, "正在准备安装文件…");
             let payload = flow::default_payload()?;
-            flow::install_package(
+            migration_notice = flow::install_package(
                 &opts,
                 &source,
                 &payload,
@@ -161,13 +162,17 @@ fn worker_main(dir: PathBuf, nonce: String) -> i32 {
         // Executed as administrator: cache must not be replaceable by normal users.
         let cache = opts.install_dir.join(format!(".npcap-setup-{nonce}"));
         acl::create_dir_with_sddl(&cache, &acl::data_container_sddl())?;
-        let (driver, need_reboot, message) = driver_flow::ensure_driver(
+        let (driver, need_reboot, mut message) = driver_flow::ensure_driver(
             &driver::RealDriverHost,
             &opts,
             &cache,
             &mut |p| progress(&dir, p.percent, &p.message),
             &|| origin::cancel_requested(&dir),
         );
+        if let Some(notice) = migration_notice {
+            message.push('\n');
+            message.push_str(&notice);
+        }
         let _ = std::fs::remove_dir_all(&cache);
         let launch = opts.launch_after
             && driver_flow::ready(&driver)

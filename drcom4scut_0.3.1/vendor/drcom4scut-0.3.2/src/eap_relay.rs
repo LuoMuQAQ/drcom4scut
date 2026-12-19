@@ -18,6 +18,11 @@ struct Inner {
 }
 
 impl EapRelay {
+    /// A new EAP login has started. Retain any already delivered invalidation
+    /// but never replay an earlier generation's control into a new login.
+    pub fn begin_authentication(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).latest = None;
+    }
     pub fn subscribe(&self) -> Receiver<ChannelData> {
         let (tx, rx) = unbounded();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -106,6 +111,28 @@ mod tests {
             relay.publish(success(4));
             assert_eq!(rx.recv().unwrap().data, vec![4; 16]);
         }
+    }
+
+    #[test]
+    fn new_eap_login_clears_replay_without_reusing_old_udp_inbox() {
+        let relay = EapRelay::default();
+        relay.publish(success(1));
+        let retired = relay.subscribe();
+        assert_eq!(retired.try_recv().unwrap().data, vec![1; 16]);
+        relay.publish(ChannelData {
+            state: State::Sleep,
+            data: Vec::new(),
+        });
+        relay.begin_authentication();
+        let current = relay.subscribe();
+        assert!(current.try_recv().is_err());
+        relay.publish(success(2));
+        assert_eq!(current.try_recv().unwrap().data, vec![2; 16]);
+        assert!(matches!(retired.try_recv().unwrap().state, State::Sleep));
+        assert!(matches!(
+            retired.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

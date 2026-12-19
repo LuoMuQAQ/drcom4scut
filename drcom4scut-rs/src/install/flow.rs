@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::acl::{self, apply_install_tree, apply_user_data, create_dir_with_sddl};
+use super::acl::{self, apply_install_tree};
 use super::driver::DriverHost;
 use super::identity::{self, new_install_id, InstallState};
 use super::knownfolder;
@@ -15,7 +15,6 @@ use super::shortcuts;
 use super::transaction::Transaction;
 use super::validate::{self, PathReject};
 use super::{GUI_EXE_NAME, UNINSTALL_EXE_NAME};
-use crate::coreproc::{CORE_BYTES, CORE_SHA256};
 
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
@@ -118,6 +117,40 @@ pub fn prepare_install_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn prepare_user_data(tx: &mut Transaction, sid: &str, skip_acl: bool) -> Result<(), String> {
+    let user_acl = acl::user_data_sddl(sid)?;
+    let container_acl = acl::data_container_sddl();
+    let data = tx.dest.join("data");
+    let users = data.join("users");
+    let user = users.join(sid);
+    // The config directory is sufficient for user_data_ready. The GUI writes
+    // .ready as the user, so a failed install leaves no marker in user data.
+    for (path, sddl) in [
+        (data, Some(&container_acl)),
+        (users, Some(&container_acl)),
+        (user.clone(), Some(&user_acl)),
+        (user.join("config"), None),
+        (user.join("logs"), None),
+    ] {
+        validate::reject_reparse_in_chain(&path).map_err(|e| e.message())?;
+        let acl = sddl.filter(|_| !skip_acl);
+        if path.is_dir() {
+            if let Some(sddl) = acl {
+                acl::apply_sddl(&path, sddl)?;
+            }
+            continue;
+        }
+        if let Some(sddl) = acl {
+            acl::create_new_secure_dir(&path, sddl)?;
+        } else {
+            std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+        }
+        // Rollback removes only empty directories created by this attempt.
+        tx.journal.created_dirs.push(path.to_string_lossy().into_owned());
+    }
+    Ok(())
+}
+
 pub fn install_files(
     opts: &InstallOptions,
     origin: &Origin,
@@ -126,50 +159,61 @@ pub fn install_files(
 ) -> Result<InstallState, String> {
     let dir = &opts.install_dir;
     prepare_install_dir(dir)?;
+    let previous = identity::load_state(&dir.join("install-state.json")).ok();
+    let old_core = previous.as_ref().and_then(|s| s.verified_legacy_core(dir));
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建安装目录：{e}"))?;
     if !skip_acl {
         apply_install_tree(dir)?;
     }
+
+    let mut state = InstallState::new(dir, &origin.sid, &new_install_id());
+    if let Some(previous) = &previous {
+        state.install_id.clone_from(&previous.install_id);
+        state.origin_sid.clone_from(&previous.origin_sid);
+        state.driver_status.clone_from(&previous.driver_status);
+    }
+    state.desktop_shortcut = opts.desktop_shortcut;
+    state.start_menu_shortcut = opts.start_menu_shortcut;
     let mut tx = Transaction::begin(dir)?;
-    tx.stage_file(GUI_EXE_NAME, &payload.gui)?;
-    tx.stage_file(UNINSTALL_EXE_NAME, &payload.uninstall)?;
-    tx.stage_file(&format!("runtime/{CORE_SHA256}/drcom4scut.exe"), CORE_BYTES)?;
-    tx.stage_file("licenses/NOTICE.txt", &payload.notice)?;
-    tx.stage_file("licenses/GPL-3.0.txt", &payload.gpl)?;
-    tx.stage_file("licenses/lucide-LICENSE", &payload.lucide)?;
-    if let Err(e) = tx.commit() {
-        let _ = tx.rollback();
+    let result = (|| {
+        tx.stage_file(GUI_EXE_NAME, &payload.gui)?;
+        tx.stage_file(UNINSTALL_EXE_NAME, &payload.uninstall)?;
+        tx.stage_file("licenses/NOTICE.txt", &payload.notice)?;
+        tx.stage_file("licenses/GPL-3.0.txt", &payload.gpl)?;
+        tx.stage_file("licenses/lucide-LICENSE", &payload.lucide)?;
+        tx.stage_file(
+            "install-state.json",
+            &serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,
+        )?;
+        prepare_user_data(&mut tx, &origin.sid, skip_acl)?;
+        tx.commit()
+    })();
+    if let Err(e) = result {
+        tx.rollback()
+            .map_err(|rollback| format!("{e}；回滚失败：{rollback}"))?;
         return Err(e);
     }
     if !skip_acl {
         let _ = apply_install_tree(&dir.join(GUI_EXE_NAME));
         let _ = apply_install_tree(&dir.join(UNINSTALL_EXE_NAME));
-        let runtime = dir.join("runtime");
-        let _ = apply_install_tree(&runtime);
-        let core_dir = runtime.join(CORE_SHA256);
-        let _ = apply_install_tree(&core_dir);
-        let _ = apply_install_tree(&core_dir.join("drcom4scut.exe"));
-        let licenses = dir.join("licenses");
-        let _ = apply_install_tree(&licenses);
-        let data = dir.join("data");
-        create_dir_with_sddl(&data, &acl::data_container_sddl())?;
-        let users = data.join("users");
-        create_dir_with_sddl(&users, &acl::data_container_sddl())?;
-        let user_dir = users.join(&origin.sid);
-        std::fs::create_dir_all(&user_dir).map_err(|e| e.to_string())?;
-        apply_user_data(&user_dir, &origin.sid)?;
-        crate::paths::mark_user_data_ready(&user_dir).map_err(|e| e.to_string())?;
-    } else {
-        let user_dir = dir.join("data").join("users").join(&origin.sid);
-        let _ = crate::paths::mark_user_data_ready(&user_dir);
-    }
-
-    let mut state = InstallState::new(dir, &origin.sid, &new_install_id());
-    state.desktop_shortcut = opts.desktop_shortcut;
-    state.start_menu_shortcut = opts.start_menu_shortcut;
-    identity::save_state(&dir.join("install-state.json"), &state)?;
-    if !skip_acl {
+        let _ = apply_install_tree(&dir.join("licenses"));
         let _ = apply_install_tree(&dir.join("install-state.json"));
+    }
+    // A v1 core is removed only after the v2 payload and marker are committed.
+    if let Some(path) = old_core {
+        if previous
+            .as_ref()
+            .and_then(|s| s.verified_legacy_core(dir))
+            .as_ref()
+            == Some(&path)
+        {
+            if std::fs::remove_file(&path).is_ok() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+                let _ = std::fs::remove_dir(dir.join("runtime"));
+            }
+        }
     }
     Ok(state)
 }
@@ -210,7 +254,7 @@ pub fn create_shortcuts(opts: &InstallOptions) -> Result<(), String> {
 }
 
 pub fn register_uninstall(opts: &InstallOptions, payload: &Payload) -> Result<(), String> {
-    let size_kb = ((payload.gui.len() + payload.uninstall.len() + CORE_BYTES.len()) / 1024) as u32;
+    let size_kb = ((payload.gui.len() + payload.uninstall.len()) / 1024) as u32;
     registry::write_uninstall_key(&opts.install_dir, size_kb.max(1), None)
 }
 
@@ -222,7 +266,7 @@ pub fn install_package(
     payload: &Payload,
     report: &mut dyn FnMut(u32, &str),
     cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if cancelled() {
         return Err("安装已取消。".into());
     }
@@ -232,11 +276,18 @@ pub fn install_package(
     }
     report(16, "正在清理旧安装残留…");
     prepare_install_dir(&opts.install_dir)?;
+    let legacy_path = identity::load_state(&opts.install_dir.join("install-state.json"))
+        .ok()
+        .and_then(|s| s.legacy_core_relative())
+        .map(|rel| opts.install_dir.join(rel));
     report(25, "正在安装校园网客户端…");
     install_files(opts, source, payload, false)?;
     report(58, "正在创建快捷方式和卸载入口…");
     create_shortcuts(opts)?;
-    register_uninstall(opts, payload)
+    register_uninstall(opts, payload)?;
+    Ok(legacy_path
+        .filter(|p| p.exists())
+        .map(|p| format!("旧核心文件未确认归属或仍被占用，已保留：{}", p.display())))
 }
 
 pub fn run_driver_step<H: DriverHost>(
@@ -345,20 +396,20 @@ fn preflight_owned(plan: &UninstallPlan) -> Result<(), String> {
     validate::reject_reparse_in_chain(&plan.install_dir.join("install-state.json"))
         .map_err(|e| e.message())?;
     let current = identity::load_state(&plan.install_dir.join("install-state.json"))?;
-    if current.install_id != plan.state.install_id
-        || !identity::state_matches_dir(&current, &plan.install_dir)
-    {
+    if current != plan.state || !identity::state_matches_dir(&current, &plan.install_dir) {
         return Err("安装身份已经改变，请重新启动安装或卸载。".into());
     }
     for name in [
         GUI_EXE_NAME,
         UNINSTALL_EXE_NAME,
         "install-state.json",
-        "runtime",
         "licenses",
         "data",
     ] {
         validate::reject_reparse_tree(&plan.install_dir.join(name))?;
+    }
+    if let Some(path) = plan.state.legacy_core_relative() {
+        validate::reject_reparse_in_chain(&plan.install_dir.join(path)).map_err(|e| e.message())?;
     }
     for entry in std::fs::read_dir(&plan.install_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -378,9 +429,27 @@ pub fn delete_owned(plan: &UninstallPlan) -> Vec<String> {
     let mut leftover = Vec::new();
     let dir = &plan.install_dir;
     remove_file_owned(dir.join(GUI_EXE_NAME), &mut leftover);
-    for name in ["runtime", "licenses", "data"] {
-        remove_tree_owned(dir.join(name), &mut leftover);
+    if let Some(core) = plan.state.verified_legacy_core(dir) {
+        remove_file_owned(core.clone(), &mut leftover);
+        if let Some(parent) = core.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        let _ = std::fs::remove_dir(dir.join("runtime"));
+    } else if let Some(relative) = plan.state.legacy_core_relative() {
+        let path = dir.join(relative);
+        if path.exists() {
+            leftover.push(format!("旧核心文件哈希不符，未删除：{}", path.display()));
+        }
     }
+    for file in [
+        "licenses/NOTICE.txt",
+        "licenses/GPL-3.0.txt",
+        "licenses/lucide-LICENSE",
+    ] {
+        remove_file_owned(dir.join(file), &mut leftover);
+    }
+    let _ = std::fs::remove_dir(dir.join("licenses"));
+    remove_tree_owned(dir.join("data"), &mut leftover);
     match std::fs::read_dir(dir) {
         Ok(rd) => {
             for entry in rd {
@@ -598,6 +667,26 @@ mod tests {
         }
     }
     #[test]
+    fn failed_first_install_leaves_an_empty_retryable_directory() {
+        let dest = tmp("retry");
+        let source = origin("S-1-5-21-1-2-3-1001");
+        let mut tx = Transaction::begin(&dest).unwrap();
+        tx.stage_file(GUI_EXE_NAME, b"gui").unwrap();
+        tx.stage_file("install-state.json", b"marker").unwrap();
+        prepare_user_data(&mut tx, &source.sid, true).unwrap();
+        let conflict = dest.join("install-state.json");
+        std::fs::create_dir(&conflict).unwrap();
+        assert!(tx.commit().is_err());
+        tx.rollback().unwrap();
+        std::fs::remove_dir(conflict).unwrap();
+        assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
+        let opts = InstallOptions { install_dir: dest.clone(), ..Default::default() };
+        install_files(&opts, &source, &payload(), true).unwrap();
+        assert!(dest.join("data/users").join(source.sid).join("config").is_dir());
+        std::fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[test]
     fn cancelled_shared_install_does_not_write_files_or_report_progress() {
         let dest = tmp("cancelled-shared-install");
         let marker = dest.join("keep.txt");
@@ -757,11 +846,8 @@ mod tests {
         opts.install_dir = dest.clone();
         let state = install_files(&opts, &origin("S-1-5-21-1-2-3-1001"), &payload(), true).unwrap();
         assert!(dest.join(GUI_EXE_NAME).is_file());
-        assert!(dest
-            .join("runtime")
-            .join(CORE_SHA256)
-            .join("drcom4scut.exe")
-            .is_file());
+        assert!(!dest.join("runtime").exists());
+        assert_eq!(state.state_version, 2);
         std::fs::write(dest.join("user-notes.txt"), b"keep me").unwrap();
         let plan = UninstallPlan {
             install_dir: dest.clone(),
@@ -786,7 +872,8 @@ mod tests {
         let state = install_files(&opts, &o, &payload(), true).unwrap();
         std::fs::write(dest.join("drcom4scutGUI.bak-upgrade"), b"old-gui").unwrap();
         std::fs::write(dest.join("uninstall.bak-upgrade"), b"old-un").unwrap();
-        let hash_dir = dest.join("runtime").join(CORE_SHA256);
+        let hash_dir = dest.join("runtime").join("third-party");
+        std::fs::create_dir_all(&hash_dir).unwrap();
         std::fs::write(hash_dir.join("drcom4scut.bak-upgrade"), b"old-core").unwrap();
         let cache = dest.join(".npcap-setup-deadbeef");
         std::fs::create_dir_all(&cache).unwrap();
@@ -802,7 +889,9 @@ mod tests {
             state,
         });
         assert!(leftover.is_empty(), "{leftover:?}");
-        assert!(!dest.join("runtime").exists());
+        assert!(dest
+            .join("runtime/third-party/drcom4scut.bak-upgrade")
+            .exists());
         assert!(!dest.join("licenses").exists());
         assert!(!dest.join("data").exists());
         assert!(!dest.join("drcom4scutGUI.bak-upgrade").exists());
@@ -877,6 +966,72 @@ mod tests {
         assert_eq!(std::fs::read(&data).unwrap(), b"user-secret");
         assert_eq!(std::fs::read(dest.join(GUI_EXE_NAME)).unwrap(), b"gui-v2");
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn v1_upgrade_commits_v2_and_removes_only_verified_old_core() {
+        let dest = tmp("v1-migration");
+        let opts = InstallOptions {
+            install_dir: dest.clone(),
+            ..Default::default()
+        };
+        let o = origin("S-1-5-21-9");
+        let mut old = install_files(&opts, &o, &payload(), true).unwrap();
+        old.state_version = 1;
+        old.version = "0.3.12".into();
+        let bytes = b"synthetic legacy image";
+        old.core_sha256 = Some(super::super::driver::sha256_hex(bytes));
+        let relative = old.legacy_core_relative().unwrap();
+        old.owned_files.insert(3, relative.clone());
+        old.owned_dirs.insert(0, "runtime".into());
+        let legacy = dest.join(relative);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, bytes).unwrap();
+        let stranger = dest.join("runtime/unknown/drcom4scut.exe");
+        std::fs::create_dir_all(stranger.parent().unwrap()).unwrap();
+        std::fs::write(&stranger, b"unowned").unwrap();
+        let marker = dest.join("install-state.json");
+        identity::save_state(&marker, &old).unwrap();
+        assert_eq!(identity::load_state(&marker).unwrap(), old);
+        assert_eq!(
+            crate::paths::detect_context_from(&dest, &o.sid).kind,
+            crate::paths::AppModeKind::Installed
+        );
+        let data = dest.join("data/users").join(&o.sid).join("settings.v1.dat");
+        std::fs::write(&data, b"synthetic DPAPI bytes").unwrap();
+        // An occupied identity file must roll all changed payloads back.
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&marker)
+            .unwrap();
+        let mut replacement = payload();
+        replacement.gui = b"replacement".to_vec();
+        assert!(install_files(&opts, &o, &replacement, true).is_err());
+        drop(locked);
+        assert_eq!(identity::load_state(&marker).unwrap(), old);
+        assert_eq!(
+            std::fs::read(dest.join(GUI_EXE_NAME)).unwrap(),
+            payload().gui
+        );
+        assert!(legacy.exists());
+        let state = install_files(&opts, &o, &replacement, true).unwrap();
+        assert_eq!(state.state_version, 2);
+        assert_eq!(state.install_id, old.install_id);
+        assert!(!std::fs::read_to_string(&marker)
+            .unwrap()
+            .contains("coreSha256"));
+        assert_eq!(std::fs::read(&data).unwrap(), b"synthetic DPAPI bytes");
+        assert!(!legacy.exists());
+        assert!(stranger.exists());
+        assert!(delete_owned(&UninstallPlan {
+            install_dir: dest.clone(),
+            state
+        })
+        .is_empty());
+        assert!(stranger.exists());
+        std::fs::remove_dir_all(dest).unwrap();
     }
 
     #[test]

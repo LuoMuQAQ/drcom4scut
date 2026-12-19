@@ -1,6 +1,6 @@
 use crate::util::{ip_to_vec, put_mac};
 use bytes::{BufMut, BytesMut};
-use pnet::datalink::MacAddr;
+use pnet_base::MacAddr;
 use std::cmp::min;
 use std::mem::size_of;
 use std::net::IpAddr;

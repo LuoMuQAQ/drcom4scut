@@ -22,7 +22,7 @@ impl Default for LinkState {
 }
 
 /// 持久化设置。字段顺序与 JSON 名不得更改：既有 `settings.v1.dat` 依赖 camelCase 名称。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default)]
@@ -42,6 +42,17 @@ pub struct Settings {
     pub start_with_windows: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("auto_login", &self.auto_login)
+            .field("remember_password", &self.remember_password)
+            .field("start_with_windows", &self.start_with_windows)
+            .field("minimize_to_tray", &self.minimize_to_tray)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_true() -> bool {

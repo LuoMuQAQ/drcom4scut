@@ -1,14 +1,14 @@
-# drcom4scut Windows GUI 0.3.12
+# drcom4scut Windows GUI 0.4.0（本地开发版）
 
 基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 图形客户端。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
 
-Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，沿用上一版认证核心和设置格式。
+Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，认证、心跳、托盘和主窗口在同一进程中运行，保留既有认证协议及设置格式。
 
 ## 下载和安装
 
-前往 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest)，下载 **drcom4scut-Setup-0.3.12.exe** 安装版。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
+0.4.0 尚未发布。本地构建产物为 **drcom4scut-Setup-0.4.0.exe** 安装版；历史发行可在 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest) 查询。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
 
-也提供 **drcom4scut-Portable-0.3.12-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+也提供 **drcom4scut-Portable-0.4.0-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -17,7 +17,7 @@ Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，沿用上一版�
 在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\drcom4scut-Setup-0.3.12.exe `
+$p = Start-Process -FilePath .\drcom4scut-Setup-0.4.0.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -51,18 +51,18 @@ Get-Content .\install-result.json
 - 静默自启不创建窗口，也不加载字体、位图、DC 或 GDI+；启用“保留系统托盘”后关闭窗口会释放全部 UI 资源。最小化保留窗口。
 - 客户端默认申请管理员权限，可配置以最高权限运行的登录自启计划任务；自启时静默后台运行，任务栏尚未就绪时持续重试托盘，不弹出主窗口或启动提示。双击托盘或手动打开程序后显示窗口。
 - 核心内部自动恢复，外层提供停滞检测和退避；只有 UDP 心跳成功才判定完整连接健康，EAP 心跳无法掩盖 UDP 停滞。EAP 认证成功后界面显示已连接。正常心跳和夜间定时等待不会被周期重启。
-- 关闭、断开或结束 GUI 进程时，核心先发送 EAPOL-Logoff 再退出；核心崩溃不会连带退出 GUI。
-- 密码设置使用 Windows DPAPI 保护，凭据通过子进程环境传入核心，不放在命令行中；核心不会在启动日志中输出密码。
-- 安装版核心、设置及日志位于安装目录的 `runtime` 和 `data/users/<Windows SID>`。
+- 正常断开或退出时，取消并回收当前会话，尽力发送一次结束会话的 EAPOL-Logoff；断开后仍可切换账号和网卡再次连接。驱动永久阻塞时等待资源回收。强制结束、进程级崩溃或断电无法保证下线或界面存活。
+- 密码设置使用 Windows DPAPI 保护，凭据通过进程内不可变会话配置提交，不使用命令行或子进程环境；日志与结构化连接状态独立。
+- 安装版设置、配置及日志位于 `data/users/<Windows SID>`。新安装身份为 v2；从 v1 覆盖升级保留用户数据，按身份和哈希清理旧核心，不再创建 runtime 核心文件。
 - 卸载时清理本安装的数据、快捷方式和 Windows 卸载入口。默认保留共享网络驱动，静默卸载也保留驱动。
 - 卸载器根据检测结果显示“卸载 Npcap 驱动”或“卸载 WinPcap 驱动”。勾选后，确认页会提示对其他软件的影响。客户端清理成功后，卸载器会核验标准安装路径下登记的官方卸载程序及其发布者签名，再打开向导。请按向导完成卸载。未找到或无法核验官方程序时，可在 Windows 设置的“已安装的应用”中单独处理。
 - 安装与卸载共用维护锁；校验产品身份、清理路径和重解析点；清理失败保留重试入口。
 
 ## 版本与来源
 
-Windows GUI、安装包和便携版的版本号为 **0.3.12**。
+Windows GUI、安装包和便携版的版本号为 **0.4.0**（本地构建，未发布）。
 
-内嵌认证核心基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），在上游之外加入环境变量凭据、移除密码日志，以及 GUI 退出时发送 EAPOL-Logoff 并随 GUI 结束。核心保持真实版本号，与 GUI 的发行版本独立；见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`。
+进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；本轮验收见 `drcom4scut-rs/SINGLE_PROCESS_REPORT.md`。
 
 界面验证、资源测量和开关窗口压力测试见[原生界面测试报告](drcom4scut-rs/NATIVE_UI_REPORT.md)。
 
@@ -89,9 +89,9 @@ powershell -NoProfile -File scripts/measure-footprint.ps1
 powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 ```
 
-临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。内嵌核心的对应源码和可复现构建说明见 `drcom4scut-rs/BUILD.txt`。
+临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。进程内认证库及构建说明见 `drcom4scut-rs/BUILD.txt`。
 
-除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
+历史 0.3.10 验证（不代表 0.4.0 实测）：除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
 
 ## 许可证
 

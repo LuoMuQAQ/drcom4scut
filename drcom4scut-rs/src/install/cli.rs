@@ -140,7 +140,9 @@ fn install(options: &Options) -> Result<InstallResult, Failure> {
     require_driver(driver::detect_with(&driver::RealDriverHost)).map_err(failure)?;
     let payload = flow::default_payload().map_err(failure)?;
     let source = origin::capture_current_origin(&origin::new_nonce()).map_err(failure)?;
-    flow::install_package(&opts, &source, &payload, &mut |_, _| {}, &|| false).map_err(failure)?;
+    let migration_notice =
+        flow::install_package(&opts, &source, &payload, &mut |_, _| {}, &|| false)
+            .map_err(failure)?;
     if options.launch {
         std::process::Command::new(opts.install_dir.join(super::GUI_EXE_NAME))
             .arg(crate::platform::AUTOSTART_ARG)
@@ -157,7 +159,10 @@ fn install(options: &Options) -> Result<InstallResult, Failure> {
         version: super::APP_VERSION.into(),
         driver: "available".into(),
         need_reboot: false,
-        message: "安装完成。".into(),
+        message: migration_notice.map_or_else(
+            || "安装完成。".into(),
+            |notice| format!("安装完成。\n{notice}"),
+        ),
         launch: options.launch,
     })
 }

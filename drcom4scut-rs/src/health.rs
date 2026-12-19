@@ -1,9 +1,7 @@
 //! Allow internal retries, but bound prolonged failure without UDP heartbeat evidence.
-//! Timers use monotonic time; sleeping and unreadable logs grant a fresh grace.
-use crate::{
-    logparse::{classify, Signal},
-    model::LinkState,
-};
+//! Timers use monotonic time. Resume and snapshot outages grant fresh grace.
+use crate::model::LinkState;
+use drcom_core::{SessionSnapshot, SessionStatus};
 use std::time::{Duration, Instant};
 const STALE: Duration = Duration::from_secs(180);
 const UNHEALTHY_LIMIT: Duration = Duration::from_secs(600);
@@ -20,6 +18,9 @@ pub struct HealthMonitor {
     eap_authenticated: bool,
     scheduled_wait: bool,
     state: LinkState,
+    last_sequence: Option<u64>,
+    session_id: Option<u64>,
+    grace_since: Instant,
 }
 pub struct HealthDecision {
     pub state: LinkState,
@@ -79,64 +80,48 @@ impl HealthMonitor {
             eap_authenticated: false,
             scheduled_wait: false,
             state: LinkState::Connecting,
+            last_sequence: None,
+            session_id: None,
+            grace_since: now,
         }
     }
-    pub fn observe(&mut self, now: Instant, lines: Option<&[String]>) -> HealthDecision {
-        // Sleep/resume and a blocked UI timer are not evidence of a dead core.
-        if now.duration_since(self.last_poll) > POLL_GAP {
+    pub fn observe_snapshot(
+        &mut self,
+        now: Instant,
+        snapshot: Option<&SessionSnapshot>,
+    ) -> HealthDecision {
+        if now.duration_since(self.last_poll) > POLL_GAP || snapshot.is_none() {
+            self.grace_since = now;
             self.last_activity = now;
             self.recovery_since = now;
             self.last_health = None;
             self.healthy_since = None;
         }
         self.last_poll = now;
-        if let Some(lines) = lines {
-            for line in lines {
-                if line.trim().is_empty() {
-                    continue;
+        if let Some(s) = snapshot {
+            if self.session_id.is_none_or(|id| id == s.id)
+                && self
+                    .last_sequence
+                    .is_none_or(|sequence| s.sequence > sequence)
+            {
+                self.session_id = Some(s.id);
+                self.last_sequence = Some(s.sequence);
+                if let Some(activity) = s.last_activity {
+                    self.observed_activity = true;
+                    self.last_activity = activity.max(self.grace_since);
                 }
-                self.last_activity = now;
-                self.observed_activity = true;
-                match classify(line) {
-                    Signal::Healthy if line.contains("Heartbeat done") => {
-                        self.eap_authenticated = true;
-                        self.last_health = Some(now);
-                        self.recovery_since = now;
-                        self.healthy_since.get_or_insert(now);
-                        self.scheduled_wait = false;
-                        self.state = LinkState::Online;
-                    }
-                    Signal::Healthy => {
-                        // EAP success/Identity heartbeats do not prove the UDP session is alive.
-                        self.eap_authenticated = true;
-                    }
-                    Signal::Error => {
-                        self.healthy_since = None;
-                        self.state = LinkState::Degraded;
-                    }
-                    Signal::Waiting => {
-                        self.healthy_since = None;
-                        self.scheduled_wait = true;
-                        self.state = LinkState::Waiting;
-                        self.recovery_since = now;
-                    }
-                    Signal::Other
-                        if line.contains("Will try reconnect in")
-                            || line.contains("Will try restart in")
-                            || line.contains("Can't get ethernet device") =>
-                    {
-                        self.healthy_since = None;
-                        self.scheduled_wait = false;
-                        self.state = LinkState::Degraded;
-                    }
-                    _ => {}
-                }
+                self.recovery_since = s.recovery_since.max(self.grace_since);
+                self.last_health = s.last_health.filter(|t| *t >= self.grace_since);
+                self.healthy_since = s.healthy_since.map(|t| t.max(self.grace_since));
+                self.eap_authenticated = s.authenticated;
+                self.scheduled_wait = s.status == SessionStatus::ScheduledWait;
+                self.state = match s.status {
+                    SessionStatus::Healthy => LinkState::Online,
+                    SessionStatus::Recovering | SessionStatus::Stopping => LinkState::Degraded,
+                    SessionStatus::ScheduledWait => LinkState::Waiting,
+                    _ => LinkState::Connecting,
+                };
             }
-        } else {
-            // Log access failure must never turn into a destructive restart.
-            self.last_activity = now;
-            self.recovery_since = now;
-            self.healthy_since = None;
         }
         let fresh_health = self
             .last_health
@@ -150,12 +135,12 @@ impl HealthMonitor {
         }
         HealthDecision {
             state: self.state,
-            restart_stalled: lines.is_some()
+            restart_stalled: snapshot.is_some()
                 && !self.scheduled_wait
                 && ((self.observed_activity && now.duration_since(self.last_activity) > STALE)
                     || (self.eap_authenticated && now.duration_since(self.recovery_since) > STALE)
                     || now.duration_since(self.recovery_since) > UNHEALTHY_LIMIT),
-            monitoring_unavailable: lines.is_none(),
+            monitoring_unavailable: snapshot.is_none(),
             stable: fresh_health
                 && self.state == LinkState::Online
                 && self
@@ -169,32 +154,172 @@ impl HealthMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn observe(m: &mut HealthMonitor, t: Instant, s: &str) -> HealthDecision {
-        m.observe(t, Some(&s.lines().map(str::to_owned).collect::<Vec<_>>()))
+
+    #[test]
+    fn recovery_grace_requires_a_poll_gap_strictly_greater_than_thirty_seconds() {
+        let t = Instant::now();
+        for gap in [30u64, 31] {
+            let mut monitor = HealthMonitor::new(t);
+            let mut snapshot = SessionSnapshot {
+                id: 1,
+                sequence: 1,
+                status: SessionStatus::Starting,
+                last_activity: None,
+                last_health: None,
+                healthy_since: None,
+                recovery_since: t,
+                authenticated: false,
+                outcome: None,
+            };
+            snapshot.record(SessionStatus::Healthy, t);
+            monitor.observe_snapshot(t, Some(&snapshot));
+            let boundary = if gap == 31 { 211 } else { 180 };
+            for second in gap..=212 {
+                let decision =
+                    monitor.observe_snapshot(t + Duration::from_secs(second), Some(&snapshot));
+                assert_eq!(
+                    decision.restart_stalled,
+                    second > boundary,
+                    "gap={gap} second={second}"
+                );
+                assert!(!decision.stable);
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_wait_explicitly_ends_and_restores_stall_detection() {
+        let t = Instant::now();
+        let mut monitor = HealthMonitor::new(t);
+        let mut snapshot = SessionSnapshot {
+            id: 1,
+            sequence: 1,
+            status: SessionStatus::Starting,
+            last_activity: None,
+            last_health: None,
+            healthy_since: None,
+            recovery_since: t,
+            authenticated: false,
+            outcome: None,
+        };
+        snapshot.record(SessionStatus::Authenticated, t);
+        snapshot.record(SessionStatus::ScheduledWait, t);
+        assert_eq!(
+            monitor.observe_snapshot(t, Some(&snapshot)).state,
+            LinkState::Waiting
+        );
+        for second in (2..=3600).step_by(2) {
+            assert!(
+                !monitor
+                    .observe_snapshot(t + Duration::from_secs(second), Some(&snapshot))
+                    .restart_stalled
+            );
+        }
+        snapshot.sequence += 1;
+        snapshot.record(SessionStatus::Authenticating, t + Duration::from_secs(3600));
+        for delay in (0..=182).step_by(2) {
+            let decision =
+                monitor.observe_snapshot(t + Duration::from_secs(3600 + delay), Some(&snapshot));
+            assert_eq!(decision.state, LinkState::Degraded);
+            assert_eq!(decision.restart_stalled, delay > 180);
+        }
+    }
+    #[test]
+    fn repeated_and_out_of_order_snapshots_cannot_restore_health() {
+        let now = Instant::now();
+        let mut m = HealthMonitor::new(now);
+        let mut snapshot = SessionSnapshot {
+            id: 10,
+            sequence: 1,
+            status: SessionStatus::Starting,
+            last_activity: None,
+            last_health: None,
+            healthy_since: None,
+            recovery_since: now,
+            authenticated: false,
+            outcome: None,
+        };
+        snapshot.record(SessionStatus::Healthy, now);
+        let old = snapshot.clone();
+        assert_eq!(
+            m.observe_snapshot(now, Some(&snapshot)).state,
+            LinkState::Online
+        );
+        snapshot.sequence += 1;
+        snapshot.record(SessionStatus::Recovering, now + Duration::from_secs(2));
+        assert_eq!(
+            m.observe_snapshot(now + Duration::from_secs(2), Some(&snapshot))
+                .state,
+            LinkState::Degraded
+        );
+        assert_eq!(
+            m.observe_snapshot(now + Duration::from_secs(4), Some(&old))
+                .state,
+            LinkState::Degraded
+        );
+        let mut foreign = old;
+        foreign.id = 9;
+        foreign.sequence = 100;
+        assert_eq!(
+            m.observe_snapshot(now + Duration::from_secs(6), Some(&foreign))
+                .state,
+            LinkState::Degraded
+        );
+    }
+    fn observe(m: &mut HealthMonitor, t: Instant, event: Option<SessionStatus>) -> HealthDecision {
+        // Produce the same cumulative fields as the protocol snapshot, using a synthetic clock.
+        let mut s = SessionSnapshot {
+            id: 1,
+            sequence: m.last_sequence.map_or(0, |n| n + 1),
+            status: match m.state {
+                LinkState::Online => SessionStatus::Healthy,
+                LinkState::Degraded => SessionStatus::Recovering,
+                LinkState::Waiting => SessionStatus::ScheduledWait,
+                _ => SessionStatus::Authenticating,
+            },
+            last_activity: m.observed_activity.then_some(m.last_activity),
+            last_health: m.last_health,
+            healthy_since: m.healthy_since,
+            recovery_since: m.recovery_since,
+            authenticated: m.eap_authenticated,
+            outcome: None,
+        };
+        if let Some(event) = event {
+            s.record(event, t);
+        }
+        m.observe_snapshot(t, Some(&s))
     }
     #[test]
     fn receive_and_success_wait_failures_require_udp_recovery_evidence() {
         for error in [
-            "Receive error: os error 10060",
-            "Timed out waiting SUCCESS from EAP, restarting UDP process.",
+            Some(SessionStatus::Recovering),
+            Some(SessionStatus::Recovering),
         ] {
             let t = Instant::now();
             let mut m = HealthMonitor::new(t);
-            observe(&mut m, t, "Heartbeat done.");
+            observe(&mut m, t, Some(SessionStatus::Healthy));
             let failed = observe(&mut m, t + Duration::from_secs(2), error);
             assert_eq!(failed.state, LinkState::Degraded);
             assert!(!failed.restart_stalled && !failed.stable);
             let eap_only = observe(
                 &mut m,
                 t + Duration::from_secs(4),
-                "Send Heartbeat(Response, Identity) packet.",
+                Some(SessionStatus::Authenticated),
             );
             assert_eq!(eap_only.state, LinkState::Degraded);
-            let recovered = observe(&mut m, t + Duration::from_secs(6), "Heartbeat done.");
+            let recovered = observe(
+                &mut m,
+                t + Duration::from_secs(6),
+                Some(SessionStatus::Healthy),
+            );
             assert_eq!(recovered.state, LinkState::Online);
             assert!(!recovered.restart_stalled && !recovered.stable);
             for second in (18..=126).step_by(12) {
-                let d = observe(&mut m, t + Duration::from_secs(second), "Heartbeat done.");
+                let d = observe(
+                    &mut m,
+                    t + Duration::from_secs(second),
+                    Some(SessionStatus::Healthy),
+                );
                 assert!(!d.restart_stalled);
                 assert_eq!(d.stable, second >= 126);
             }
@@ -208,9 +333,9 @@ mod tests {
             let mut m = HealthMonitor::new(t);
             for seconds in (0..=602).step_by(2) {
                 let line = if repeated_error && seconds % 14 == 0 {
-                    "Can't get ethernet device, try again in 15 second(s)"
+                    Some(SessionStatus::Recovering)
                 } else {
-                    ""
+                    None
                 };
                 let d = observe(&mut m, t + Duration::from_secs(seconds), line);
                 assert_eq!(d.restart_stalled, seconds > 600);
@@ -222,11 +347,11 @@ mod tests {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
         for seconds in (0..7200).step_by(2) {
-            let d = m.observe(t + Duration::from_secs(seconds), None);
+            let d = m.observe_snapshot(t + Duration::from_secs(seconds), None);
             assert!(d.monitoring_unavailable);
             assert!(!d.restart_stalled);
         }
-        let d = observe(&mut m, t + Duration::from_secs(7200), "");
+        let d = observe(&mut m, t + Duration::from_secs(7200), None);
         assert!(!d.monitoring_unavailable && !d.restart_stalled);
     }
 
@@ -238,7 +363,11 @@ mod tests {
             let d = observe(
                 &mut m,
                 t + Duration::from_secs(s),
-                if s % 12 == 0 { "Heartbeat done" } else { "" },
+                if s % 12 == 0 {
+                    Some(SessionStatus::Healthy)
+                } else {
+                    None
+                },
             );
             assert!(
                 !d.restart_stalled,
@@ -251,9 +380,9 @@ mod tests {
     fn unchanged_log_does_not_renew_health_or_mask_a_real_stall() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
-        observe(&mut m, t, "Heartbeat done");
+        observe(&mut m, t, Some(SessionStatus::Healthy));
         for s in (2..=182).step_by(2) {
-            let d = observe(&mut m, t + Duration::from_secs(s), "");
+            let d = observe(&mut m, t + Duration::from_secs(s), None);
             assert_eq!(d.restart_stalled, s > 180);
             assert!(
                 !d.stable,
@@ -265,14 +394,9 @@ mod tests {
     fn core_retries_are_not_interrupted_while_udp_heartbeats_continue() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
-        observe(&mut m, t, "Heartbeat done");
+        observe(&mut m, t, Some(SessionStatus::Healthy));
         assert_eq!(
-            observe(
-                &mut m,
-                t + Duration::from_secs(2),
-                "Heartbeat timeout, but ignored"
-            )
-            .state,
+            observe(&mut m, t + Duration::from_secs(2), None).state,
             LinkState::Online
         );
         for s in (4..600).step_by(2) {
@@ -280,16 +404,20 @@ mod tests {
                 &mut m,
                 t + Duration::from_secs(s),
                 if s % 12 == 0 {
-                    "Heartbeat done"
+                    Some(SessionStatus::Healthy)
                 } else if s % 10 == 0 {
-                    "Fatal error at UDP Process thread! Will try restart in 15 second(s)."
+                    Some(SessionStatus::Recovering)
                 } else {
-                    ""
+                    None
                 },
             );
             assert!(!d.restart_stalled);
         }
-        let d = observe(&mut m, t + Duration::from_secs(600), "Heartbeat done");
+        let d = observe(
+            &mut m,
+            t + Duration::from_secs(600),
+            Some(SessionStatus::Healthy),
+        );
         assert_eq!(d.state, LinkState::Online);
         assert!(!d.stable);
     }
@@ -298,32 +426,28 @@ mod tests {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
         assert_eq!(
-            observe(&mut m, t, "802.1X Authorization success!").state,
+            observe(&mut m, t, Some(SessionStatus::Authenticated)).state,
             LinkState::Connecting
         );
         observe(
             &mut m,
             t + Duration::from_secs(20),
-            "Send error: os error 10022",
+            Some(SessionStatus::Recovering),
         );
         observe(
             &mut m,
             t + Duration::from_secs(30),
-            "Fatal error at UDP Process thread! Will try restart in 15 second(s).",
+            Some(SessionStatus::Recovering),
         );
-        observe(
-            &mut m,
-            t + Duration::from_secs(45),
-            "Waiting SUCCESS message from EAP.",
-        );
+        observe(&mut m, t + Duration::from_secs(45), None);
         for s in (46..=182).step_by(2) {
             let d = observe(
                 &mut m,
                 t + Duration::from_secs(s),
                 if s % 60 == 0 {
-                    "Send Heartbeat(Response, Identity) packet."
+                    Some(SessionStatus::Authenticated)
                 } else {
-                    ""
+                    None
                 },
             );
             assert_ne!(d.state, LinkState::Online);
@@ -335,16 +459,16 @@ mod tests {
     fn eap_heartbeats_cannot_hide_lost_udp_heartbeats_after_resume() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
-        observe(&mut m, t, "Heartbeat done.");
-        assert!(!observe(&mut m, t + Duration::from_secs(3600), "").restart_stalled);
+        observe(&mut m, t, Some(SessionStatus::Healthy));
+        assert!(!observe(&mut m, t + Duration::from_secs(3600), None).restart_stalled);
         for s in (3602..=3782).step_by(2) {
             let d = observe(
                 &mut m,
                 t + Duration::from_secs(s),
                 if s % 60 == 0 {
-                    "Send Heartbeat(Response, Identity) packet."
+                    Some(SessionStatus::Authenticated)
                 } else {
-                    ""
+                    None
                 },
             );
             assert_eq!(d.restart_stalled, s > 3780);
@@ -354,14 +478,24 @@ mod tests {
     fn scheduled_wait_survives_the_night_without_respawn() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
-        observe(&mut m, t, "Will try reconnect at the next 7:00.");
+        observe(&mut m, t, Some(SessionStatus::ScheduledWait));
         for s in (2..28800).step_by(2) {
-            let d = observe(&mut m, t + Duration::from_secs(s), "");
+            let d = observe(&mut m, t + Duration::from_secs(s), None);
             assert!(!d.restart_stalled);
             assert_eq!(d.state, LinkState::Waiting);
         }
+        observe(
+            &mut m,
+            t + Duration::from_secs(28800),
+            Some(SessionStatus::Authenticating),
+        );
         assert_eq!(
-            observe(&mut m, t + Duration::from_secs(28800), "Heartbeat done").state,
+            observe(
+                &mut m,
+                t + Duration::from_secs(28802),
+                Some(SessionStatus::Healthy)
+            )
+            .state,
             LinkState::Online
         );
     }
@@ -369,24 +503,49 @@ mod tests {
     fn sleep_and_log_read_failure_grant_recovery_time() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
-        observe(&mut m, t, "Heartbeat done");
-        assert!(!observe(&mut m, t + Duration::from_secs(3600), "").restart_stalled);
+        observe(&mut m, t, Some(SessionStatus::Healthy));
+        assert!(!observe(&mut m, t + Duration::from_secs(3600), None).restart_stalled);
         for s in (3602..4000).step_by(2) {
-            assert!(!m.observe(t + Duration::from_secs(s), None).restart_stalled);
+            assert!(
+                !m.observe_snapshot(t + Duration::from_secs(s), None)
+                    .restart_stalled
+            );
         }
-        assert!(!observe(&mut m, t + Duration::from_secs(4000), "").restart_stalled);
+        assert!(!observe(&mut m, t + Duration::from_secs(4000), None).restart_stalled);
     }
     #[test]
     fn unhealthy_intervals_break_stable_health_streak() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
         for s in (0..120).step_by(2) {
-            observe(&mut m, t + Duration::from_secs(s), "Heartbeat done");
+            observe(
+                &mut m,
+                t + Duration::from_secs(s),
+                Some(SessionStatus::Healthy),
+            );
         }
-        assert!(!observe(&mut m, t + Duration::from_secs(120), "Send error").stable);
-        assert!(!observe(&mut m, t + Duration::from_secs(122), "Heartbeat done").stable);
+        assert!(
+            !observe(
+                &mut m,
+                t + Duration::from_secs(120),
+                Some(SessionStatus::Recovering)
+            )
+            .stable
+        );
+        assert!(
+            !observe(
+                &mut m,
+                t + Duration::from_secs(122),
+                Some(SessionStatus::Healthy)
+            )
+            .stable
+        );
         for s in (124..=242).step_by(2) {
-            let d = observe(&mut m, t + Duration::from_secs(s), "Heartbeat done");
+            let d = observe(
+                &mut m,
+                t + Duration::from_secs(s),
+                Some(SessionStatus::Healthy),
+            );
             assert_eq!(d.stable, s == 242);
         }
     }
@@ -395,12 +554,12 @@ mod tests {
     fn eap_success_displays_connected_but_does_not_count_as_udp_health() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
-        let pending = observe(&mut m, t, "");
+        let pending = observe(&mut m, t, None);
         assert!(!pending.authenticated);
         assert_eq!(status_view(&pending).title, "正在连接");
         assert_eq!(status_view(&pending).state, LinkState::Connecting);
 
-        let d = observe(&mut m, t, "802.1X Authorization success!");
+        let d = observe(&mut m, t, Some(SessionStatus::Authenticated));
         assert_eq!(d.state, LinkState::Connecting);
         assert!(d.authenticated);
         let view = status_view(&d);
@@ -410,9 +569,9 @@ mod tests {
 
         for seconds in (2..=182).step_by(2) {
             let line = if seconds % 60 == 0 {
-                "Send Heartbeat(Response, Identity) packet."
+                Some(SessionStatus::Authenticated)
             } else {
-                ""
+                None
             };
             let d = observe(&mut m, t + Duration::from_secs(seconds), line);
             assert_eq!(d.state, LinkState::Connecting);
@@ -426,26 +585,26 @@ mod tests {
     fn displayed_connection_yields_to_udp_completion_waiting_and_recovery() {
         let t = Instant::now();
         let mut m = HealthMonitor::new(t);
-        let online = observe(&mut m, t, "Heartbeat done.");
+        let online = observe(&mut m, t, Some(SessionStatus::Healthy));
         assert_eq!(online.state, LinkState::Online);
         assert_eq!(status_view(&online).detail, "校园网认证成功");
 
         let mut waiting = HealthMonitor::new(t);
-        observe(&mut waiting, t, "802.1X Authorization success!");
+        observe(&mut waiting, t, Some(SessionStatus::Authenticated));
         let banned = observe(
             &mut waiting,
             t + Duration::from_secs(2),
-            "Will try reconnect at the next 7:00.",
+            Some(SessionStatus::ScheduledWait),
         );
         assert_eq!(status_view(&banned).title, "等待开放");
         assert_eq!(status_view(&banned).state, LinkState::Waiting);
 
         let mut broken = HealthMonitor::new(t);
-        observe(&mut broken, t, "802.1X Authorization success!");
+        observe(&mut broken, t, Some(SessionStatus::Authenticated));
         let failed = observe(
             &mut broken,
             t + Duration::from_secs(2),
-            "Fatal error at EAP Process thread!",
+            Some(SessionStatus::Recovering),
         );
         assert_eq!(status_view(&failed).title, "正在恢复");
         assert_eq!(status_view(&failed).state, LinkState::Degraded);

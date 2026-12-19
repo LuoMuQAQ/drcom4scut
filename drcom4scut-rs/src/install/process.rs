@@ -119,50 +119,31 @@ pub fn terminate_if_image(pid: u32, expected: &Path) -> bool {
 }
 
 pub fn stop_owned(install_dir: &Path, timeout: Duration) -> Result<(), String> {
+    let marker = install_dir.join("install-state.json");
+    if !marker.exists() {
+        return super::validate::reject_foreign_occupied(install_dir).map_err(|e| e.message());
+    }
+    super::validate::reject_reparse_in_chain(&marker).map_err(|e| e.message())?;
+    let state = super::identity::load_state(&marker)?;
+    if !super::identity::state_matches_dir(&state, install_dir) {
+        return Err("安装身份与目录不一致".into());
+    }
     let gui = install_dir.join(super::GUI_EXE_NAME);
-    let core = {
-        // 任何 runtime\<sha>\drcom4scut.exe
-        let mut list = Vec::new();
-        let runtime = install_dir.join("runtime");
-        if runtime.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(&runtime) {
-                for e in rd.flatten() {
-                    let exe = e.path().join("drcom4scut.exe");
-                    if exe.is_file() {
-                        list.push(exe);
-                    }
-                }
-            }
-        }
-        list
-    };
+    super::validate::reject_reparse_in_chain(&gui).map_err(|e| e.message())?;
     let gui_pids = pids_with_image(&gui);
     if !gui_pids.is_empty() {
         request_gui_exit();
     }
     if !wait_pids_exit(&gui_pids, timeout) {
-        for pid in &gui_pids {
-            if !terminate_if_image(*pid, &gui) && pid_alive(*pid) {
-                return Err("无法关闭正在运行的校园网客户端，请退出后重试。".into());
-            }
-        }
-        if !wait_pids_exit(&gui_pids, Duration::from_secs(3)) {
-            return Err("客户端尚未退出，请稍后重试。".into());
-        }
+        return Err("客户端仍在等待认证资源释放，请稍后重试。".into());
     }
-    for c in core {
-        let pids = pids_with_image(&c);
+    if let Some(core) = state.verified_legacy_core(install_dir) {
+        let pids = pids_with_image(&core);
         if !wait_pids_exit(&pids, Duration::from_secs(3)) {
-            for pid in &pids {
-                if !terminate_if_image(*pid, &c) && pid_alive(*pid) {
-                    return Err("无法停止当前安装的认证核心，请退出客户端后重试。".into());
-                }
-            }
-            if !wait_pids_exit(&pids, Duration::from_secs(3)) {
-                return Err("认证核心尚未退出，请稍后重试。".into());
-            }
+            return Err("旧版认证核心尚未退出，请关闭后重试。".into());
         }
     }
+
     Ok(())
 }
 
