@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 
 const CAMPUS_DAY: &str = include_str!("../../../resources/campus.svg");
-const APP_LOGO: &str = include_str!("../../../resources/app.svg");
 
 /// Day and night campus illustration. The night variant uses exactly the
 /// palette and opacity treatment that was approved in the GPUI preview.
@@ -21,11 +20,6 @@ pub fn campus_svg(dark: bool) -> Cow<'static, str> {
             .replace("class=\"day\"", "display=\"none\"")
             .replace("class=\"cloud\"", "opacity=\".22\""),
     )
-}
-
-/// Original three-ring logo, tinted with the approved light/dark brand color.
-pub fn logo_svg(rgb: u32) -> String {
-    APP_LOGO.replace("#0F6CBD", &format!("#{rgb:06x}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

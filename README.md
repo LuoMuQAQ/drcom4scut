@@ -1,4 +1,4 @@
-# drcom4scut Windows GUI 0.4.0
+# <img src="drcom4scut-rs/resources/app.svg" width="36" height="36" alt="潮生"> drcom4scut Windows GUI 0.4.1
 
 基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 图形客户端。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
 
@@ -6,11 +6,11 @@ Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，认证、心跳�
 
 ## 下载和安装
 
-[下载安装版 drcom4scut-Setup-0.4.0.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.0/drcom4scut-Setup-0.4.0.exe)。默认安装到 64 位 Program Files，也可自行选择本地目录。已安装的客户端会在原目录覆盖升级。
+[下载安装版 drcom4scut-Setup-0.4.1.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.1/drcom4scut-Setup-0.4.1.exe)。默认安装到 64 位 Program Files，也可自行选择本地目录。已安装的客户端会在原目录覆盖升级。
 
-[下载便携版 drcom4scut-Portable-0.4.0-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.0/drcom4scut-Portable-0.4.0-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+[下载便携版 drcom4scut-Portable-0.4.1-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.1/drcom4scut-Portable-0.4.1-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
-Windows 可执行文件未签名。可在 [0.4.0 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.0) 下载对应源码和 SHA-256 校验清单。
+Windows 可执行文件未签名。可在 [0.4.1 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.1) 下载对应源码和 SHA-256 校验清单。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -21,7 +21,7 @@ Windows 可执行文件未签名。可在 [0.4.0 发布页](https://github.com/L
 在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\drcom4scut-Setup-0.4.0.exe `
+$p = Start-Process -FilePath .\drcom4scut-Setup-0.4.1.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -64,9 +64,9 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI、安装包和便携版的版本号为 **0.4.0**，对应 Git 标签 `windows-v0.4.0`。
+Windows GUI、安装包和便携版的版本号为 **0.4.1**，对应 Git 标签 `windows-v0.4.1`。
 
-进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；本轮验收见 `drcom4scut-rs/SINGLE_PROCESS_REPORT.md`。
+进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；0.4.0 架构验收见[单进程验收报告](drcom4scut-rs/SINGLE_PROCESS_REPORT.md)。
 
 界面验证、资源测量和开关窗口压力测试见[原生界面测试报告](drcom4scut-rs/NATIVE_UI_REPORT.md)。
 
@@ -95,7 +95,7 @@ powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 
 临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。进程内认证库及构建说明见 `drcom4scut-rs/BUILD.txt`。
 
-历史 0.3.10 验证（不代表 0.4.0 实测）：除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
+历史 0.3.10 验证（不代表 0.4.1 实测）：除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
 
 ## 许可证
 

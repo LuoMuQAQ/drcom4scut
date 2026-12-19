@@ -517,7 +517,7 @@ impl Drop for Dib {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VecKind {
-    Icon(Icon),
+    Icon(Icon, u32),
     Logo,
 }
 
@@ -525,7 +525,6 @@ enum VecKind {
 struct VecKey {
     kind: VecKind,
     size_px: i32,
-    rgb: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,33 +587,30 @@ impl Gfx {
         self.surface.is_some()
     }
 
-    fn vector_px(&mut self, kind: VecKind, rgb: u32, size_px: i32) -> Option<&SvgBmp> {
+    fn vector_px(&mut self, kind: VecKind, size_px: i32) -> Option<&SvgBmp> {
         let size_px = size_px.max(1);
-        let key = VecKey { kind, size_px, rgb };
+        let key = VecKey { kind, size_px };
         if let Some(pos) = self.vectors.iter().position(|(k, _)| *k == key) {
             return Some(&self.vectors[pos].1);
         }
         let bmp = match kind {
-            VecKind::Icon(icon) => {
+            VecKind::Icon(icon, rgb) => {
                 let stroke = if icon == Icon::Tick { 2.5 } else { 1.75 };
                 let svg = assets::icon_svg(icon, rgb, stroke);
                 winutil::rasterize_svg(svg.as_bytes(), size_px as u32)?
             }
-            VecKind::Logo => {
-                let svg = assets::logo_svg(rgb);
-                winutil::rasterize_svg(svg.as_bytes(), size_px as u32)?
-            }
+            VecKind::Logo => winutil::rasterize_app_svg(size_px as u32)?,
         };
         self.vectors.push((key, bmp));
         Some(&self.vectors.last()?.1)
     }
 
     pub fn icon_px(&mut self, icon: Icon, color: COLORREF, size_px: i32) -> Option<&SvgBmp> {
-        self.vector_px(VecKind::Icon(icon), rgb_u32(color), size_px)
+        self.vector_px(VecKind::Icon(icon, rgb_u32(color)), size_px)
     }
 
-    pub fn logo_px(&mut self, color: COLORREF, size_px: i32) -> Option<&SvgBmp> {
-        self.vector_px(VecKind::Logo, rgb_u32(color), size_px)
+    pub fn logo_px(&mut self, size_px: i32) -> Option<&SvgBmp> {
+        self.vector_px(VecKind::Logo, size_px)
     }
 
     pub fn scene(&mut self, dark: bool, w: i32, h: i32) -> Option<&SvgBmp> {
@@ -1087,14 +1083,9 @@ unsafe fn draw_campus(gfx: &mut Gfx, dc: HDC, layout: &Layout, dark: bool, left:
 unsafe fn draw_brand(gfx: &mut Gfx, dc: HDC, layout: &Layout, dark: bool, page: bool) {
     use windows::Win32::Graphics::Gdi::{DT_LEFT, DT_SINGLELINE, DT_VCENTER};
     let theme = Theme::for_dark(dark);
-    let logo_color = if dark {
-        theme.accent
-    } else {
-        rgb(15, 108, 189)
-    };
     let logo_rect = layout.title_logo(page);
     let logo_size = rect_w(logo_rect).max(1);
-    if let Some(bmp) = gfx.logo_px(logo_color, logo_size) {
+    if let Some(bmp) = gfx.logo_px(logo_size) {
         winutil::blit_svg(dc, bmp, logo_rect.left, logo_rect.top, logo_size, logo_size);
     }
     let brand_rect = layout.title_brand(page);
