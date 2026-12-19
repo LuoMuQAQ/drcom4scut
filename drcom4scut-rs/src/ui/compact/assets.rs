@@ -43,6 +43,9 @@ pub enum Icon {
     EyeShow,
     EyeHide,
     Net,
+    Folder,
+    Info,
+    Shortcut,
 }
 
 /// Stroke icon from the HTML prototype, on the shared 24×24 viewBox.
@@ -55,6 +58,11 @@ pub fn icon_svg(icon: Icon, rgb: u32, stroke_width: f32) -> String {
         Icon::Cross => r#"<path d="M5 5l14 14M19 5 5 19"/>"#,
         Icon::Back => r#"<path d="M20 12H4m7-7-7 7 7 7"/>"#,
         Icon::Arrow => r#"<path d="M4 12h16m-7-7 7 7-7 7"/>"#,
+        Icon::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.25"/>"#,
+        Icon::Shortcut => r#"<path d="M13 5h6v6m0-6L9 15m0-9H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/>"#,
+        Icon::Folder => {
+            r#"<path d="M2 7V5a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Zm0 2h20"/>"#
+        }
         Icon::Down => r#"<path d="m6 9 6 6 6-6"/>"#,
         Icon::Up => r#"<path d="m6 15 6-6 6 6"/>"#,
         Icon::Tick => r#"<path d="m4 12 5 5L20 6"/>"#,

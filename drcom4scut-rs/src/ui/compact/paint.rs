@@ -13,6 +13,8 @@ use crate::ui::compact::window::{spinner_patch_rect, Focus, Hit, Ui};
 use crate::ui::gdiplus;
 use crate::ui::winutil::{self, SvgBmp};
 
+pub mod setup;
+
 pub(super) const WIDTH: f32 = 352.0;
 pub(super) const HEIGHT: f32 = 392.0;
 pub(super) const TITLE_H: f32 = 36.0;
@@ -1061,6 +1063,95 @@ pub(super) unsafe fn draw_dropdown(
     }
 }
 
+fn draw_field(sh: &mut Shapes, r: RECT, theme: Theme, focused: bool, hot: bool) {
+    sh.fill_round_dip(r, 8.0, theme.paper);
+    if focused {
+        sh.stroke_round_dip(r, 8.0, 2.0, theme.accent);
+    } else {
+        let border = if hot { theme.dim } else { theme.line };
+        sh.stroke_round_1px(r, 8.0, border);
+    }
+}
+
+unsafe fn draw_campus(gfx: &mut Gfx, dc: HDC, layout: &Layout, dark: bool, left: i32) {
+    let w = layout.w;
+    let scene_h = layout.scene.bottom - layout.scene.top;
+    if let Some(scene) = gfx.scene(dark, w, scene_h) {
+        winutil::blit_svg(dc, scene, -left, 0, w, scene_h);
+    }
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+    }
+}
+
+unsafe fn draw_brand(gfx: &mut Gfx, dc: HDC, layout: &Layout, dark: bool, page: bool) {
+    use windows::Win32::Graphics::Gdi::{DT_LEFT, DT_SINGLELINE, DT_VCENTER};
+    let theme = Theme::for_dark(dark);
+    let logo_color = if dark {
+        theme.accent
+    } else {
+        rgb(15, 108, 189)
+    };
+    let logo_rect = layout.title_logo(page);
+    let logo_size = rect_w(logo_rect).max(1);
+    if let Some(bmp) = gfx.logo_px(logo_color, logo_size) {
+        winutil::blit_svg(dc, bmp, logo_rect.left, logo_rect.top, logo_size, logo_size);
+    }
+    let brand_rect = layout.title_brand(page);
+    draw_text(
+        dc,
+        gfx.fonts.brand,
+        theme.text,
+        brand_rect,
+        "drcom4scut",
+        DT_VCENTER | DT_SINGLELINE | DT_LEFT,
+    );
+}
+
+unsafe fn draw_heading(gfx: &Gfx, dc: HDC, layout: &Layout, theme: Theme, heading: &str) {
+    use windows::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER};
+    let mut heading_rect = layout.heading;
+    heading_rect.left -= 1;
+    heading_rect.right -= 1;
+    draw_text(
+        dc,
+        gfx.fonts.heading,
+        theme.text,
+        heading_rect,
+        heading,
+        DT_VCENTER | DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
+    );
+}
+
+unsafe fn draw_action_label(gfx: &mut Gfx, dc: HDC, action: RECT, theme: Theme, label: &str) {
+    use windows::Win32::Graphics::Gdi::{DT_LEFT, DT_SINGLELINE, DT_VCENTER};
+    let dpi = gfx.dpi;
+    let tw = text_width(dc, gfx.fonts.action, label);
+    let gap = dip(dpi, 10.0);
+    let icon_sz = dip(dpi, 17.0);
+    let total = tw + gap + icon_sz;
+    let left = action.left + (rect_w(action) - total) / 2;
+    let text_rect = RECT {
+        left,
+        top: action.top - 1,
+        right: left + tw,
+        bottom: action.bottom - 1,
+    };
+    draw_text(
+        dc,
+        gfx.fonts.action,
+        theme.on_accent,
+        text_rect,
+        label,
+        DT_VCENTER | DT_SINGLELINE | DT_LEFT,
+    );
+    let center = (
+        left + tw + gap + icon_sz / 2,
+        (action.top + action.bottom) / 2 - 1,
+    );
+    blit_icon(gfx, dc, Icon::Arrow, theme.on_accent, icon_sz, center);
+}
+
 /// Rebuild the complete off-screen frame. Only called when the scene data is
 /// dirty; ordinary WM_PAINT requests just blit the cached surface.
 pub(super) unsafe fn render_scene(ui: &mut Ui) {
@@ -1117,13 +1208,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
         let _ = GdiFlush();
     }
     if !page {
-        let scene_h = layout.scene.bottom - layout.scene.top;
-        if let Some(scene) = gfx.scene(dark, w, scene_h) {
-            winutil::blit_svg(dc, scene, 0, 0, w, scene_h);
-        }
-        unsafe {
-            let _ = GdiFlush();
-        }
+        draw_campus(gfx, dc, layout, dark, 0);
     }
 
     // 2. All anti-aliased shapes in one GDI+ batch.
@@ -1168,13 +1253,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
                     (Hit::PassField, layout.field_pass, focus_pass),
                     (Hit::Adapter, layout.field_adapter, focus_adapter),
                 ] {
-                    sh.fill_round_dip(r, 8.0, theme.paper);
-                    if focused {
-                        sh.stroke_round_dip(r, 8.0, 2.0, theme.accent);
-                    } else {
-                        let border = if hover == hit { theme.dim } else { theme.line };
-                        sh.stroke_round_1px(r, 8.0, border);
-                    }
+                    draw_field(&mut sh, r, theme, focused, hover == hit);
                 }
                 if hover == Hit::Eye {
                     sh.fill_round_dip(
@@ -1326,25 +1405,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
         dip(dpi, 17.0),
         layout.title_icon_center(layout.btn_close),
     );
-    let logo_color = if dark {
-        theme.accent
-    } else {
-        rgb(15, 108, 189)
-    };
-    let logo_rect = layout.title_logo(page);
-    let logo_size = rect_w(logo_rect).max(1);
-    if let Some(bmp) = gfx.logo_px(logo_color, logo_size) {
-        winutil::blit_svg(dc, bmp, logo_rect.left, logo_rect.top, logo_size, logo_size);
-    }
-    let brand_rect = layout.title_brand(page);
-    draw_text(
-        dc,
-        gfx.fonts.brand,
-        theme.text,
-        brand_rect,
-        "drcom4scut",
-        DT_VCENTER | DT_SINGLELINE | DT_LEFT,
-    );
+    draw_brand(gfx, dc, layout, dark, page);
 
     if page {
         let mut heading_rect = layout.settings_heading;
@@ -1411,17 +1472,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
         } else {
             vm.status_title.as_str()
         };
-        let mut heading_rect = layout.heading;
-        heading_rect.left -= 1;
-        heading_rect.right -= 1;
-        draw_text(
-            dc,
-            gfx.fonts.heading,
-            theme.text,
-            heading_rect,
-            heading,
-            DT_VCENTER | DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
-        );
+        draw_heading(gfx, dc, layout, theme, heading);
         let detail = if vm.link_state == LinkState::Offline {
             "未连接".to_string()
         } else {
@@ -1627,30 +1678,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
             } else {
                 "连接网络"
             };
-            let tw = text_width(dc, gfx.fonts.action, label);
-            let gap = dip(dpi, 10.0);
-            let icon_sz = dip(dpi, 17.0);
-            let total = tw + gap + icon_sz;
-            let left = layout.action.left + (rect_w(layout.action) - total) / 2;
-            let text_rect = RECT {
-                left,
-                top: layout.action.top - 1,
-                right: left + tw,
-                bottom: layout.action.bottom - 1,
-            };
-            draw_text(
-                dc,
-                gfx.fonts.action,
-                theme.on_accent,
-                text_rect,
-                label,
-                DT_VCENTER | DT_SINGLELINE | DT_LEFT,
-            );
-            let center = (
-                left + tw + gap + icon_sz / 2,
-                (layout.action.top + layout.action.bottom) / 2 - 1,
-            );
-            blit_icon(gfx, dc, Icon::Arrow, theme.on_accent, icon_sz, center);
+            draw_action_label(gfx, dc, layout.action, theme, label);
         }
     }
 

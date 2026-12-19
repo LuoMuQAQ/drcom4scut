@@ -6,21 +6,20 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetMessageW, GetWindowTextW, LoadCursorW, LoadIconW,
-    MessageBoxW, RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HMENU, IDC_ARROW, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, RegisterClassW,
+    SendMessageW, SetWindowTextW, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW, MB_ICONWARNING, MB_OK,
+    MB_OKCANCEL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
-use crate::ui::winutil::{self, scale, wide};
+use crate::ui::compact::setup::{self, Button, Renderer};
+use crate::ui::winutil::{self, wide};
 
 pub const ID_PATH: isize = 2001;
 pub const ID_BROWSE: isize = 2002;
 pub const ID_OK: isize = 2003;
 pub const ID_CANCEL: isize = 2004;
 pub const ID_DESKTOP: isize = 2005;
-pub const ID_STARTMENU: isize = 2006;
 pub const ID_NPCAP: isize = 2007;
 pub const ID_LAUNCH: isize = 2008;
 
@@ -95,15 +94,44 @@ pub fn pick_directory(owner: HWND, current: &str) -> Option<PathBuf> {
     }
 }
 
-pub fn run_message_loop(hwnd: HWND) {
+pub fn button(hwnd: HWND, id: isize, text: &str) -> HWND {
+    let b = create_child_button(hwnd, id, 0, 0, 0, 0, text);
     unsafe {
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        let _ = hwnd;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        SetWindowLongPtrW(
+            b,
+            GWL_STYLE,
+            (GetWindowLongPtrW(b, GWL_STYLE) & !15) | BS_OWNERDRAW as isize,
+        );
+        winutil::suppress_button_erase(b);
     }
+    track_button_hover(b);
+    b
+}
+
+/// # Safety
+/// `d` must be the live WM_DRAWITEM data for a button owned by this window.
+pub unsafe fn draw_button(
+    renderer: &mut Renderer,
+    d: &windows::Win32::UI::Controls::DRAWITEMSTRUCT,
+    kind: Button,
+) {
+    use windows::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED};
+    let hot = button_hot(d.hwndItem);
+    let caption = edit_text(d.hwndItem);
+    let state = d.itemState.0;
+    winutil::paint_buffered(d.hDC, d.rcItem, |dc| {
+        renderer.button(
+            dc,
+            d.rcItem,
+            kind,
+            &caption,
+            hot,
+            state & ODS_SELECTED.0 != 0,
+            state & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0,
+            state & ODS_DISABLED.0 != 0,
+        );
+    });
 }
 
 pub fn create_child_button(
@@ -165,6 +193,7 @@ pub fn create_child_check(
         .unwrap_or_default();
         let t = wide(text);
         let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+        track_button_hover(hwnd);
         if on {
             let _ = SendMessageW(hwnd, 0x00F1, Some(WPARAM(1)), Some(LPARAM(0)));
             // BM_SETCHECK
@@ -173,8 +202,61 @@ pub fn create_child_check(
     }
 }
 
-/// Keep the native automatic-checkbox state, keyboard behavior and accessibility,
-/// while painting its presentation as a HeroUI v3 switch.
+/// Redraw only on entry and exit, even when the child covers the parent.
+pub fn track_button_hover(hwnd: HWND) {
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(hover_proc), 32, 0);
+    }
+}
+
+pub fn button_hot(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, IsWindowVisible};
+    unsafe {
+        let mut pt = POINT::default();
+        let mut r = RECT::default();
+        IsWindowVisible(hwnd).as_bool()
+            && GetCursorPos(&mut pt).is_ok()
+            && GetWindowRect(hwnd, &mut r).is_ok()
+            && windows::Win32::Graphics::Gdi::PtInRect(&r, pt).as_bool()
+    }
+}
+
+unsafe extern "system" fn hover_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    tracking: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TrackMouseEvent, TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS,
+    };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(hover_proc), id);
+    } else if (msg == WM_MOUSEMOVE && tracking == 0) || msg == WM_MOUSELEAVE {
+        let mut next = 0;
+        if msg == WM_MOUSEMOVE {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TRACKMOUSEEVENT_FLAGS(2), // TME_LEAVE
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            next = TrackMouseEvent(&mut event).is_ok() as usize;
+        }
+        let _ = SetWindowSubclass(hwnd, Some(hover_proc), id, next);
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// Preserve automatic checkbox state, keyboard behavior and accessibility
+/// while painting with the client's switch renderer.
 pub fn theme_checkbox(hwnd: HWND, dark: bool, dpi: u32) {
     unsafe {
         let _ = windows::Win32::UI::Shell::SetWindowSubclass(
@@ -195,7 +277,6 @@ unsafe extern "system" fn switch_proc(
     _id: usize,
     data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
-    use crate::ui::hero;
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -210,25 +291,25 @@ unsafe extern "system" fn switch_proc(
             HDC(wp.0 as *mut _)
         };
         let dpi = (data >> 1) as u32;
-        let p = winutil::Palette::for_dark(data & 1 != 0);
         let mut r = windows::Win32::Foundation::RECT::default();
         let _ = GetClientRect(hwnd, &mut r);
         winutil::paint_buffered(dc, r, |dc| {
-            hero::line(dc, r, p.page);
             let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as *mut _);
-            let mut label = r;
-            label.right -= scale(60, dpi);
-            hero::text(
+            let state = SendMessageW(hwnd, BM_GETSTATE, None, None).0;
+            let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd
+                && SendMessageW(hwnd, WM_QUERYUISTATE, None, None).0 & 1 == 0;
+            setup::paint_option(
                 dc,
+                r,
+                dpi,
+                data & 1 != 0,
                 font,
-                p.text_primary,
-                label,
                 &edit_text(hwnd),
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                is_checked(hwnd),
+                button_hot(hwnd),
+                state & 4 != 0,
+                focused,
             );
-            let x = (r.right * 96 / dpi as i32) - 46;
-            let y = ((r.bottom * 96 / dpi as i32) - 20) / 2;
-            hero::switch(dc, x, y, dpi, p, if is_checked(hwnd) { 1.0 } else { 0.0 });
         });
         if msg == WM_PAINT {
             let _ = EndPaint(hwnd, &ps);
@@ -241,7 +322,16 @@ unsafe extern "system" fn switch_proc(
     let result = DefSubclassProc(hwnd, msg, wp, lp);
     if matches!(
         msg,
-        WM_SETFOCUS | WM_KILLFOCUS | WM_LBUTTONUP | WM_KEYUP | WM_ENABLE | 0x00f1 | 0x00f5
+        WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_KEYUP
+            | WM_ENABLE
+            | BM_SETCHECK
+            | BM_CLICK
+            | BM_SETSTATE
+            | WM_UPDATEUISTATE
     ) {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -315,28 +405,22 @@ pub fn round_corners(hwnd: HWND) {
 pub fn create_popup(
     class: PCWSTR,
     title: &str,
-    w: i32,
-    h: i32,
     wndproc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
 ) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::WS_MINIMIZEBOX;
     let _ = register_class(class, wndproc);
-    let dpi = winutil::screen_dpi();
-    let wa = winutil::work_area();
-    let cw = scale(w, dpi);
-    let ch = scale(h, dpi);
-    let x = wa.left + (wa.right - wa.left - cw) / 2;
-    let y = wa.top + (wa.bottom - wa.top - ch) / 2;
+    let (_, r) = setup::initial_placement();
     let t = wide(title);
     unsafe {
         CreateWindowExW(
             WS_EX_APPWINDOW,
             class,
             PCWSTR(t.as_ptr()),
-            WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN | WINDOW_STYLE(WS_VISIBLE.0),
-            x,
-            y,
-            cw,
-            ch,
+            WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
             None,
             None,
             None,
@@ -345,5 +429,3 @@ pub fn create_popup(
         .ok()
     }
 }
-
-pub use winutil::screen_dpi;

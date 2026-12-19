@@ -545,6 +545,11 @@ mod url {
 }
 
 fn authenticode_publisher(path: &Path) -> Result<String, String> {
+    // The installer is also pinned by file hash. Keep its existing trust policy.
+    verified_signer(path).map(|_| "Authenticode-verified".into())
+}
+
+pub(super) fn verified_signer(path: &Path) -> Result<Option<String>, String> {
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::Security::WinTrust::{
         WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
@@ -579,15 +584,46 @@ fn authenticode_publisher(path: &Path) -> Result<String, String> {
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     let status = unsafe { WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _) };
-    // 关闭状态
+    // The provider owns this certificate. Read the leaf before closing the state.
+    let signer = if status == 0 && !data.hWVTStateData.is_invalid() {
+        unsafe { signer_name(data.hWVTStateData) }
+    } else {
+        None
+    };
     data.dwStateAction = windows::Win32::Security::WinTrust::WTD_STATEACTION_CLOSE;
     let _ = unsafe { WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _) };
     if status != 0 {
         return Err(format!("Authenticode 验证失败（0x{status:08x}）。"));
     }
-    // 签名通过后用文件描述/默认发布者标记；详细证书主题需要 CryptQueryObject，
-    // 这里以验证成功 + 后续哈希双因子为准，发布者字符串尽力读取。
-    Ok("Authenticode-verified".into())
+    Ok(signer)
+}
+
+unsafe fn signer_name(state: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::Security::Cryptography::{
+        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    };
+    use windows::Win32::Security::WinTrust::{
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
+    };
+    let provider = WTHelperProvDataFromStateData(state);
+    if provider.is_null() {
+        return None;
+    }
+    let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+    if signer.is_null() {
+        return None;
+    }
+    let cert = WTHelperGetProvCertFromChain(signer, 0).as_ref()?.pCert;
+    if cert.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let n =
+        CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, Some(&mut buf)) as usize;
+    if n < 2 || n >= buf.len() {
+        return None;
+    }
+    String::from_utf16(&buf[..n - 1]).ok()
 }
 
 fn run_process(path: &Path, args: &[String]) -> Result<i32, String> {

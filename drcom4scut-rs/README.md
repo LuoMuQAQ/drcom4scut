@@ -1,12 +1,12 @@
-# drcom4scut Windows GUI 0.3.11
+# drcom4scut Windows GUI 0.3.12
 
 基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 原生图形客户端，使用 Rust / Win32 编写。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
 
 ## 下载和安装
 
-前往 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest)，下载 **drcom4scut-Setup-0.3.11.exe** 安装版。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
+前往 [Releases](https://github.com/LuoMuQAQ/drcom4scut/releases/latest)，下载 **drcom4scut-Setup-0.3.12.exe** 安装版。默认安装到 64 位 Program Files，可自行选择本地目录；已安装时在原目录覆盖升级。
 
-也提供 **drcom4scut-Portable-0.3.11-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+也提供 **drcom4scut-Portable-0.3.12-win-x64.zip** 便携版，完整解压后运行 `drcom4scutGUI.exe`，需要系统已有兼容 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -15,7 +15,7 @@
 在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\drcom4scut-Setup-0.3.11.exe `
+$p = Start-Process -FilePath .\drcom4scut-Setup-0.3.12.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -35,11 +35,11 @@ Get-Content .\install-result.json
 | 1603 | 安装失败或缺少兼容驱动 |
 | 1618 | 另一安装或卸载正在进行 |
 
-不带参数运行安装包时仍打开图形安装界面。
+不带参数运行安装包时打开图形安装界面。安装器会自动创建开始菜单快捷方式，桌面快捷方式可在安装前选择。安装成功且驱动就绪后，可在完成页关闭默认开启的“安装后打开客户端”。
 
 ## 功能
 
-- 按确认稿重绘的原生 Win32 中文界面：固定 352 × 392 DIP，保留原版 logo；主窗口使用 Microsoft YaHei UI / Segoe UI 系统字体，安装器和卸载器单独内嵌 Noto Sans SC。
+- 主窗口、安装器和卸载器共用 352 × 392 DIP 布局、校园插画、浅深色主题和 Microsoft YaHei UI / Segoe UI 系统字体。
 - 隐藏控制器与按需主窗口分离：静默自启只运行后台控制器；关闭到托盘会销毁主窗口及字体、DIB、SVG 缓存和 GDI+ 会话，认证继续，重新打开时重建并恢复状态。
 - 事件驱动绘制，无空闲动画或持续渲染；只有连接中运行轻量 spinner 定时器，并尊重系统“减少动画”设置。
 - 账号、密码和网卡输入区域沿用同一套焦点样式，输入框与连接按钮采用 8 DIP 圆角。
@@ -55,7 +55,8 @@ Get-Content .\install-result.json
 - 关闭、断开或结束 GUI 进程时，核心先发送 EAPOL-Logoff 再退出；核心崩溃不会连带退出 GUI。
 - 密码设置使用 Windows DPAPI 保护，凭据通过子进程环境传入核心，不放在命令行中；核心不会在启动日志中输出密码。
 - 安装版核心、设置及日志位于安装目录的 `runtime` 和 `data/users/<Windows SID>`。
-- 原生卸载器、Windows 卸载入口和开始菜单快捷方式；卸载清理本安装的数据，保留共享驱动。
+- 卸载时清理本安装的数据、快捷方式和 Windows 卸载入口。默认保留共享网络驱动，静默卸载也保留驱动。
+- 卸载器根据检测结果显示“卸载 Npcap 驱动”或“卸载 WinPcap 驱动”。勾选后，确认页会提示对其他软件的影响。客户端清理成功后，卸载器会核验标准安装路径下登记的官方卸载程序及其发布者签名，再打开向导。请按向导完成卸载。未找到或无法核验官方程序时，可在 Windows 设置的“已安装的应用”中单独处理。
 - 安装与卸载共用维护锁；校验产品身份、清理路径和重解析点；清理失败保留重试入口。
 
 ## 原生 UI 验证
@@ -64,7 +65,7 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI、安装包和便携版的版本号为 **0.3.11**，源码标签为 [windows-v0.3.11](https://github.com/LuoMuQAQ/drcom4scut/tree/windows-v0.3.11)。
+Windows GUI、安装包和便携版的版本号为 **0.3.12**。
 
 内嵌认证核心基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），在上游之外加入环境变量凭据、移除密码日志，以及 GUI 退出时发送 EAPOL-Logoff 并随 GUI 结束。核心保持真实版本号，与 GUI 的发行版本独立；见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`。
 
@@ -77,8 +78,7 @@ Windows GUI、安装包和便携版的版本号为 **0.3.11**，源码标签为 
 ```powershell
 cd drcom4scut-rs
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'drcom4scut-rs-target'
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --lib
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --features embedded-fonts --bin drcom4scut-Setup --bin uninstall
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu --lib --bin drcom4scut-Setup --bin uninstall
 powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-setup.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-portable.ps1
 ```
@@ -100,4 +100,4 @@ powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 
 ## 许可证
 
-GUI / 安装器按 GPL-3.0-or-later 分发，见 `drcom4scut-rs/LICENSE`。保留上游原始 LICENSE；上游 Cargo 声明 GPL-3.0-or-later，而 LICENSE 文件为 LGPL-3.0，原始声明与文件均保留，当前组合发行按 GPL-3.0-or-later 处理。主程序不内嵌字体；安装器和卸载器内嵌的 Noto Sans SC 使用 SIL OFL 1.1，Lucide 图标使用 ISC；详见 `drcom4scut-rs/resources/licenses/NOTICE.txt`。
+GUI / 安装器按 GPL-3.0-or-later 分发，见 `drcom4scut-rs/LICENSE`。保留上游原始 LICENSE；上游 Cargo 声明 GPL-3.0-or-later，而 LICENSE 文件为 LGPL-3.0，原始声明与文件均保留，当前组合发行按 GPL-3.0-or-later 处理。主程序、安装器和卸载器使用系统字体。可选 Noto Sans SC 资源使用 SIL OFL 1.1，Lucide 图标使用 ISC，详见 `drcom4scut-rs/resources/licenses/NOTICE.txt`。

@@ -77,12 +77,11 @@ def main(release, payload):
     core = (ROOT / "resources" / "drcom4scut.exe").read_bytes()
     require(sha256(core).hexdigest() == CORE_HASH and core in gui_bytes, "embedded core mismatch")
     require(gui_bytes in setup_bytes and uninst_bytes in setup_bytes, "stale Setup payload")
-    setup_own = setup_bytes.replace(gui_bytes, b"").replace(uninst_bytes, b"")
     fonts = sorted((ROOT / "resources" / "fonts").glob("*.ttf.zlib"))
     require(len(fonts) == 2, "unexpected font payload files")
     for font in fonts:
         data = font.read_bytes()
-        require(data not in gui_bytes and data in setup_own and data in uninst_bytes,
+        require(data not in setup_bytes,
                 f"wrong font inclusion: {font.name}")
     check_manifest(gui, "requireAdministrator", version)
     check_manifest(setup, "asInvoker", version)

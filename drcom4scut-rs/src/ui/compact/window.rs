@@ -205,7 +205,7 @@ extern "system" {
     fn GetDpiForMonitor(monitor: isize, dpi_type: i32, x: *mut u32, y: *mut u32) -> i32;
 }
 
-unsafe fn monitor_at_cursor(hwnd: HWND) -> (u32, RECT) {
+pub(super) unsafe fn monitor_at_cursor(hwnd: HWND) -> (u32, RECT) {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let monitor = MonitorFromPoint(pt, 2);
@@ -245,7 +245,7 @@ fn effective_dpi(display_dpi: u32, work: RECT) -> u32 {
         .min((avail_h as u64 * 96 / paint::HEIGHT as u64).max(1) as u32)
 }
 
-fn placement(display_dpi: u32, anchor: Option<RECT>, work: RECT) -> (u32, RECT) {
+pub(super) fn placement(display_dpi: u32, anchor: Option<RECT>, work: RECT) -> (u32, RECT) {
     let eff = effective_dpi(display_dpi, work);
     let w = dip(eff, WIDTH).max(1);
     let h = dip(eff, HEIGHT).max(1);

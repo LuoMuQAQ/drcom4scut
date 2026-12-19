@@ -4,9 +4,11 @@ use drcom4scut_gui::{
         driver::{self, DriverStatus},
         driver_flow,
         flow::{self, InstallOptions, InstallResult},
-        knownfolder, origin, ui, GUI_EXE_NAME,
+        knownfolder, origin,
+        ui::{self, button},
+        GUI_EXE_NAME,
     },
-    ui::hero::{self, Icon},
+    ui::compact::setup::{self, Button, Page, Renderer},
     ui::winutil::{self, *},
 };
 use std::{
@@ -19,10 +21,8 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         UI::{
-            Controls::{DRAWITEMSTRUCT, ODS_SELECTED},
-            Input::KeyboardAndMouse::{
-                EnableWindow, SetFocus, TrackMouseEvent, TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS,
-            },
+            Controls::DRAWITEMSTRUCT,
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -31,142 +31,164 @@ use windows::{
 const PRIMARY: isize = 3001;
 const SECONDARY: isize = 3002;
 const CLOSE: isize = 3003;
-const TME_LEAVE: TRACKMOUSEEVENT_FLAGS = TRACKMOUSEEVENT_FLAGS(0x2);
-const WM_MOUSELEAVE: u32 = 0x02A3;
-#[derive(PartialEq)]
-pub(crate) enum Page {
-    Configure,
-    Running,
-    Finished,
-}
+const MINIMIZE: isize = 3004;
+
+pub(crate) const DRIVER_READY: &str = "已检测到兼容的 x64 驱动，无需重复安装。";
+pub(crate) const DRIVER_REQUIRED: &str = "将下载 Npcap，请在官方窗口确认许可。";
+
 pub(crate) struct State {
-    pub(crate) is_dark: bool,
-    pub(crate) dpi: u32,
-    pub(crate) font: HFONT,
-    pub(crate) small: HFONT,
-    pub(crate) title: HFONT,
-    pub(crate) brand: HFONT,
-    pub(crate) chip: HFONT,
-    pub(crate) medium: HFONT,
-    pub(crate) heading: HFONT,
-    pub(crate) card: HBRUSH,
-    pub(crate) field: HBRUSH,
-    pub(crate) controls: Vec<HWND>,
+    is_dark: bool,
+    dpi: u32,
+    renderer: Renderer,
     pub(crate) path: HWND,
-    pub(crate) browse: HWND,
+    browse: HWND,
     pub(crate) desktop: HWND,
-    pub(crate) menu: HWND,
-    pub(crate) launch: HWND,
+    pub(crate) open_client: HWND,
     pub(crate) primary: HWND,
     pub(crate) secondary: HWND,
-    pub(crate) close: HWND,
-    pub(crate) hot: isize,
+    minimize: HWND,
+    close: HWND,
     pub(crate) page: Page,
-    pub(crate) options: InstallOptions,
-    pub(crate) detection: Receiver<DriverStatus>,
+    options: InstallOptions,
+    detection: Receiver<DriverStatus>,
     pub(crate) driver_text: String,
-    pub(crate) work: Option<(PathBuf, Receiver<Result<(), String>>)>,
-    pub(crate) result: Option<InstallResult>,
+    work: Option<(PathBuf, Receiver<Result<(), String>>)>,
+    launch_allowed: bool,
     pub(crate) percent: u32,
     pub(crate) message: String,
-    pub(crate) cancelling: bool,
 }
-impl Drop for State {
-    fn drop(&mut self) {
-        for obj in [
-            font_as_gdi(self.font),
-            font_as_gdi(self.small),
-            font_as_gdi(self.title),
-            font_as_gdi(self.brand),
-            font_as_gdi(self.chip),
-            font_as_gdi(self.medium),
-            font_as_gdi(self.heading),
-            brush_as_gdi(self.card),
-            brush_as_gdi(self.field),
-        ] {
-            delete_gdi(obj);
+
+impl State {
+    pub(crate) fn read_install_options(&mut self) {
+        self.options.install_dir = PathBuf::from(ui::edit_text(self.path).trim());
+        self.options.desktop_shortcut = ui::is_checked(self.desktop);
+        self.options.start_menu_shortcut = true;
+        // The worker reports eligibility only. The completion page owns the final choice.
+        self.options.launch_after = true;
+    }
+
+    pub(crate) fn should_launch(&self) -> bool {
+        self.page == Page::Ready && self.launch_allowed && ui::is_checked(self.open_client)
+    }
+
+    pub(crate) fn children(&self) -> [HWND; 8] {
+        [
+            self.path,
+            self.browse,
+            self.desktop,
+            self.open_client,
+            self.primary,
+            self.secondary,
+            self.minimize,
+            self.close,
+        ]
+    }
+
+    unsafe fn layout_controls(&self) {
+        let c = self.renderer.controls();
+        for (child, r) in self.children().into_iter().zip([
+            c.path,
+            c.browse,
+            c.desktop,
+            c.open_client,
+            c.action,
+            c.action,
+            c.minimize,
+            c.close,
+        ]) {
+            ui::apply_font(
+                child,
+                if child == self.path {
+                    self.renderer.edit_font()
+                } else {
+                    self.renderer.body_font()
+                },
+            );
+            let _ = SetWindowPos(
+                child,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        for child in [self.desktop, self.open_client] {
+            ui::theme_checkbox(child, self.is_dark, self.dpi);
         }
     }
 }
-fn rect(dpi: u32, x: i32, y: i32, width: i32, height: i32) -> RECT {
-    RECT {
-        left: scale(x, dpi),
-        top: scale(y, dpi),
-        right: scale(x + width, dpi),
-        bottom: scale(y + height, dpi),
-    }
-}
+
 fn label(hwnd: HWND, text: &str) {
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(wide(text).as_ptr()));
     }
 }
-unsafe fn button(hwnd: HWND, id: isize, r: RECT, text: &str, font: HFONT) -> HWND {
-    let b = ui::create_child_button(
+/// Shared by the real installer and offscreen tests. No driver, registry or worker access.
+pub(crate) unsafe fn create_state(
+    hwnd: HWND,
+    options: InstallOptions,
+    detection: Receiver<DriverStatus>,
+    dpi: u32,
+    is_dark: bool,
+) -> State {
+    let path = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("EDIT"),
+        PCWSTR(wide(&options.install_dir.to_string_lossy()).as_ptr()),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        0,
+        0,
+        0,
+        0,
+        Some(hwnd),
+        Some(HMENU(ui::ID_PATH as *mut _)),
+        None,
+        None,
+    )
+    .unwrap_or_default();
+    let browse = button(hwnd, ui::ID_BROWSE, "浏览");
+    let desktop = ui::create_child_check(
         hwnd,
-        id,
-        r.left,
-        r.top,
-        r.right - r.left,
-        r.bottom - r.top,
-        text,
+        ui::ID_DESKTOP,
+        0,
+        0,
+        0,
+        0,
+        "创建桌面快捷方式",
+        options.desktop_shortcut,
     );
-    SetWindowLongPtrW(b, GWL_STYLE, (GetWindowLongPtrW(b, GWL_STYLE) & !15) | 11); // BS_OWNERDRAW
-    winutil::suppress_button_erase(b);
-    ui::apply_font(b, font);
-    b
-}
-pub(crate) unsafe fn layout_controls(s: &State, dpi: u32) {
-    for (child, r) in [
-        (s.path, rect(dpi, 42, 274, 394, 24)),
-        (s.browse, rect(dpi, 454, 266, 76, 40)),
-        (s.desktop, rect(dpi, 30, 362, 500, 48)),
-        (s.menu, rect(dpi, 30, 414, 500, 48)),
-        (s.launch, rect(dpi, 30, 466, 500, 48)),
-        (s.primary, rect(dpi, 350, 672, 180, 40)),
-        (s.secondary, rect(dpi, 244, 672, 96, 40)),
-        (s.close, rect(dpi, 516, 10, 28, 28)),
-    ] {
-        let _ = SetWindowPos(
-            child,
-            None,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    for c in [s.desktop, s.menu, s.launch] {
-        ui::theme_checkbox(c, s.is_dark, dpi);
-    }
+    let open_client =
+        ui::create_child_check(hwnd, ui::ID_LAUNCH, 0, 0, 0, 0, "安装后打开客户端", true);
+    let _ = ShowWindow(open_client, SW_HIDE);
+    let state = State {
+        is_dark,
+        dpi,
+        renderer: Renderer::new(dpi, is_dark),
+        path,
+        browse,
+        desktop,
+        open_client,
+        primary: button(hwnd, PRIMARY, "开始安装"),
+        secondary: button(hwnd, SECONDARY, "取消安装"),
+        minimize: button(hwnd, MINIMIZE, "最小化"),
+        close: button(hwnd, CLOSE, "关闭"),
+        page: Page::Configure,
+        options,
+        detection,
+        driver_text: "正在检测兼容的 x64 驱动…".into(),
+        work: None,
+        launch_allowed: false,
+        percent: 0,
+        message: String::new(),
+    };
+    let _ = ShowWindow(state.secondary, SW_HIDE);
+    state.layout_controls();
+    state
 }
 
-unsafe fn invalidate_button(hwnd: HWND, s: &State, id: isize) {
-    let btn = match id {
-        PRIMARY => s.primary,
-        SECONDARY => s.secondary,
-        CLOSE => s.close,
-        ui::ID_BROWSE => s.browse,
-        _ => return,
-    };
-    let _ = InvalidateRect(Some(btn), None, false);
-    let mut rc = RECT::default();
-    if GetWindowRect(btn, &mut rc).is_ok() {
-        let points = std::slice::from_raw_parts_mut(&mut rc as *mut _ as *mut POINT, 2);
-        let _ = MapWindowPoints(None, Some(hwnd), points);
-        let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
-    }
-}
 unsafe fn init(hwnd: HWND) -> State {
-    let dpi = window_dpi(hwnd);
-    let font = create_font(14, dpi, false);
-    let small = create_font(UI_CAPTION_SIZE, dpi, false);
-    let title = winutil::create_font_weight(28, dpi, 600);
-    let brand = winutil::create_font_weight(12, dpi, 600);
-    let chip = create_font(12, dpi, false);
-    let medium = winutil::create_font_weight(13, dpi, 500);
-    let heading = winutil::create_font_weight(14, dpi, 600);
     let mut options = InstallOptions::default();
     if let Ok(pf) = knownfolder::program_files() {
         options.install_dir = pf.join("drcom4scutGUI");
@@ -174,424 +196,42 @@ unsafe fn init(hwnd: HWND) -> State {
     if let Ok(Some(existing)) = drcom4scut_gui::install::registry::registered_install_dir() {
         options.install_dir = existing;
     }
-    let r = rect(dpi, 48, 166, 340, 24);
-    let path = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("EDIT"),
-        PCWSTR(wide(&options.install_dir.to_string_lossy()).as_ptr()),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x80),
-        r.left,
-        r.top,
-        r.right - r.left,
-        r.bottom - r.top,
-        Some(hwnd),
-        Some(HMENU(ui::ID_PATH as *mut _)),
-        None,
-        None,
-    )
-    .unwrap_or_default();
-    ui::apply_font(path, font);
-    let browse = button(
-        hwnd,
-        ui::ID_BROWSE,
-        rect(dpi, 410, 156, 102, 42),
-        "浏览…",
-        font,
-    );
-    let desktop = ui::create_child_check(
-        hwnd,
-        ui::ID_DESKTOP,
-        scale(40, dpi),
-        scale(278, dpi),
-        scale(220, dpi),
-        scale(28, dpi),
-        "创建桌面快捷方式",
-        true,
-    );
-    let menu = ui::create_child_check(
-        hwnd,
-        ui::ID_STARTMENU,
-        scale(284, dpi),
-        scale(278, dpi),
-        scale(228, dpi),
-        scale(28, dpi),
-        "添加到开始菜单",
-        true,
-    );
-    let launch = ui::create_child_check(
-        hwnd,
-        ui::ID_LAUNCH,
-        scale(40, dpi),
-        scale(314, dpi),
-        scale(460, dpi),
-        scale(28, dpi),
-        "完成后打开校园网客户端",
-        true,
-    );
-    for c in [desktop, menu, launch] {
-        ui::apply_font(c, font);
-    }
-    let primary = button(hwnd, PRIMARY, rect(dpi, 356, 544, 180, 40), "安装", font);
-    let secondary = button(hwnd, SECONDARY, rect(dpi, 244, 544, 96, 40), "取消", font);
-    let close = button(hwnd, CLOSE, rect(dpi, 508, 16, 28, 28), "×", font);
     let (tx, detection) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(driver::detect_with(&driver::RealDriverHost));
     });
     let is_dark = winutil::is_system_dark_mode();
-    for c in [desktop, menu, launch] {
-        ui::theme_checkbox(c, is_dark, dpi);
-    }
-    let palette = winutil::Palette::for_dark(is_dark);
+    let mut bounds = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut bounds);
+    let (dpi, _) = setup::placement(window_dpi(hwnd), Some(bounds), rect_work_area(bounds));
     SetTimer(Some(hwnd), 1, 150, None);
     ui::round_corners(hwnd);
     winutil::set_window_dark_mode(hwnd, is_dark);
-    let state = State {
-        is_dark,
-        dpi,
-        font,
-        small,
-        title,
-        brand,
-        chip,
-        medium,
-        heading,
-        card: solid_brush(palette.card),
-        field: solid_brush(palette.control),
-        controls: vec![path, browse, desktop, menu, launch],
-        path,
-        browse,
-        desktop,
-        menu,
-        launch,
-        primary,
-        secondary,
-        close,
-        hot: 0,
-        page: Page::Configure,
-        options,
-        detection,
-        driver_text: "正在检测已安装的兼容驱动…".into(),
-        work: None,
-        result: None,
-        percent: 0,
-        message: String::new(),
-        cancelling: false,
-    };
-    layout_controls(&state, dpi);
-    state
-}
-unsafe fn text(
-    hdc: HDC,
-    font: HFONT,
-    r: RECT,
-    value: &str,
-    color: COLORREF,
-    flags: DRAW_TEXT_FORMAT,
-) {
-    let old = SelectObject(hdc, font_as_gdi(font));
-    SetTextColor(hdc, color);
-    SetBkMode(hdc, TRANSPARENT);
-    let mut r = r;
-    let mut value: Vec<u16> = value.encode_utf16().collect();
-    DrawTextW(hdc, &mut value, &mut r, flags | DT_NOPREFIX);
-    SelectObject(hdc, old);
-}
-pub(crate) unsafe fn paint_to_dc(dc: HDC, bounds: RECT, s: &State) {
-    let mem = CreateCompatibleDC(Some(dc));
-    let bmp = CreateCompatibleBitmap(dc, bounds.right, bounds.bottom);
-    let old = SelectObject(mem, HGDIOBJ(bmp.0));
-    let palette = winutil::Palette::for_dark(s.is_dark);
-    let bg = solid_brush(palette.page);
-    let _ = FillRect(mem, &bounds, bg);
-    delete_gdi(brush_as_gdi(bg));
-    let r = |x, y, w, h| rect(s.dpi, x, y, w, h);
-    hero::line(
-        mem,
-        r(0, 47, 560, 1),
-        hero::mix(palette.page, palette.stroke, 55),
-    );
-    hero::logo(mem, r(16, 14, 20, 20));
-    text(
-        mem,
-        s.brand,
-        r(44, 0, 420, 48),
-        "drcom4scut 安装程序",
-        palette.text_primary,
-        DT_SINGLELINE | DT_VCENTER,
-    );
-    if s.page != Page::Finished {
-        hero::surface(mem, r(30, 78, 44, 44), s.dpi, palette.accent_soft, 14);
-        hero::icon(
-            mem,
-            r(41, 89, 22, 22),
-            palette.accent,
-            if s.page == Page::Running {
-                Icon::PackageOpen
-            } else {
-                Icon::Download
-            },
-        );
-        let caption = if s.page == Page::Running {
-            "正在安装".to_string()
-        } else {
-            format!("Windows x64 · {}", env!("CARGO_PKG_VERSION"))
-        };
-        hero::chip(
-            mem,
-            s.chip,
-            scale(530, s.dpi),
-            scale(87, s.dpi),
-            s.dpi,
-            palette.toggle_off,
-            palette.text_primary,
-            None,
-            &caption,
-        );
-    }
-    if s.page == Page::Configure {
-        text(
-            mem,
-            s.title,
-            r(30, 144, 500, 40),
-            "安装校园网客户端",
-            palette.text_primary,
-            DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        text(
-            mem,
-            s.small,
-            r(30, 190, 500, 24),
-            "完成以下设置，即可开始使用。",
-            palette.text_secondary,
-            DT_SINGLELINE,
-        );
-        text(
-            mem,
-            s.heading,
-            r(30, 234, 500, 24),
-            "安装位置",
-            palette.text_primary,
-            DT_SINGLELINE,
-        );
-        let path_focused = !s.path.0.is_null()
-            && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == s.path };
-        hero::field(
-            mem,
-            r(30, 264, 414, 44),
-            s.dpi,
-            palette,
-            if path_focused {
-                hero::FieldState::Focus
-            } else {
-                hero::FieldState::Normal
-            },
-        );
-        text(
-            mem,
-            s.heading,
-            r(30, 334, 500, 24),
-            "安装选项",
-            palette.text_primary,
-            DT_SINGLELINE,
-        );
-        for y in [412, 464] {
-            hero::line(mem, r(30, y, 500, 1), palette.stroke);
-        }
-        hero::surface(mem, r(30, 530, 500, 66), s.dpi, palette.accent_soft, 12);
-        hero::icon(
-            mem,
-            r(44, 546, 18, 18),
-            palette.accent_text,
-            Icon::ShieldCheck,
-        );
-        text(
-            mem,
-            s.small,
-            r(72, 540, 442, 46),
-            &s.driver_text,
-            palette.accent_text,
-            DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-        let note = if s.message.is_empty() {
-            "缺少驱动时将打开 Npcap 官方安装窗口，请按提示完成许可确认。"
-        } else {
-            &s.message
-        };
-        text(
-            mem,
-            s.small,
-            r(30, 606, 500, 42),
-            note,
-            if s.message.is_empty() {
-                palette.text_secondary
-            } else {
-                palette.danger_text
-            },
-            DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-    } else if s.page == Page::Finished {
-        let (icon_bg, icon_fg, symbol) = if s.result.as_ref().is_none_or(|r| !r.ok) {
-            (
-                palette.danger_soft,
-                palette.danger_text,
-                Icon::TriangleAlert,
-            )
-        } else if s
-            .result
-            .as_ref()
-            .is_some_and(|r| r.need_reboot || !driver_flow::ready(&r.driver))
-        {
-            (palette.warning_soft, palette.warning_text, Icon::Info)
-        } else {
-            (palette.success_soft, palette.success_text, Icon::Check)
-        };
-        let heading = if let Some(result) = &s.result {
-            if !result.ok {
-                "安装未完成"
-            } else if result.need_reboot {
-                "请重启电脑后继续"
-            } else if driver_flow::ready(&result.driver) {
-                "安装完成"
-            } else {
-                "应用已安装，驱动待完成"
-            }
-        } else {
-            "安装未完成"
-        };
-        hero::surface(mem, r(254, 132, 52, 52), s.dpi, icon_bg, 14);
-        hero::icon(mem, r(267, 145, 26, 26), icon_fg, symbol);
-        text(
-            mem,
-            s.title,
-            r(30, 204, 500, 40),
-            heading,
-            palette.text_primary,
-            DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        text(
-            mem,
-            s.small,
-            r(60, 250, 440, 48),
-            &s.message,
-            palette.text_secondary,
-            DT_CENTER | DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-        hero::surface(mem, r(30, 318, 500, 64), s.dpi, palette.toggle_off, 12);
-        text(
-            mem,
-            s.chip,
-            r(44, 330, 472, 40),
-            &format!("安装位置\n{}", s.options.install_dir.display()),
-            palette.text_secondary,
-            DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-        text(
-            mem,
-            s.small,
-            r(30, 568, 500, 60),
-            "可以通过 Windows“已安装的应用”卸载本程序。",
-            palette.text_secondary,
-            DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-    } else {
-        text(
-            mem,
-            s.title,
-            r(30, 144, 500, 42),
-            "正在准备客户端",
-            palette.text_primary,
-            DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        text(
-            mem,
-            s.font,
-            r(30, 206, 500, 144),
-            &s.message,
-            palette.text_secondary,
-            DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-        hero::surface(mem, r(30, 382, 500, 8), s.dpi, palette.toggle_off, 4);
-        if s.percent > 0 {
-            hero::surface(
-                mem,
-                r(30, 382, (500 * s.percent.min(100) / 100) as i32, 8),
-                s.dpi,
-                palette.accent,
-                4,
-            );
-        }
-        text(
-            mem,
-            s.small,
-            r(30, 402, 500, 24),
-            "安装进度",
-            palette.text_secondary,
-            DT_SINGLELINE,
-        );
-        text(
-            mem,
-            s.small,
-            r(430, 402, 100, 24),
-            &format!("{}%", s.percent),
-            palette.text_secondary,
-            DT_SINGLELINE | DT_RIGHT,
-        );
-        hero::surface(mem, r(30, 452, 500, 64), s.dpi, palette.toggle_off, 12);
-        text(
-            mem,
-            s.chip,
-            r(44, 464, 472, 40),
-            &format!("安装位置\n{}", s.options.install_dir.display()),
-            palette.text_secondary,
-            DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-        text(
-            mem,
-            s.small,
-            r(30, 568, 500, 60),
-            "请保持窗口打开。Npcap 安装时可能需要在官方窗口确认。",
-            palette.text_secondary,
-            DT_WORDBREAK | DT_WORD_ELLIPSIS,
-        );
-    }
-    hero::line(mem, r(0, 656, 560, 1), palette.stroke);
-    let footer = if s.page == Page::Finished {
-        if s.result.as_ref().is_some_and(|r| r.ok) {
-            "安装成功"
-        } else {
-            "安装未完成"
-        }
-    } else if s.page == Page::Running {
-        "请稍候"
-    } else {
-        "安装到这台电脑"
-    };
-    text(
-        mem,
-        s.small,
-        r(30, 672, 200, 40),
-        footer,
-        palette.text_secondary,
-        DT_SINGLELINE | DT_VCENTER,
-    );
-    let _ = BitBlt(
-        dc,
-        0,
-        0,
-        bounds.right,
-        bounds.bottom,
-        Some(mem),
-        0,
-        0,
-        SRCCOPY,
-    );
-    SelectObject(mem, old);
-    delete_gdi(HGDIOBJ(bmp.0));
-    let _ = DeleteDC(mem);
+    create_state(hwnd, options, detection, dpi, is_dark)
 }
 
-unsafe fn paint(hwnd: HWND, s: &State) {
+pub(crate) unsafe fn paint_to_dc(dc: HDC, bounds: RECT, s: &mut State) {
+    let error = s.page == Page::Configure && !s.message.is_empty();
+    let note = if s.page == Page::Configure && !error {
+        &s.driver_text
+    } else {
+        &s.message
+    };
+    let focused = GetFocus() == s.path;
+    paint_buffered(dc, bounds, |dc| {
+        s.renderer.paint(
+            dc,
+            s.page,
+            note,
+            &s.options.install_dir.to_string_lossy(),
+            s.percent,
+            focused,
+            error,
+        );
+    });
+}
+
+unsafe fn paint(hwnd: HWND, s: &mut State) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
     let mut bounds = RECT::default();
@@ -618,55 +258,90 @@ unsafe fn launch_client(owner: HWND, dir: &std::path::Path) -> Result<(), String
     };
     ShellExecuteExW(&mut info).map_err(|e| {
         if e.code().0 as u32 == 0x800704c7 {
-            "已取消管理员授权，可再次点击“打开校园网”启动客户端。".into()
+            "已取消管理员授权。点击“完成”可重试，或关闭启动选项后退出。".into()
         } else {
             format!("无法启动客户端：{e}")
         }
     })
 }
 
-unsafe fn finish(hwnd: HWND, s: &mut State, result: Result<InstallResult, String>) {
-    s.page = Page::Finished;
-    s.result = match result {
-        Ok(r) => Some(r),
-        Err(e) => {
-            s.message = e;
-            None
-        }
-    };
-    if let Some(r) = &s.result {
-        s.message = r.message.clone();
-        if r.ok && (r.need_reboot || driver_flow::ready(&r.driver)) {
-            s.percent = 100;
-        }
+pub(crate) unsafe fn show_page(hwnd: HWND, s: &mut State, page: Page) {
+    s.page = page;
+    for c in [s.path, s.browse, s.desktop] {
+        let _ = ShowWindow(
+            c,
+            if page == Page::Configure {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
     }
-    let retry_driver = s
-        .result
-        .as_ref()
-        .is_some_and(|r| r.ok && !r.need_reboot && !driver_flow::ready(&r.driver));
-    let failed = s.result.as_ref().is_none_or(|r| !r.ok);
-    label(
-        s.primary,
-        if retry_driver {
-            "重试驱动"
-        } else if failed {
-            "返回设置"
-        } else if s.result.as_ref().is_some_and(|r| r.launch) {
-            "打开校园网"
+    let _ = ShowWindow(
+        s.open_client,
+        if page == Page::Ready && s.launch_allowed {
+            SW_SHOW
         } else {
-            "完成"
+            SW_HIDE
         },
     );
-    label(s.secondary, "关闭");
-    let _ = EnableWindow(s.secondary, true);
+    // Keep the action in the same slot as the client. Esc and the title-bar
+    // close button remain available on every page, including during a retry.
+    if page.busy() {
+        let _ = ShowWindow(s.primary, SW_HIDE);
+        label(
+            s.secondary,
+            if page == Page::Cancelling {
+                "正在取消…"
+            } else {
+                "取消安装"
+            },
+        );
+        let _ = EnableWindow(s.secondary, page == Page::Running);
+        let _ = ShowWindow(s.secondary, SW_SHOW);
+    } else {
+        let _ = ShowWindow(s.secondary, SW_HIDE);
+        label(
+            s.primary,
+            match page {
+                Page::Configure => "开始安装",
+                Page::RetryDriver => "重试驱动",
+                Page::Failed => "返回设置",
+                _ => "完成",
+            },
+        );
+        let _ = ShowWindow(s.primary, SW_SHOW);
+    }
     refresh(hwnd);
 }
+
+pub(crate) unsafe fn finish(hwnd: HWND, s: &mut State, result: Result<InstallResult, String>) {
+    s.launch_allowed = false;
+    let page = match result {
+        Err(e) => {
+            s.message = e;
+            Page::Failed
+        }
+        Ok(r) => {
+            s.message = r.message;
+            if !r.ok {
+                Page::Failed
+            } else if r.need_reboot {
+                Page::Reboot
+            } else if !driver_flow::ready(&r.driver) {
+                Page::RetryDriver
+            } else {
+                s.launch_allowed = r.launch;
+                Page::Ready
+            }
+        }
+    };
+    show_page(hwnd, s, page);
+}
+
 unsafe fn begin(hwnd: HWND, s: &mut State, driver_only: bool) {
     if !driver_only {
-        s.options.install_dir = PathBuf::from(ui::edit_text(s.path).trim());
-        s.options.desktop_shortcut = ui::is_checked(s.desktop);
-        s.options.start_menu_shortcut = ui::is_checked(s.menu);
-        s.options.launch_after = ui::is_checked(s.launch);
+        s.read_install_options();
         let system = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -703,17 +378,9 @@ unsafe fn begin(hwnd: HWND, s: &mut State, driver_only: bool) {
             return;
         }
     };
-    s.page = Page::Running;
-    s.result = None;
     s.percent = 2;
     s.message = "请在系统提示中允许安装，然后等待文件和驱动配置完成。".into();
-    s.cancelling = false;
-    for c in &s.controls {
-        let _ = ShowWindow(*c, SW_HIDE);
-    }
-    label(s.primary, "正在安装…");
-    let _ = EnableWindow(s.primary, false);
-    label(s.secondary, "取消");
+    show_page(hwnd, s, Page::Running);
     let args = vec![
         "--worker".into(),
         format!("--origin={}", dir.display()),
@@ -727,17 +394,17 @@ unsafe fn begin(hwnd: HWND, s: &mut State, driver_only: bool) {
     refresh(hwnd);
 }
 unsafe fn cancel(hwnd: HWND, s: &mut State) {
+    if s.page == Page::Cancelling {
+        return;
+    }
     if s.page == Page::Running {
         if let Some((dir, _)) = &s.work {
             origin::request_cancel(dir);
         }
-        s.cancelling = true;
         s.message =
             "已请求取消，正在等待当前步骤结束。若 Npcap 官方窗口已打开，请在该窗口取消或完成安装。"
                 .into();
-        label(s.secondary, "正在取消");
-        let _ = EnableWindow(s.secondary, false);
-        refresh(hwnd);
+        show_page(hwnd, s, Page::Cancelling);
     } else {
         let _ = DestroyWindow(hwnd);
     }
@@ -747,9 +414,9 @@ unsafe fn tick(hwnd: HWND, s: &mut State) {
 
     if let Ok(status) = s.detection.try_recv() {
         s.driver_text = if status == DriverStatus::Available {
-            "已检测到兼容的 x64 驱动，安装时将直接使用。"
+            DRIVER_READY
         } else {
-            "未检测到可用的 x64 驱动，安装时将自动下载并安装。"
+            DRIVER_REQUIRED
         }
         .into();
         needs_refresh = true;
@@ -762,7 +429,7 @@ unsafe fn tick(hwnd: HWND, s: &mut State) {
         return;
     };
 
-    if !s.cancelling {
+    if s.page != Page::Cancelling {
         if let Ok(raw) = std::fs::read(dir.join("status.json")) {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
                 let new_percent = v["percent"].as_u64().unwrap_or(0).min(100) as u32;
@@ -798,10 +465,6 @@ unsafe fn tick(hwnd: HWND, s: &mut State) {
             });
         origin::cleanup_origin(dir);
         s.work = None;
-        if let Err(e) = &result {
-            s.message = e.clone();
-        }
-        let _ = EnableWindow(s.primary, true);
         finish(hwnd, s, result);
     } else if needs_refresh {
         refresh(hwnd);
@@ -835,270 +498,128 @@ pub(crate) unsafe extern "system" fn wndproc(
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
             let dc = HDC(wp.0 as *mut _);
-            let palette = winutil::Palette::for_dark(s.is_dark);
-            SetTextColor(dc, palette.text_primary);
-            SetBkMode(dc, TRANSPARENT);
-            let brush = if msg == WM_CTLCOLOREDIT {
-                SetBkColor(dc, palette.control);
-                s.field
-            } else {
-                SetBkColor(dc, palette.card);
-                s.card
-            };
-            LRESULT(brush.0 as isize)
+            SetTextColor(dc, s.renderer.text());
+            SetBkColor(dc, s.renderer.paper());
+            SetDCBrushColor(dc, s.renderer.paper());
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
         }
         WM_DRAWITEM => {
             let d = &*(lp.0 as *const DRAWITEMSTRUCT);
-            winutil::paint_buffered(d.hDC, d.rcItem, |dc| {
-                let palette = winutil::Palette::for_dark(s.is_dark);
-                // Owner-drawn controls must clear their corners as well as the rounded body.
-                let background = solid_brush(palette.page);
-                let _ = FillRect(dc, &d.rcItem, background);
-                delete_gdi(brush_as_gdi(background));
-                let accent = d.CtlID == PRIMARY as u32;
-                let close = d.CtlID == CLOSE as u32;
-                let hot = s.hot == d.CtlID as isize;
-                let pressed = d.itemState.0 & ODS_SELECTED.0 != 0;
-                let disabled =
-                    !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(d.hwndItem)
-                        .as_bool();
-                let (fill, caption) = if accent {
-                    let fill = if disabled {
-                        hero::mix(palette.page, palette.accent, 50)
-                    } else if pressed {
-                        palette.accent_active
-                    } else if hot {
-                        palette.accent_hover
-                    } else {
-                        palette.accent
-                    };
-                    let caption = if disabled {
-                        hero::mix(fill, palette.on_accent, 50)
-                    } else {
-                        palette.on_accent
-                    };
-                    (fill, caption)
-                } else if close {
-                    if hot {
-                        (palette.danger_soft, palette.danger_text)
-                    } else {
-                        (palette.page, palette.text_secondary)
-                    }
-                } else {
-                    // Secondary actions: filled capsule, no border (v3 default).
-                    let fill = if disabled {
-                        palette.disabled_bg
-                    } else if pressed || hot {
-                        palette.stroke_hover
-                    } else {
-                        palette.toggle_off
-                    };
-                    (fill, palette.text_primary)
-                };
-                if close {
-                    hero::surface_ex(dc, d.rcItem, s.dpi, fill, 8, None);
-                } else {
-                    hero::action_surface(dc, d.rcItem, s.dpi, fill);
-                }
-                text(
-                    dc,
-                    s.medium,
-                    d.rcItem,
-                    &ui::edit_text(d.hwndItem),
-                    caption,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            });
+            let kind = match d.CtlID as isize {
+                PRIMARY => Button::Primary,
+                SECONDARY => Button::Cancel,
+                MINIMIZE => Button::Minimize,
+                CLOSE => Button::Close,
+                ui::ID_BROWSE => Button::Browse,
+                _ => return LRESULT(0),
+            };
+            ui::draw_button(&mut s.renderer, d, kind);
             LRESULT(1)
         }
         WM_COMMAND => {
             match (wp.0 & 0xffff) as isize {
                 CLOSE | SECONDARY | 2 => cancel(hwnd, s),
+                MINIMIZE => {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                ui::ID_PATH if s.page == Page::Configure => {
+                    let event = (wp.0 >> 16) as u32;
+                    if event == EN_CHANGE && !s.message.is_empty() {
+                        s.message.clear();
+                        refresh(hwnd);
+                    } else if matches!(event, EN_SETFOCUS | EN_KILLFOCUS) {
+                        refresh(hwnd);
+                    }
+                }
                 ui::ID_BROWSE if s.page == Page::Configure => {
                     if let Some(p) = ui::pick_directory(hwnd, &ui::edit_text(s.path)) {
                         label(s.path, &p.to_string_lossy());
                     }
                 }
-                PRIMARY | 1 => {
-                    if s.page == Page::Configure {
-                        begin(hwnd, s, false);
-                    } else if s.page == Page::Finished {
-                        if s.result.as_ref().is_none_or(|r| !r.ok) {
-                            s.page = Page::Configure;
-                            s.message.clear();
-                            for c in &s.controls {
-                                let _ = ShowWindow(*c, SW_SHOW);
-                            }
-                            label(s.primary, "安装");
-                            label(s.secondary, "取消");
-                            let _ = SetFocus(Some(s.path));
-                            refresh(hwnd);
-                        } else if s
-                            .result
-                            .as_ref()
-                            .is_some_and(|r| !r.need_reboot && !driver_flow::ready(&r.driver))
-                        {
-                            begin(hwnd, s, true);
-                        } else {
-                            if s.result.as_ref().is_some_and(|r| r.launch) {
-                                if let Err(e) = launch_client(hwnd, &s.options.install_dir) {
-                                    s.message = format!("客户端已安装，但无法打开：{e}");
-                                    refresh(hwnd);
-                                    return LRESULT(0);
-                                }
-                            }
-                            let _ = DestroyWindow(hwnd);
-                        }
+                PRIMARY | 1 => match s.page {
+                    Page::Configure => begin(hwnd, s, false),
+                    Page::Failed => {
+                        s.message.clear();
+                        show_page(hwnd, s, Page::Configure);
+                        let _ = SetFocus(Some(s.path));
                     }
-                }
+                    Page::RetryDriver => begin(hwnd, s, true),
+                    Page::Ready | Page::Reboot => {
+                        if s.should_launch() {
+                            if let Err(e) = launch_client(hwnd, &s.options.install_dir) {
+                                s.message = format!("客户端已安装，但无法打开：{e}");
+                                refresh(hwnd);
+                                return LRESULT(0);
+                            }
+                        }
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    Page::Running | Page::Cancelling => {}
+                },
                 _ => {}
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            // Drag by the 48-DIP title bar only, matching the main window.
-            if ((lp.0 >> 16) & 0xffff) < scale(48, s.dpi) as isize {
+            let x = (lp.0 & 0xffff) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xffff) as i16 as i32;
+            let c = s.renderer.controls();
+            if y < c.close.bottom {
                 let _ = SendMessageW(
                     hwnd,
                     WM_NCLBUTTONDOWN,
                     Some(WPARAM(HTCAPTION as usize)),
                     Some(lp),
                 );
+            } else if s.page == Page::Configure
+                && y >= c.browse.top
+                && y < c.browse.bottom
+                && x >= c.desktop.left
+                && x < c.browse.left
+            {
+                let _ = SetFocus(Some(s.path));
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
-            let is_dark = winutil::is_system_dark_mode();
-            if is_dark != s.is_dark {
-                s.is_dark = is_dark;
-                let palette = winutil::Palette::for_dark(is_dark);
-                delete_gdi(brush_as_gdi(s.card));
-                delete_gdi(brush_as_gdi(s.field));
-                s.card = solid_brush(palette.card);
-                s.field = solid_brush(palette.control);
-                winutil::set_window_dark_mode(hwnd, is_dark);
-                for c in [s.desktop, s.menu, s.launch] {
-                    ui::theme_checkbox(c, is_dark, s.dpi);
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            let dark = winutil::is_system_dark_mode();
+            if dark != s.is_dark {
+                s.is_dark = dark;
+                s.renderer.set_dark(dark);
+                winutil::set_window_dark_mode(hwnd, dark);
+                for c in [s.desktop, s.open_client] {
+                    ui::theme_checkbox(c, dark, s.dpi);
+                }
+                for c in s.children() {
+                    let _ = InvalidateRect(Some(c), None, true);
                 }
                 refresh(hwnd);
             }
             LRESULT(0)
         }
-        WM_DPICHANGED => {
-            if lp.0 != 0 {
-                let suggested = &*(lp.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                let new_dpi = (wp.0 & 0xffff) as u32;
-                s.dpi = new_dpi;
-                let new_font = create_font(14, new_dpi, false);
-                let new_small = create_font(UI_CAPTION_SIZE, new_dpi, false);
-                let new_title = winutil::create_font_weight(28, new_dpi, 600);
-                let new_brand = winutil::create_font_weight(12, new_dpi, 600);
-                let new_chip = create_font(12, new_dpi, false);
-                let new_medium = winutil::create_font_weight(13, new_dpi, 500);
-                let new_heading = winutil::create_font_weight(14, new_dpi, 600);
-                for child in [
-                    s.path,
-                    s.browse,
-                    s.desktop,
-                    s.menu,
-                    s.launch,
-                    s.primary,
-                    s.secondary,
-                    s.close,
-                ] {
-                    ui::apply_font(child, new_font);
-                }
-                let old_fonts = [
-                    s.font, s.small, s.title, s.brand, s.chip, s.medium, s.heading,
-                ];
-                s.font = new_font;
-                s.small = new_small;
-                s.title = new_title;
-                s.brand = new_brand;
-                s.chip = new_chip;
-                s.medium = new_medium;
-                s.heading = new_heading;
-                for old in old_fonts {
-                    delete_gdi(font_as_gdi(old));
-                }
-                layout_controls(s, new_dpi);
-                let _ = InvalidateRect(Some(hwnd), None, false);
+        WM_DPICHANGED if lp.0 != 0 => {
+            let suggested = *(lp.0 as *const RECT);
+            let (dpi, bounds) = setup::placement(
+                (wp.0 & 0xffff) as u32,
+                Some(suggested),
+                rect_work_area(suggested),
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if dpi != s.dpi {
+                s.dpi = dpi;
+                let old = std::mem::replace(&mut s.renderer, Renderer::new(dpi, s.is_dark));
+                s.layout_controls();
+                drop(old);
             }
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let pt = POINT {
-                x: (lp.0 & 0xffff) as i16 as i32,
-                y: ((lp.0 >> 16) & 0xffff) as i16 as i32,
-            };
-            let child = ChildWindowFromPoint(hwnd, pt);
-            let hot = if child == s.primary && IsWindowVisible(s.primary).as_bool() {
-                PRIMARY
-            } else if child == s.secondary && IsWindowVisible(s.secondary).as_bool() {
-                SECONDARY
-            } else if child == s.close && IsWindowVisible(s.close).as_bool() {
-                CLOSE
-            } else if child == s.browse && IsWindowVisible(s.browse).as_bool() {
-                ui::ID_BROWSE
-            } else {
-                0
-            };
-            if hot != s.hot {
-                let old = s.hot;
-                s.hot = hot;
-                invalidate_button(hwnd, s, old);
-                invalidate_button(hwnd, s, hot);
-            }
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = TrackMouseEvent(&mut tme);
-            LRESULT(0)
-        }
-        WM_SETCURSOR => {
-            if ((lp.0 >> 16) & 0xffff) as u32 == WM_MOUSEMOVE {
-                let child = HWND(wp.0 as *mut _);
-                let hot = if child == s.primary && IsWindowVisible(s.primary).as_bool() {
-                    PRIMARY
-                } else if child == s.secondary && IsWindowVisible(s.secondary).as_bool() {
-                    SECONDARY
-                } else if child == s.close && IsWindowVisible(s.close).as_bool() {
-                    CLOSE
-                } else if child == s.browse && IsWindowVisible(s.browse).as_bool() {
-                    ui::ID_BROWSE
-                } else {
-                    0
-                };
-                if hot != s.hot {
-                    let old = s.hot;
-                    s.hot = hot;
-                    invalidate_button(hwnd, s, old);
-                    invalidate_button(hwnd, s, hot);
-                }
-            }
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_MOUSELEAVE => {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rect);
-            if !PtInRect(&rect, pt).as_bool() {
-                s.hot = 0;
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            refresh(hwnd);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1117,13 +638,8 @@ pub(crate) unsafe extern "system" fn wndproc(
 }
 pub fn run() {
     unsafe {
-        if let Some(hwnd) = ui::create_popup(
-            w!("DrcomSetup"),
-            "校园网客户端安装",
-            560,
-            720,
-            Some(wndproc),
-        ) {
+        if let Some(hwnd) = ui::create_popup(w!("DrcomSetup"), "校园网客户端安装", Some(wndproc))
+        {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if !IsDialogMessageW(hwnd, &msg).as_bool() {
@@ -1131,6 +647,56 @@ pub fn run() {
                     DispatchMessageW(&msg);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_menu_is_independent_of_desktop_and_launch_choices() {
+        unsafe {
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                352,
+                392,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let options = InstallOptions {
+                start_menu_shortcut: false,
+                ..InstallOptions::default()
+            };
+            let mut state = create_state(parent, options, mpsc::channel().1, 96, false);
+            assert_eq!(
+                state
+                    .children()
+                    .iter()
+                    .filter(|&&c| {
+                        GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE.0 as isize != 0
+                            && GetWindowLongPtrW(c, GWL_STYLE) & 15 == BS_AUTOCHECKBOX as isize
+                    })
+                    .count(),
+                1
+            );
+            for enabled in [true, false] {
+                state.read_install_options();
+                assert_eq!(state.options.desktop_shortcut, enabled);
+                assert!(state.options.start_menu_shortcut);
+                assert!(!state.should_launch());
+                let _ = SendMessageW(state.desktop, BM_CLICK, None, None);
+            }
+            let _ = DestroyWindow(parent);
         }
     }
 }

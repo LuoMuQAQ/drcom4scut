@@ -4,6 +4,7 @@ pub mod acl;
 pub mod cli;
 pub mod driver;
 pub mod driver_flow;
+pub mod driver_removal;
 pub mod flow;
 pub mod identity;
 pub mod knownfolder;

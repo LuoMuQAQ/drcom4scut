@@ -13,6 +13,8 @@ mod dropdown;
 mod paint;
 pub(crate) mod window;
 
+pub use paint::setup;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_APP,

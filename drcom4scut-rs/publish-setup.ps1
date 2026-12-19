@@ -1,5 +1,5 @@
 # 构建 Rust 安装版：原生 Win32 GUI + uninstall + 嵌入二者的 Setup。
-# 主程序不含内嵌字体；安装器/卸载器启用 embedded-fonts 保留原有 Noto Sans SC。
+# 主程序、安装器和卸载器均使用 Windows 系统字体。
 # 三个必踩坑：显式 nightly-gnu、--target gnu、CARGO_TARGET_DIR 纯 ASCII。
 
 param(
@@ -33,8 +33,8 @@ Remove-Item Env:DRCOM_UNINSTALL_EXE -ErrorAction SilentlyContinue
 & cargo "+$toolchain" build --locked --release --target $target --bin drcom4scutGUI
 if ($LASTEXITCODE -ne 0) { throw 'cargo build GUI failed' }
 
-Write-Host 'Building uninstall (embedded installer fonts)...'
-& cargo "+$toolchain" build --locked --release --features embedded-fonts --target $target --bin uninstall
+Write-Host 'Building uninstall (system fonts)...'
+& cargo "+$toolchain" build --locked --release --target $target --bin uninstall
 if ($LASTEXITCODE -ne 0) { throw 'cargo build uninstall failed' }
 
 $out = Join-Path $env:CARGO_TARGET_DIR "$target\release"
@@ -45,7 +45,7 @@ $env:DRCOM_GUI_EXE = (Join-Path $payload 'drcom4scutGUI.exe')
 $env:DRCOM_UNINSTALL_EXE = (Join-Path $payload 'uninstall.exe')
 
 Write-Host 'Building setup with embedded payload...'
-& cargo "+$toolchain" build --locked --release --features embedded-fonts --target $target --bin drcom4scut-Setup
+& cargo "+$toolchain" build --locked --release --target $target --bin drcom4scut-Setup
 if ($LASTEXITCODE -ne 0) { throw 'cargo build setup failed' }
 
 $rel = [IO.Path]::GetFullPath($ReleaseDirectory)

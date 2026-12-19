@@ -44,17 +44,21 @@ fn copy_with_acl(self_exe: &Path, install_id: &str, sddl: &str) -> Result<PathBu
 pub struct CleanupTarget {
     pub install_dir: String,
     pub install_id: String,
+    #[serde(default)]
+    pub remove_driver: Option<super::driver_removal::CaptureDriver>,
 }
 
 pub fn write_cleanup_target(
     copy_exe: &Path,
     install_dir: &Path,
     install_id: &str,
+    remove_driver: Option<super::driver_removal::CaptureDriver>,
 ) -> Result<(), String> {
     let dir = copy_exe.parent().ok_or("卸载副本缺少目录")?;
     let target = CleanupTarget {
         install_dir: install_dir.to_string_lossy().into_owned(),
         install_id: install_id.to_string(),
+        remove_driver,
     };
     std::fs::write(
         dir.join("target.json"),
@@ -173,8 +177,19 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let copy = dir.join("uninstall.exe");
         std::fs::write(&copy, b"fake-uninstaller").unwrap();
-        write_cleanup_target(&copy, Path::new(r"C:\TestApp"), &id).unwrap();
-        assert_eq!(read_cleanup_target(&copy).unwrap().install_id, id);
+        let selected = Some(super::super::driver_removal::CaptureDriver::Npcap);
+        write_cleanup_target(&copy, Path::new(r"C:\TestApp"), &id, selected).unwrap();
+        let target = read_cleanup_target(&copy).unwrap();
+        assert_eq!(target.install_id, id);
+        assert_eq!(target.remove_driver, selected);
+        let mut legacy = serde_json::to_value(target).unwrap();
+        legacy.as_object_mut().unwrap().remove("removeDriver");
+        assert_eq!(
+            serde_json::from_value::<CleanupTarget>(legacy)
+                .unwrap()
+                .remove_driver,
+            None
+        );
         assert!(!dir.join("target.json").exists());
         let lock = std::fs::OpenOptions::new()
             .read(true)

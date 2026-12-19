@@ -11,12 +11,11 @@
 核验哈希与签名后启动官方交互安装程序。免费版不能静默安装。
 
 
---- Bundled installer font license ---
+--- Optional font resources ---
 
-The main drcom4scutGUI client uses the installed Windows system fonts
-(Microsoft YaHei UI / Segoe UI) and contains no embedded font payload.
-The Setup and uninstaller binaries keep the following Noto Sans SC font
-instances for their own GDI-rendered installer UI:
+The drcom4scutGUI client, Setup and uninstaller use Windows system fonts
+(Microsoft YaHei UI / Segoe UI). The following license covers the optional
+Noto Sans SC resources for builds with the embedded-fonts feature.
 
 Noto Sans SC Regular / Medium - static TrueType instances
 Copyright (c) 2014-2021 Adobe (http://www.adobe.com/).

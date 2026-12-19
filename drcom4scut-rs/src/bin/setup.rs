@@ -231,10 +231,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drcom4scut_gui::install::ui;
+    use drcom4scut_gui::ui::compact::setup::Page;
     use drcom4scut_gui::ui::winutil::*;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     #[test]
@@ -299,14 +300,15 @@ mod tests {
         if matches!(
             msg,
             WM_DRAWITEM | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
-        ) {
+        ) || (msg == WM_COMMAND && wp.0 & 0xffff == ui::ID_PATH as usize)
+        {
             setup_window::wndproc(hwnd, msg, wp, lp)
         } else {
             DefWindowProcW(hwnd, msg, wp, lp)
         }
     }
 
-    unsafe fn print_children(canvas: &TestCanvas, parent: HWND, state: &setup_window::State) {
+    unsafe fn print_children(canvas: &TestCanvas, parent: HWND, state: &mut setup_window::State) {
         let bounds = RECT {
             left: 0,
             top: 0,
@@ -316,16 +318,7 @@ mod tests {
         setup_window::paint_to_dc(canvas.dc, bounds, state);
         let mut parent_rect = RECT::default();
         GetWindowRect(parent, &mut parent_rect).unwrap();
-        for child in [
-            state.path,
-            state.browse,
-            state.desktop,
-            state.menu,
-            state.launch,
-            state.primary,
-            state.secondary,
-            state.close,
-        ] {
+        for child in state.children() {
             if GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE.0 as isize == 0 {
                 continue;
             }
@@ -352,107 +345,6 @@ mod tests {
         }
     }
 
-    unsafe fn fixture_button(parent: HWND, id: isize, r: RECT, label: &str, font: HFONT) -> HWND {
-        let child = drcom4scut_gui::install::ui::create_child_button(
-            parent,
-            id,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            label,
-        );
-        SetWindowLongPtrW(
-            child,
-            GWL_STYLE,
-            (GetWindowLongPtrW(child, GWL_STYLE) & !15) | 11,
-        );
-        drcom4scut_gui::ui::winutil::suppress_button_erase(child);
-        drcom4scut_gui::install::ui::apply_font(child, font);
-        child
-    }
-
-    unsafe fn attach_fixture(parent: HWND, state: &mut setup_window::State) {
-        use drcom4scut_gui::install::ui;
-        let dpi = state.dpi;
-        let r = |x, y, w, h| RECT {
-            left: scale(x, dpi),
-            top: scale(y, dpi),
-            right: scale(x + w, dpi),
-            bottom: scale(y + h, dpi),
-        };
-        let path_rect = r(48, 166, 340, 24);
-        state.path = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            PCWSTR(wide(&state.options.install_dir.to_string_lossy()).as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x80),
-            path_rect.left,
-            path_rect.top,
-            path_rect.right - path_rect.left,
-            path_rect.bottom - path_rect.top,
-            Some(parent),
-            Some(HMENU(ui::ID_PATH as *mut _)),
-            None,
-            None,
-        )
-        .unwrap();
-        ui::apply_font(state.path, state.font);
-        let b = r(410, 156, 102, 42);
-        state.browse = fixture_button(parent, ui::ID_BROWSE, b, "浏览…", state.font);
-        state.desktop = ui::create_child_check(
-            parent,
-            ui::ID_DESKTOP,
-            scale(40, dpi),
-            scale(278, dpi),
-            scale(220, dpi),
-            scale(28, dpi),
-            "创建桌面快捷方式",
-            true,
-        );
-        state.menu = ui::create_child_check(
-            parent,
-            ui::ID_STARTMENU,
-            scale(284, dpi),
-            scale(278, dpi),
-            scale(228, dpi),
-            scale(28, dpi),
-            "添加到开始菜单",
-            true,
-        );
-        state.launch = ui::create_child_check(
-            parent,
-            ui::ID_LAUNCH,
-            scale(40, dpi),
-            scale(314, dpi),
-            scale(460, dpi),
-            scale(28, dpi),
-            "完成后打开校园网客户端",
-            true,
-        );
-        for c in [state.desktop, state.menu, state.launch] {
-            ui::apply_font(c, state.font);
-            ui::theme_checkbox(c, state.is_dark, dpi);
-            assert!(ui::is_checked(c));
-            let _ = SendMessageW(c, BM_CLICK, None, None);
-            assert!(!ui::is_checked(c), "checkbox must remain interactive");
-            let _ = SendMessageW(c, BM_CLICK, None, None);
-            assert!(ui::is_checked(c));
-        }
-        state.primary = fixture_button(parent, 3001, r(356, 544, 180, 40), "安装", state.font);
-        state.secondary = fixture_button(parent, 3002, r(244, 544, 96, 40), "取消", state.font);
-        state.close = fixture_button(parent, 3003, r(508, 16, 28, 28), "×", state.font);
-        state.controls = vec![
-            state.path,
-            state.browse,
-            state.desktop,
-            state.menu,
-            state.launch,
-        ];
-        SetWindowLongPtrW(parent, GWLP_USERDATA, state as *mut _ as isize);
-        setup_window::layout_controls(state, dpi);
-    }
-
     unsafe fn create_fixture_parent(w: i32, h: i32) -> (HWND, isize) {
         let parent = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -477,196 +369,240 @@ mod tests {
         (parent, old_proc)
     }
 
-    unsafe fn fixture_state(is_dark: bool, dpi: u32) -> Box<setup_window::State> {
-        let palette = Palette::for_dark(is_dark);
-        Box::new(setup_window::State {
-            is_dark,
+    unsafe fn fixture_state(parent: HWND, dark: bool, dpi: u32) -> Box<setup_window::State> {
+        let mut state = Box::new(setup_window::create_state(
+            parent,
+            InstallOptions::default(),
+            std::sync::mpsc::channel().1,
             dpi,
-            font: create_font(14, dpi, false),
-            small: create_font(UI_CAPTION_SIZE, dpi, false),
-            title: create_font_weight(28, dpi, 600),
-            brand: create_font_weight(12, dpi, 600),
-            chip: create_font(12, dpi, false),
-            medium: create_font_weight(13, dpi, 500),
-            heading: create_font_weight(14, dpi, 600),
-            card: solid_brush(palette.card),
-            field: solid_brush(palette.control),
-            controls: Vec::new(),
-            path: HWND::default(),
-            browse: HWND::default(),
-            desktop: HWND::default(),
-            menu: HWND::default(),
-            launch: HWND::default(),
-            primary: HWND::default(),
-            secondary: HWND::default(),
-            close: HWND::default(),
-            hot: 0,
-            page: setup_window::Page::Configure,
-            options: flow::InstallOptions {
-                install_dir: PathBuf::from(r"C:\Program Files\drcom4scut"),
-                desktop_shortcut: true,
-                start_menu_shortcut: true,
-                launch_after: true,
-                ..Default::default()
-            },
-            detection: std::sync::mpsc::channel().1,
-            driver_text: "已检测到兼容的 x64 驱动，安装时将直接使用。".into(),
-            work: None,
-            result: None,
-            percent: 0,
-            message: String::new(),
-            cancelling: false,
-        })
+            dark,
+        ));
+        state.driver_text = setup_window::DRIVER_READY.into();
+        SetWindowLongPtrW(parent, GWLP_USERDATA, &mut *state as *mut _ as isize);
+        state
+    }
+
+    unsafe fn destroy_fixture(parent: HWND, old_proc: isize) {
+        SetWindowLongPtrW(parent, GWLP_USERDATA, 0);
+        SetWindowLongPtrW(parent, GWLP_WNDPROC, old_proc);
+        let _ = DestroyWindow(parent);
+    }
+
+    unsafe fn visible(child: HWND) -> bool {
+        GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE.0 as isize != 0
     }
 
     #[test]
     fn checkbox_roundtrip_stays_interactive() {
         unsafe {
-            // attach_fixture 内含 BM_CLICK/BM_GETCHECK 勾选往返断言；
-            // 不触发安装初始化、驱动探测、工作线程或提权。
-            let (parent, old_proc) = create_fixture_parent(scale(560, 96), scale(720, 96));
-            let mut state = fixture_state(false, 96);
-            attach_fixture(parent, &mut state);
-            SetWindowLongPtrW(parent, GWLP_USERDATA, 0);
-            SetWindowLongPtrW(parent, GWLP_WNDPROC, old_proc);
-            let _ = DestroyWindow(parent);
+            let (parent, old_proc) = create_fixture_parent(352, 392);
+            let mut state = fixture_state(parent, false, 96);
+            assert!(visible(state.desktop));
+            assert!(ui::is_checked(state.desktop));
+            assert!(!visible(state.open_client));
+            assert!(!state.should_launch());
+            let _ = SendMessageW(state.desktop, BM_CLICK, None, None);
+            assert!(!ui::is_checked(state.desktop));
+            let result = InstallResult {
+                ok: true,
+                install_dir: String::new(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                need_reboot: false,
+                launch: true,
+                message: String::new(),
+                driver: "available".into(),
+            };
+            setup_window::finish(parent, &mut state, Ok(result.clone()));
+            assert!(!visible(state.desktop));
+            assert!(visible(state.open_client));
+            assert_eq!(ui::edit_text(state.primary), "完成");
+            assert!(state.should_launch());
+            let _ = SendMessageW(state.open_client, BM_CLICK, None, None);
+            assert!(!state.should_launch());
+            let _ = SendMessageW(state.open_client, BM_CLICK, None, None);
+            assert!(state.should_launch());
+            setup_window::finish(
+                parent,
+                &mut state,
+                Ok(InstallResult {
+                    launch: false,
+                    ..result
+                }),
+            );
+            assert!(!visible(state.open_client));
+            assert!(!state.should_launch());
+            destroy_fixture(parent, old_proc);
+        }
+    }
+
+    #[test]
+    fn invalid_path_clears_when_corrected_and_long_paths_survive_editing() {
+        unsafe {
+            let (parent, old_proc) = create_fixture_parent(352, 392);
+            let mut state = fixture_state(parent, false, 96);
+            state.message = "请输入安装目录。".into();
+            let path = r"D:\校园网络\Long directory name\Windows x64\客户端\drcom4scutGUI";
+            let _ = SetWindowTextW(state.path, PCWSTR(wide(path).as_ptr()));
+            assert!(state.message.is_empty());
+            assert_eq!(ui::edit_text(state.path), path);
+            destroy_fixture(parent, old_proc);
+        }
+    }
+
+    #[test]
+    fn compact_layout_and_actions_follow_the_current_page() {
+        unsafe {
+            for dpi in [96, 120, 144, 168, 192, 216, 240, 264, 288] {
+                let (w, h) = (scale(352, dpi), scale(392, dpi));
+                let (parent, old_proc) = create_fixture_parent(w, h);
+                let mut state = fixture_state(parent, false, dpi);
+                let mut bounds = RECT::default();
+                GetWindowRect(parent, &mut bounds).unwrap();
+                for page in [
+                    Page::Configure,
+                    Page::Running,
+                    Page::Cancelling,
+                    Page::Failed,
+                    Page::Reboot,
+                    Page::RetryDriver,
+                    Page::Ready,
+                    Page::Configure,
+                ] {
+                    setup_window::show_page(parent, &mut state, page);
+                    assert_eq!(visible(state.path), page == Page::Configure);
+                    assert_eq!(visible(state.desktop), page == Page::Configure);
+                    if page != Page::Ready {
+                        assert!(!visible(state.open_client));
+                        assert!(!state.should_launch());
+                    }
+                    assert_eq!(visible(state.primary), !page.busy());
+                    assert_eq!(visible(state.secondary), page.busy());
+                    let mut placed: Vec<RECT> = Vec::new();
+                    for child in state.children() {
+                        if !visible(child) {
+                            continue;
+                        }
+                        let mut r = RECT::default();
+                        GetWindowRect(child, &mut r).unwrap();
+                        assert!(
+                            r.left >= bounds.left
+                                && r.right <= bounds.right
+                                && r.top >= bounds.top
+                                && r.bottom <= bounds.bottom
+                                && r.right > r.left
+                                && r.bottom > r.top,
+                            "{dpi} dpi: {r:?}"
+                        );
+                        assert!(
+                            placed.iter().all(|p| r.left >= p.right
+                                || r.right <= p.left
+                                || r.top >= p.bottom
+                                || r.bottom <= p.top),
+                            "{dpi} dpi: overlapping controls {r:?}"
+                        );
+                        placed.push(r);
+                    }
+                }
+                destroy_fixture(parent, old_proc);
+            }
         }
     }
 
     #[test]
     #[ignore = "explicit offscreen setup snapshot rendering and PNG artifacts"]
-    fn render_heroui_setup_snapshots() {
+    fn render_compact_setup_snapshots() {
         unsafe {
-            let out_dir = std::path::PathBuf::from(
+            let out_dir = PathBuf::from(
                 std::env::var_os("DRCOM_UI_ARTIFACT_DIR").expect("set artifact directory"),
             );
-            let _ = std::fs::create_dir_all(&out_dir);
-            let save = |canvas: &TestCanvas, name: String| {
-                let path = out_dir.join(name);
-                canvas.save_png(&path);
-                golden_review(&path);
-            };
-
-            for (mode_name, is_dark) in [("light", false), ("dark", true)] {
-                for dpi in [96, 120, 144, 192] {
-                    let w = scale(560, dpi);
-                    let h = scale(720, dpi);
+            std::fs::create_dir_all(&out_dir).unwrap();
+            for (mode, dark) in [("light", false), ("dark", true)] {
+                for dpi in [96, 120, 144, 192, 288] {
+                    let w = scale(352, dpi);
+                    let h = scale(392, dpi);
                     let (parent, old_proc) = create_fixture_parent(w, h);
-
-                    // All child controls are native Win32 controls; no installer init,
-                    // driver detection, worker or elevation is involved.
-                    // 1. Configure page
-                    let mut state = fixture_state(is_dark, dpi);
-                    attach_fixture(parent, &mut state);
-
-                    let canvas = TestCanvas::new(w, h);
-                    print_children(&canvas, parent, &state);
-                    save(&canvas, format!("setup-{mode_name}-{dpi}dpi-configure.png"));
-
+                    let mut state = fixture_state(parent, dark, dpi);
+                    let save = |s: &mut setup_window::State, name: &str| {
+                        let canvas = TestCanvas::new(w, h);
+                        print_children(&canvas, parent, s);
+                        let path = out_dir.join(format!("setup-{mode}-{dpi}dpi-{name}.png"));
+                        canvas.save_png(&path);
+                        golden_review(&path);
+                    };
+                    save(&mut state, "configure");
+                    state.driver_text = setup_window::DRIVER_REQUIRED.into();
+                    let _ = SendMessageW(state.desktop, BM_CLICK, None, None);
+                    save(&mut state, "configure-driver");
+                    let path =
+                        wide(r"D:\校园网络\Long directory name\Windows x64\客户端\drcom4scutGUI");
+                    let _ = SetWindowTextW(state.path, PCWSTR(path.as_ptr()));
+                    save(&mut state, "configure-long-path");
                     state.message = "安装位置不可写，请选择其他文件夹。".into();
-                    let canvas = TestCanvas::new(w, h);
-                    print_children(&canvas, parent, &state);
-                    save(
-                        &canvas,
-                        format!("setup-{mode_name}-{dpi}dpi-configure-error.png"),
-                    );
-                    state.message.clear();
+                    save(&mut state, "configure-error");
 
-                    // 2. Running page
-                    state.page = setup_window::Page::Running;
+                    setup_window::show_page(parent, &mut state, Page::Running);
                     state.percent = 45;
-                    state.message = "正在解压并写入客户端文件 (45%)…".into();
-                    for c in &state.controls {
-                        let _ = ShowWindow(*c, SW_HIDE);
+                    state.message = "正在解压并写入客户端文件…".into();
+                    save(&mut state, "running");
+                    setup_window::show_page(parent, &mut state, Page::Cancelling);
+                    state.message = "已请求取消，正在等待当前步骤结束。若 Npcap 官方窗口已打开，请在该窗口取消或完成安装。".into();
+                    save(&mut state, "cancelling");
+
+                    for (name, page, driver, message, action) in [
+                        (
+                            "success",
+                            Page::Ready,
+                            "available",
+                            "已检测到兼容驱动，无需重复安装。",
+                            "完成",
+                        ),
+                        (
+                            "driver-retry",
+                            Page::RetryDriver,
+                            "missing",
+                            "应用文件已写入，但 Npcap 驱动安装未完成。请点击重试。",
+                            "重试驱动",
+                        ),
+                        (
+                            "reboot",
+                            Page::Reboot,
+                            "need_reboot",
+                            "驱动配置已更新，需要重启系统后生效。",
+                            "完成",
+                        ),
+                        (
+                            "failed",
+                            Page::Failed,
+                            "missing",
+                            "用户取消了管理员授权或安装过程中止。",
+                            "返回设置",
+                        ),
+                    ] {
+                        let result = InstallResult {
+                            ok: page != Page::Failed,
+                            install_dir: InstallOptions::default()
+                                .install_dir
+                                .to_string_lossy()
+                                .into_owned(),
+                            version: env!("CARGO_PKG_VERSION").into(),
+                            need_reboot: page == Page::Reboot,
+                            launch: page == Page::Ready,
+                            message: message.into(),
+                            driver: driver.into(),
+                        };
+                        setup_window::finish(parent, &mut state, Ok(result));
+                        assert_eq!(state.page, page);
+                        assert_eq!(visible(state.open_client), page == Page::Ready);
+                        assert_eq!(state.should_launch(), page == Page::Ready);
+                        assert_eq!(ui::edit_text(state.primary), action);
+                        save(&mut state, &format!("finished-{name}"));
+                        if page == Page::Ready {
+                            let _ = SendMessageW(state.open_client, BM_CLICK, None, None);
+                            assert!(!state.should_launch());
+                            save(&mut state, "finished-no-launch");
+                        }
                     }
-                    let _ = EnableWindow(state.primary, false);
-                    let _ = SetWindowTextW(state.primary, PCWSTR(wide("正在安装…").as_ptr()));
-                    let canvas = TestCanvas::new(w, h);
-                    print_children(&canvas, parent, &state);
-                    save(&canvas, format!("setup-{mode_name}-{dpi}dpi-running.png"));
-
-                    // 3. Finished (Success)
-                    state.page = setup_window::Page::Finished;
-                    state.percent = 100;
-                    state.result = Some(flow::InstallResult {
-                        ok: true,
-                        install_dir: r"C:\Program Files\drcom4scut".into(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        need_reboot: false,
-                        launch: true,
-                        message: "客户端已安装完成，可以立即开始连接校园网。".into(),
-                        driver: "present".into(),
-                    });
-                    state.message = "客户端已安装完成，可以立即开始连接校园网。".into();
-                    let _ = EnableWindow(state.primary, true);
-                    let _ = SetWindowTextW(state.primary, PCWSTR(wide("打开校园网").as_ptr()));
-                    let _ = SetWindowTextW(state.secondary, PCWSTR(wide("关闭").as_ptr()));
-                    let canvas = TestCanvas::new(w, h);
-                    print_children(&canvas, parent, &state);
-                    save(
-                        &canvas,
-                        format!("setup-{mode_name}-{dpi}dpi-finished-success.png"),
-                    );
-
-                    // 4. Finished (Driver retry)
-                    state.result = Some(flow::InstallResult {
-                        ok: true,
-                        install_dir: r"C:\Program Files\drcom4scut".into(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        need_reboot: false,
-                        launch: false,
-                        message: "应用文件已写入，但 Npcap 驱动安装未完成。请点击重试。".into(),
-                        driver: "missing".into(),
-                    });
-                    state.message = "应用文件已写入，但 Npcap 驱动安装未完成。请点击重试。".into();
-                    let _ = SetWindowTextW(state.primary, PCWSTR(wide("重试驱动").as_ptr()));
-                    let canvas = TestCanvas::new(w, h);
-                    print_children(&canvas, parent, &state);
-                    save(
-                        &canvas,
-                        format!("setup-{mode_name}-{dpi}dpi-finished-driver-retry.png"),
-                    );
-
-                    // 5. Finished (Reboot needed)
-                    state.result = Some(flow::InstallResult {
-                        ok: true,
-                        install_dir: r"C:\Program Files\drcom4scut".into(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        need_reboot: true,
-                        launch: false,
-                        message: "驱动配置已更新，需要重启系统后生效。".into(),
-                        driver: "need_reboot".into(),
-                    });
-                    state.message = "驱动配置已更新，需要重启系统后生效。".into();
-                    let _ = SetWindowTextW(state.primary, PCWSTR(wide("完成").as_ptr()));
-                    let canvas = TestCanvas::new(w, h);
-                    print_children(&canvas, parent, &state);
-                    save(
-                        &canvas,
-                        format!("setup-{mode_name}-{dpi}dpi-finished-reboot.png"),
-                    );
-
-                    // 6. Finished (Failed)
-                    state.result = Some(flow::InstallResult {
-                        ok: false,
-                        install_dir: r"C:\Program Files\drcom4scut".into(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        need_reboot: false,
-                        launch: false,
-                        message: "用户取消了管理员授权或安装过程中止。".into(),
-                        driver: "missing".into(),
-                    });
-                    state.message = "用户取消了管理员授权或安装过程中止。".into();
-                    let _ = SetWindowTextW(state.primary, PCWSTR(wide("返回设置").as_ptr()));
-                    let canvas = TestCanvas::new(w, h);
-                    print_children(&canvas, parent, &state);
-                    save(
-                        &canvas,
-                        format!("setup-{mode_name}-{dpi}dpi-finished-failed.png"),
-                    );
-                    SetWindowLongPtrW(parent, GWLP_USERDATA, 0);
-                    SetWindowLongPtrW(parent, GWLP_WNDPROC, old_proc);
-                    let _ = DestroyWindow(parent);
+                    destroy_fixture(parent, old_proc);
                 }
             }
         }
