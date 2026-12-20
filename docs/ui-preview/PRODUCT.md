@@ -1,6 +1,8 @@
 # drcom4scut 主窗口设计提案
 <!-- impeccable:product-schema 1 -->
 
+> 历史 GPUI 设计阶段，保留评审稿。现行 TideLink 0.4.x 为 Win32/GDI/GDI+ 自绘，使用「潮生」图标；不要据本稿修改已删除的 `coreproc.rs` 或重新嵌入独立核心。见 [现行说明](../../drcom4scut-rs/README.md)。
+
 ## 平台与范围
 
 面向 Windows 客户端的 GPUI 主窗口。index.html 是交互设计稿，页面下方的状态、明暗切换和重置工具只用于评审。正式窗口跟随 Windows 外观，网卡选择使用 Windows 菜单。

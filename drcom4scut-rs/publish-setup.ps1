@@ -23,6 +23,7 @@ Set-Location $root
 $toml = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'Cargo.toml')
 if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Missing package version' }
 $version = $Matches[1]
+$product = (Get-Content -LiteralPath (Join-Path $root 'resources/product-name.txt') -Raw -Encoding UTF8).Trim()
 
 $payload = $PayloadDirectory
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
@@ -52,7 +53,7 @@ $rel = [IO.Path]::GetFullPath($ReleaseDirectory)
 $relSetup = Join-Path $rel 'setup'
 New-Item -ItemType Directory -Force -Path $rel | Out-Null
 New-Item -ItemType Directory -Force -Path $relSetup | Out-Null
-$gui = Join-Path $rel "drcom4scutGUI-$version.exe"
+$gui = Join-Path $rel "$product-$version.exe"
 Copy-Item (Join-Path $payload 'drcom4scutGUI.exe') $gui -Force
 if ($UpdateUnversioned) {
     try {
@@ -64,7 +65,7 @@ if ($UpdateUnversioned) {
 } else {
     Write-Host "Kept release\drcom4scutGUI.exe untouched; canonical artifact: $gui"
 }
-$setup = Join-Path $relSetup "drcom4scut-Setup-$version.exe"
+$setup = Join-Path $relSetup "$product-Setup-$version.exe"
 Copy-Item (Join-Path $out 'drcom4scut-Setup.exe') $setup -Force
 Remove-Item Env:DRCOM_GUI_EXE
 Remove-Item Env:DRCOM_UNINSTALL_EXE

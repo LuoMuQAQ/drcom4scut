@@ -1,6 +1,10 @@
-# <img src="resources/app.svg" width="36" height="36" alt="潮生"> drcom4scut Windows GUI 0.4.1
+# <img src="resources/app.svg" width="36" height="36" alt="潮生"> TideLink
 
-基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 原生图形客户端，使用 Rust / Win32 编写。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
+**TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。当前正式版 **0.4.1** 的界面和下载文件仍使用旧名称。
+
+当前源码目标为 **0.4.2 候选版（未发布）**。保留原安装目录、`drcom4scutGUI.exe`、配置格式与自启标识。验收范围见 [第四轮本地验收报告](TIDELINK_0.4.2_ROUND4_REPORT.md)。
+
+本项目使用 Rust / Win32 编写，基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 独立维护，感谢原作者提供认证核心。
 
 ## 下载和安装
 
@@ -14,9 +18,13 @@ Windows 可执行文件未签名。可在 [0.4.1 发布页](https://github.com/L
 
 开始安装或覆盖升级时，安装器会请求当前 Windows 会话中的客户端正常下线并退出，包括从其他目录运行的便携版。校园网连接会暂时中断。如果 8 秒内仍未退出，安装器会在替换文件前停止。请从托盘退出客户端后重试。单独重试驱动安装不触发此流程。
 
+0.4.2 第四轮候选的安装根上限为规范化绝对路径的 200 个 UTF-16 代码单元，支持中文、空格和多级目录；内部暂存与恢复路径使用 Windows 扩展路径接口，安装身份、登记和快捷方式仍使用普通路径。遇到未决事务、原文件变化或恢复材料冲突时，保留现场并阻止继续安装；请使用同版维护入口核验，勿直接删除事务目录。
+
+第四轮使用格式 4 的恢复记录。安装器先核验六项文件、原有登记和快捷方式、必要的旧文件与恢复材料，才能登记系统入口。提交以后只继续核验及清理。出现“已提交，清理未完成”时，请关闭占用文件的程序，用同版安装器重试。若提示入口变化、阶段冲突、旧记录证据不足或材料归属不明，请保留安装目录和全部隐藏事务文件，使用原账户及匹配版本的维护工具核查。未决期间不要降级覆盖、卸载或单独重试驱动。安装身份仍为 v2。
+
 ## 终端安装与升级
 
-在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
+以下是正式版 0.4.1 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
 $p = Start-Process -FilePath .\drcom4scut-Setup-0.4.1.exe `
@@ -52,6 +60,7 @@ Get-Content .\install-result.json
 - UDP 每代独立接收认证通知，失效状态清除成功缓存，修复重连消息竞争。
 - 偏好开关独立计时、局部重绘，遵循系统减少动画设置。偏好写入和开机启动项更新在后台串行处理。
 - 网卡下拉列表在固定窗口内显示，先使用缓存，再异步刷新。支持滚轮、上下方向键、Home、End 和翻页键，按 Enter 选择、Esc 取消。
+- 0.4.2 第四轮候选在手选设备时，以实际打开的网卡 GUID、当前 IPv4 和系统接口索引约束 DNS 与 UDP；设备失效、绑定或接口选择失败时等待恢复，不改用其他网卡。自动模式及独立 CLI 的既有选卡策略保留。Windows 按网络字节序设置接口，按原生索引核对读回值。软件回环验证不能证明双物理网卡的出口，仍需隔离网络验收。
 - 运行时切换分辨率、系统缩放或显示器时，窗口、字体、输入框、图标和点击区域同步适配；小工作区整体缩放，恢复后回到正常尺寸。
 - 首次打开、托盘打开和恢复窗口时，先完成布局、主界面及原生子控件绘制，再统一显示，避免组件逐步出现。
 - 客户端默认申请管理员权限，可配置以最高权限运行的登录自启计划任务；自启时静默后台运行，任务栏尚未就绪时持续重试托盘，不弹出主窗口或启动提示。双击托盘或手动打开程序后显示窗口。
@@ -69,9 +78,9 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI、安装包和便携版的版本号为 **0.4.1**，对应 Git 标签 `windows-v0.4.1`。
+已发布版本为 **0.4.1**，对应 Git 标签 `windows-v0.4.1`。当前源码构建的是未发布的 TideLink 0.4.2 候选版。
 
-进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；0.4.0 架构验收见[单进程验收报告](SINGLE_PROCESS_REPORT.md)。
+进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 [PATCHES.md](../drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md)；0.4.0 架构验收见[单进程验收报告](SINGLE_PROCESS_REPORT.md)。
 
 界面验证、资源测量和开关窗口压力测试见[原生界面测试报告](NATIVE_UI_REPORT.md)。
 
@@ -81,18 +90,22 @@ Windows GUI、安装包和便携版的版本号为 **0.4.1**，对应 Git 标签
 
 ```powershell
 cd drcom4scut-rs
-$env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'drcom4scut-rs-target'
+$work = Join-Path $env:TEMP ('tidelink-build-' + [guid]::NewGuid().ToString('N'))
+$env:LOCALAPPDATA = Join-Path $work 'appdata'
+New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
+$env:CARGO_TARGET_DIR = Join-Path $work 'test-target'
 cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu --lib --bin drcom4scut-Setup --bin uninstall
-powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-setup.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-portable.ps1
+powershell -NoProfile -File .\publish-setup.ps1 -BuildDirectory "$work\prod-target" -PayloadDirectory "$work\payload" -ReleaseDirectory "$work\release"
+powershell -NoProfile -File .\publish-portable.ps1 -ReleaseDirectory "$work\release"
+python scripts/verify-native-release.py "$work\release" "$work\payload"
 ```
 
-临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。发布脚本默认不覆盖 `release/drcom4scutGUI.exe`（它可能是用户正在运行的副本），带版本号的 GUI 才是本次产物。进程内认证库及构建说明见 `drcom4scut-rs/BUILD.txt`。
+使用纯 ASCII 临时路径。校验需要 Python 3.12、Pillow 12.3.0 和 GNU objdump。以上候选产物位于 `$work\release`，文件名为 `TideLink-0.4.2.exe`、`setup/TideLink-Setup-0.4.2.exe`、`TideLink-Portable-0.4.2-win-x64.zip`。现行构建说明见 [BUILD.txt](BUILD.txt)。请在隔离 Windows 环境实测安装升级。
 
 UI 验证脚本：
 
 ```powershell
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --example ui_preview
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --example ui_preview
 powershell -NoProfile -File scripts/capture-states.ps1
 powershell -NoProfile -File scripts/ui-smoke.ps1
 powershell -NoProfile -File scripts/ui-dpi.ps1

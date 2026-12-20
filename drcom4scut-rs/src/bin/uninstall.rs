@@ -567,7 +567,7 @@ fn run_elevated_ui() {
         }
         return;
     }
-    let Some(hwnd) = ui::create_popup(w!("DrcomUninstall"), "卸载校园网认证客户端", Some(wndproc))
+    let Some(hwnd) = ui::create_popup(w!("DrcomUninstall"), "卸载 TideLink", Some(wndproc))
     else {
         ui::alert(HWND::default(), "卸载失败", "无法创建卸载窗口。");
         return;

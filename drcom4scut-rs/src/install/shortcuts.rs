@@ -16,7 +16,7 @@ pub fn shortcut_name() -> String {
 }
 
 pub fn uninstall_shortcut_name() -> String {
-    "卸载 校园网认证客户端.lnk".into()
+    format!("卸载 {APP_DISPLAY_NAME}.lnk")
 }
 
 pub fn create_shortcut(
@@ -25,6 +25,28 @@ pub fn create_shortcut(
     workdir: &Path,
     args: &str,
 ) -> Result<(), String> {
+    super::validate::reject_reparse_in_chain(link_path).map_err(|e| e.message())?;
+    if link_path.exists() && !matches_target(link_path, target)? {
+        return Err(format!("快捷方式名称已被占用：{}", link_path.display()));
+    }
+    let bytes = planned_bytes(target, workdir, args)?;
+    if let Some(parent) = link_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    restore_bytes(link_path, target, &bytes)?;
+    unsafe {
+        let out_w = os_wide(link_path);
+        use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_CREATE, SHCNF_PATHW};
+        SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, Some(out_w.as_ptr().cast()), None);
+    }
+    Ok(())
+}
+
+// Serialize once, without touching a user's desktop or Start menu. The same
+// bytes are the planned effect, the actual write and the recovery witness.
+pub(super) fn planned_bytes(target: &Path, workdir: &Path, args: &str) -> Result<Vec<u8>, String> {
+    use windows::Win32::System::Com::IPersistStream;
+    use windows::Win32::UI::Shell::{IStream_Read, IStream_Reset, IStream_Size, SHCreateMemStream};
     unsafe {
         // S_OK / S_FALSE both increment the COM refcount; RPC_E_CHANGED_MODE does not.
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -57,18 +79,228 @@ pub fn create_shortcut(
             .chain(std::iter::once(0))
             .collect();
         let _ = link.SetDescription(PCWSTR(desc.as_ptr()));
-        let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
-        if let Some(parent) = link_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let persist: IPersistStream = link.cast().map_err(|e| e.to_string())?;
+        let stream = SHCreateMemStream(None).ok_or("无法创建快捷方式内存流")?;
+        persist.Save(&stream, true).map_err(|e| e.to_string())?;
+        let size = IStream_Size(&stream).map_err(|e| e.to_string())?;
+        if !(1..=1024 * 1024).contains(&size) {
+            return Err("快捷方式内容过长或为空".into());
         }
-        let out_w: Vec<u16> = os_wide(link_path);
-        persist
-            .Save(PCWSTR(out_w.as_ptr()), true)
-            .map_err(|e| format!("保存快捷方式失败：{e}"))?;
-        use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_CREATE, SHCNF_PATHW};
-        SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, Some(out_w.as_ptr().cast()), None);
+        let mut bytes = vec![0; size as usize];
+        IStream_Reset(&stream).map_err(|e| e.to_string())?;
+        IStream_Read(&stream, bytes.as_mut_ptr().cast(), size as u32).map_err(|e| e.to_string())?;
+        Ok(bytes)
     }
-    Ok(())
+}
+
+fn replace_link(from: &Path, to: &Path, expected: &Path) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    super::validate::reject_reparse_in_chain(from).map_err(|e| e.message())?;
+    super::validate::reject_reparse_in_chain(to).map_err(|e| e.message())?;
+    let flags = if to.exists() {
+        if !matches_target(to, expected)? {
+            return Err(format!("快捷方式目标已变化：{}", to.display()));
+        }
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
+    unsafe {
+        MoveFileExW(
+            PCWSTR(super::validate::win32_path(from).as_ptr()),
+            PCWSTR(super::validate::win32_path(to).as_ptr()),
+            flags,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn read_link_target_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+    use windows::Win32::System::Com::IPersistStream;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        struct Com(bool);
+        impl Drop for Com {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com = Com(initialized);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| e.to_string())?;
+        let persist: IPersistStream = link.cast().map_err(|e| e.to_string())?;
+        let stream = SHCreateMemStream(Some(bytes)).ok_or("无法创建快捷方式内存流")?;
+        persist
+            .Load(&stream)
+            .map_err(|e| format!("无法解析快捷方式流：{e}"))?;
+        let mut target = [0u16; 32768];
+        link.GetPath(
+            &mut target,
+            std::ptr::null_mut(),
+            windows::Win32::UI::Shell::SLGP_RAWPATH.0 as u32,
+        )
+        .map_err(|e| e.to_string())?;
+        let end = target.iter().position(|&c| c == 0).unwrap_or(target.len());
+        Ok(PathBuf::from(String::from_utf16_lossy(&target[..end])))
+    }
+}
+
+pub(super) fn matches_target_bytes(bytes: &[u8], expected: &Path) -> Result<bool, String> {
+    let target = read_link_target_from_bytes(bytes)?;
+    Ok(super::identity::normalize_for_compare(&target)
+        == super::identity::normalize_for_compare(expected))
+}
+
+/// Write bytes atomically only when the current file matches expected_old
+/// (or does not exist when expected_old is None). Holds a read-only share lock
+/// while checking bytes and target; verifies exact bytes again after move.
+pub(super) fn replace_link_if_bytes(
+    path: &Path,
+    expected_target: &Path,
+    expected_old: Option<&[u8]>,
+    new_bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    super::validate::reject_reparse_in_chain(path).map_err(|e| e.message())?;
+    let temporary = path.with_file_name(format!(
+        ".tidelink-{}.lnk",
+        super::identity::new_install_id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
+    let result = file
+        .write_all(new_bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| e.to_string());
+    drop(file);
+    let result = result.and_then(|_| {
+        if !matches_target_bytes(new_bytes, expected_target)? {
+            return Err("备份快捷方式目标不匹配".into());
+        }
+        let flags = if let Some(old) = expected_old {
+            let mut pin = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x00200000)
+                .open(path)
+                .map_err(|e| format!("无法锁定待替换快捷方式：{e}"))?;
+            let meta = pin.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_file() {
+                return Err("快捷方式路径类型冲突".into());
+            }
+            let mut actual = Vec::new();
+            pin.read_to_end(&mut actual).map_err(|e| e.to_string())?;
+            if actual != old || !matches_target_bytes(&actual, expected_target)? {
+                return Err("快捷方式原值或目标已变化，已停止替换".into());
+            }
+            drop(pin);
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVEFILE_WRITE_THROUGH
+        };
+        unsafe {
+            MoveFileExW(
+                PCWSTR(super::validate::win32_path(&temporary).as_ptr()),
+                PCWSTR(super::validate::win32_path(path).as_ptr()),
+                flags,
+            )
+            .map_err(|e| format!("替换快捷方式失败：{e}"))?;
+        }
+        let after = std::fs::read(path).map_err(|e| format!("快捷方式写入后核验失败：{e}"))?;
+        if after != new_bytes || !matches_target_bytes(&after, expected_target)? {
+            return Err("快捷方式替换后内容或目标发生变化".into());
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Remove a shortcut through the exact handle whose raw bytes and stored
+/// target were verified (share_mode=0 + FileDispositionInfo, zero TOCTOU gap).
+pub(super) fn remove_if_bytes(
+    path: &Path,
+    expected_target: &Path,
+    expected_old: &[u8],
+) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    super::validate::reject_reparse_in_chain(path).map_err(|e| e.message())?;
+    let mut file = std::fs::OpenOptions::new()
+        .access_mode(0x80000000 | 0x10000) // GENERIC_READ | DELETE
+        .share_mode(0)
+        .custom_flags(0x00200000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(path)
+        .map_err(|e| format!("无法独占核验并删除快捷方式：{e}"))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("快捷方式路径类型冲突".into());
+    }
+    let mut actual = Vec::new();
+    file.read_to_end(&mut actual).map_err(|e| e.to_string())?;
+    if actual != expected_old || !matches_target_bytes(&actual, expected_target)? {
+        return Err("快捷方式内容或目标已变化，拒绝删除".into());
+    }
+    let info = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+        .map_err(|e| format!("删除快捷方式失败：{e}"))
+    }
+}
+
+pub fn restore_bytes(path: &Path, expected: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let temporary = path.with_file_name(format!(
+        ".tidelink-{}.lnk",
+        super::identity::new_install_id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| e.to_string());
+    drop(file);
+    let result = result.and_then(|_| {
+        if !matches_target(&temporary, expected)? {
+            return Err("备份快捷方式目标不匹配".into());
+        }
+        replace_link(&temporary, path, expected)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 pub fn notify_shell() {
@@ -125,15 +357,22 @@ pub fn remove_if_exists(path: &Path) {
 
 /// Read the stored target without resolving, searching for, or launching it.
 pub fn remove_if_target(path: &Path, expected: &Path) -> Result<(), String> {
+    if matches_target(path, expected)? {
+        std::fs::remove_file(path).map_err(|e| format!("删除快捷方式失败：{e}"))?;
+    }
+    Ok(())
+}
+
+pub fn matches_target(path: &Path, expected: &Path) -> Result<bool, String> {
     super::validate::reject_reparse_in_chain(path).map_err(|e| e.message())?;
     match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
         Ok(_) => {}
     }
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<bool, String> {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| e.to_string())?;
             let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
@@ -152,12 +391,8 @@ pub fn remove_if_target(path: &Path, expected: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             let end = target.iter().position(|&c| c == 0).unwrap_or(target.len());
             let target = PathBuf::from(String::from_utf16_lossy(&target[..end]));
-            if super::identity::normalize_for_compare(&target)
-                == super::identity::normalize_for_compare(expected)
-            {
-                std::fs::remove_file(path).map_err(|e| format!("删除快捷方式失败：{e}"))?;
-            }
-            Ok(())
+            Ok(super::identity::normalize_for_compare(&target)
+                == super::identity::normalize_for_compare(expected))
         })();
         if initialized {
             CoUninitialize();
@@ -185,7 +420,7 @@ mod tests {
         assert_eq!(programs_gui_link(programs).parent().unwrap(), programs);
         assert_eq!(
             programs_uninstall_link(programs).file_name().unwrap(),
-            std::ffi::OsStr::new("卸载 校园网认证客户端.lnk")
+            std::ffi::OsStr::new("卸载 TideLink.lnk")
         );
     }
 

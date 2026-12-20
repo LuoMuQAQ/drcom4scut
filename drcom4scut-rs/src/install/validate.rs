@@ -16,6 +16,7 @@ pub enum PathReject {
     ReparsePoint(String),
     NetworkDrive,
     OtherAppDirectory,
+    RecoveryRequired(String),
 }
 
 impl PathReject {
@@ -33,6 +34,7 @@ impl PathReject {
             PathReject::ReparsePoint(p) => format!("路径包含重解析点，已拒绝：{p}"),
             PathReject::NetworkDrive => "不支持网络驱动器。".into(),
             PathReject::OtherAppDirectory => "目标目录已有其他应用文件，请另选目录。".into(),
+            PathReject::RecoveryRequired(detail) => detail.clone(),
         }
     }
 }
@@ -75,9 +77,10 @@ pub fn logical_normalize(input: &str) -> Result<PathBuf, PathReject> {
             Component::ParentDir => return Err(PathReject::HasParentDir),
             Component::Normal(s) => {
                 let name = s.to_string_lossy();
-                if name.ends_with(['.', ' ']) || name.chars().any(|c| matches!(c, ':' | '*')) {
+                if name.ends_with(['.', ' ']) || name.chars().any(|c| c.is_control() || matches!(c, ':' | '*')) {
                     return Err(PathReject::InvalidChars);
                 }
+                if s.encode_wide().count() > 255 { return Err(PathReject::TooLong); }
                 let stem = name.split('.').next().unwrap_or(&name);
                 if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
                     return Err(PathReject::ReservedName);
@@ -85,10 +88,6 @@ pub fn logical_normalize(input: &str) -> Result<PathBuf, PathReject> {
                 out.push(s);
             }
         }
-    }
-    let rendered = out.to_string_lossy();
-    if rendered.len() > MAX_INSTALL_PATH {
-        return Err(PathReject::TooLong);
     }
     Ok(out)
 }
@@ -154,8 +153,13 @@ pub fn reject_reparse_in_chain(path: &Path) -> Result<(), PathReject> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);
-        if is_reparse_point(&cur) {
-            return Err(PathReject::ReparsePoint(cur.display().to_string()));
+        if matches!(comp, Component::Prefix(_)) { continue; }
+        use std::os::windows::fs::MetadataExt;
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_attributes() & 0x400 != 0 => return Err(PathReject::ReparsePoint(cur.display().to_string())),
+            Ok(_) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(PathReject::RecoveryRequired(format!("无法检查路径 {}：{e}", cur.display()))),
         }
     }
     Ok(())
@@ -165,17 +169,33 @@ pub fn is_reparse_point(path: &Path) -> bool {
     use windows::Win32::Storage::FileSystem::{
         GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
     };
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = win32_path(path);
     // SAFETY: wide 在调用期间有效。
     let attr = unsafe { GetFileAttributesW(windows::core::PCWSTR(wide.as_ptr())) };
     attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
 }
 
 use std::os::windows::ffi::OsStrExt;
+
+/// Internal Win32 file APIs need an extended absolute DOS path on systems
+/// without long-path opt-in. Never persist this spelling in installation data.
+pub(super) fn win32_path(path: &Path) -> Vec<u16> {
+    let mut wide = Vec::new();
+    if path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        wide.extend(r"\\?\".encode_utf16());
+    }
+    wide.extend(path.as_os_str().encode_wide().map(|c| {
+        if c == u16::from(b'/') {
+            u16::from(b'\\')
+        } else {
+            c
+        }
+    }));
+    wide.push(0);
+    wide
+}
 
 pub fn drive_is_remote(path: &Path) -> bool {
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -201,6 +221,11 @@ pub fn validate_install_dir(
     program_files_x86: Option<&Path>,
 ) -> Result<PathBuf, PathReject> {
     let path = logical_normalize(input)?;
+    // Internal transaction and ACL operations use extended paths; the root
+    // budget keeps external shell targets and the v1 core path compatible.
+    if path.as_os_str().encode_wide().count() > MAX_INSTALL_PATH {
+        return Err(PathReject::TooLong);
+    }
     classify_system_folder(&path, system_root, program_files_x86)?;
     if drive_is_remote(&path) {
         return Err(PathReject::NetworkDrive);
@@ -219,19 +244,6 @@ pub fn is_our_install(dir: &Path) -> bool {
 /// Generic names are never sufficient proof that an unmarked directory is ours.
 pub fn looks_like_our_residue(_dir: &Path) -> bool {
     false
-}
-
-/// Only exact transaction backup names are owned, never arbitrary *.bak-upgrade.
-pub fn is_upgrade_backup(name: &str) -> bool {
-    ["drcom4scutGUI.bak-upgrade", "uninstall.bak-upgrade"]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
-}
-pub fn is_install_cache(name: &str) -> bool {
-    name == ".install-staging"
-        || name
-            .strip_prefix(".npcap-setup-")
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Preflight the entire owned tree, including dangling links, before mutating it.

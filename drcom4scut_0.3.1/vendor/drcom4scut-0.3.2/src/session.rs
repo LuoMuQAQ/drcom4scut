@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::device::AdapterChoice;
 use crate::util::{ChannelData, State};
 use crate::{device, eap, eap_relay::EapRelay, logger, settings::Settings, socket, udp};
 
@@ -17,6 +18,7 @@ pub struct SessionConfig {
     pub username: String,
     pub password: String,
     pub mac: Option<String>,
+    pub adapter_id: Option<String>,
     pub config_file: PathBuf,
     pub data_root: PathBuf,
 }
@@ -37,7 +39,33 @@ pub enum SessionOutcome {
     Stopped,
     StartupFailed,
     ConfigurationError(&'static str),
+    Rejected(Rejection),
     ThreadFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    AccountMissing,
+    InvalidCredentials,
+    AccountSuspended,
+    AccountExpired,
+    RadiusForbidden,
+    TimeExhausted,
+    AddressRestricted,
+}
+
+impl Rejection {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::AccountMissing => "账号不存在",
+            Self::InvalidCredentials => "学号或密码错误",
+            Self::AccountSuspended => "账号已停用",
+            Self::AccountExpired => "账号可能已到期",
+            Self::RadiusForbidden => "账号不允许进行 RADIUS 认证",
+            Self::TimeExhausted => "账号可用上网时长已用尽",
+            Self::AddressRestricted => "当前 IP 或 MAC 地址不允许认证",
+        }
+    }
 }
 
 /// Coalesced state retains the times needed by health monitoring, even when
@@ -69,6 +97,9 @@ impl SessionSnapshot {
         {
             return;
         }
+        if status == SessionStatus::Healthy && !self.authenticated {
+            return;
+        }
         self.last_activity = Some(now);
         match status {
             SessionStatus::Authenticated => {
@@ -81,7 +112,6 @@ impl SessionSnapshot {
                 {
                     self.healthy_since = None;
                 }
-                self.authenticated = true;
                 self.last_health = Some(now);
                 self.healthy_since.get_or_insert(now);
                 self.recovery_since = now;
@@ -92,21 +122,32 @@ impl SessionSnapshot {
                 self.status = status;
             }
             SessionStatus::ScheduledWait => {
-                self.healthy_since = None;
+                self.clear_authentication();
                 self.status = status;
             }
             SessionStatus::Authenticating => {
+                self.clear_authentication();
                 if self.status == SessionStatus::ScheduledWait {
                     self.recovery_since = now;
                     self.status = SessionStatus::Recovering;
-                } else if self.status == SessionStatus::Starting {
+                } else if self.status != SessionStatus::Recovering {
                     self.status = status;
                 }
+            }
+            SessionStatus::Stopping => {
+                self.clear_authentication();
+                self.status = status;
             }
             _ => {
                 self.status = status;
             }
         }
+    }
+
+    fn clear_authentication(&mut self) {
+        self.authenticated = false;
+        self.healthy_since = None;
+        self.last_health = None;
     }
 }
 
@@ -115,6 +156,7 @@ struct Shared {
     changed: Condvar,
     cancelled: AtomicBool,
     failed: AtomicBool,
+    auth_generation: AtomicU64,
     #[cfg(feature = "offline-tests")]
     spawn_budget: std::sync::atomic::AtomicUsize,
     scheduled_until: Mutex<Option<chrono::NaiveDateTime>>,
@@ -122,7 +164,7 @@ struct Shared {
 }
 
 #[derive(Clone)]
-pub(crate) struct Context(Arc<Shared>);
+pub(crate) struct Context(Arc<Shared>, Arc<AtomicBool>);
 
 thread_local! { static PROTOCOL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
@@ -142,26 +184,30 @@ fn install_panic_hook() {
 
 impl Context {
     fn new(id: u64, notify: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(Shared {
-            snapshot: Mutex::new(SessionSnapshot {
-                id,
-                sequence: 0,
-                status: SessionStatus::Starting,
-                last_activity: None,
-                last_health: None,
-                healthy_since: None,
-                recovery_since: Instant::now(),
-                authenticated: false,
-                outcome: None,
+        Self(
+            Arc::new(Shared {
+                snapshot: Mutex::new(SessionSnapshot {
+                    id,
+                    sequence: 0,
+                    status: SessionStatus::Starting,
+                    last_activity: None,
+                    last_health: None,
+                    healthy_since: None,
+                    recovery_since: Instant::now(),
+                    authenticated: false,
+                    outcome: None,
+                }),
+                changed: Condvar::new(),
+                cancelled: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                auth_generation: AtomicU64::new(0),
+                #[cfg(feature = "offline-tests")]
+                spawn_budget: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                scheduled_until: Mutex::new(None),
+                notify: Box::new(notify),
             }),
-            changed: Condvar::new(),
-            cancelled: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            #[cfg(feature = "offline-tests")]
-            spawn_budget: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            scheduled_until: Mutex::new(None),
-            notify: Box::new(notify),
-        }))
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     pub(crate) fn detached() -> Self {
@@ -169,7 +215,23 @@ impl Context {
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire) || self.1.load(Ordering::Acquire)
+    }
+
+    fn device_generation(&self) -> Self {
+        Self(self.0.clone(), Arc::new(AtomicBool::new(false)))
+    }
+
+    fn retire_device(&self) {
+        self.update(|s| {
+            self.0.auth_generation.fetch_add(1, Ordering::Relaxed);
+            s.clear_authentication();
+            if !self.cancelled() {
+                s.record(SessionStatus::Recovering, Instant::now());
+            }
+            self.1.store(true, Ordering::Release);
+            self.0.changed.notify_all();
+        });
     }
 
     pub(crate) fn wait(&self, duration: Duration) -> bool {
@@ -224,12 +286,66 @@ impl Context {
             if self.cancelled() {
                 return;
             }
+            if matches!(
+                status,
+                SessionStatus::Authenticating | SessionStatus::ScheduledWait
+            ) {
+                self.0.auth_generation.fetch_add(1, Ordering::Relaxed);
+            }
             s.record(status, Instant::now());
         });
     }
 
+    pub(crate) fn invalidate_authentication(&self) {
+        self.update(|s| {
+            self.0.auth_generation.fetch_add(1, Ordering::Relaxed);
+            s.clear_authentication();
+            if !self.cancelled() {
+                s.record(SessionStatus::Recovering, Instant::now());
+            }
+        });
+    }
+
+    pub(crate) fn authenticated(&self) -> u64 {
+        let mut generation = 0;
+        self.update(|s| {
+            if !self.cancelled() {
+                generation = self.0.auth_generation.load(Ordering::Relaxed);
+                s.record(SessionStatus::Authenticated, Instant::now());
+            }
+        });
+        generation
+    }
+
+    pub(crate) fn identity_heartbeat(&self) {
+        self.update(|s| {
+            if !self.cancelled() && s.authenticated {
+                s.last_activity = Some(Instant::now());
+            }
+        });
+    }
+
+    pub(crate) fn heartbeat(&self, generation: u64) {
+        self.update(|s| {
+            if !self.cancelled() && generation == self.0.auth_generation.load(Ordering::Relaxed) {
+                s.record(SessionStatus::Healthy, Instant::now());
+            }
+        });
+    }
+
+    pub(crate) fn reject(&self, reason: Rejection) {
+        self.update(|s| {
+            if !self.cancelled() {
+                s.outcome = Some(SessionOutcome::Rejected(reason));
+                s.record(SessionStatus::Stopping, Instant::now());
+                self.0.cancelled.store(true, Ordering::Release);
+                self.0.changed.notify_all();
+            }
+        });
+    }
+
     pub(crate) fn stop(&self) {
-        if self.cancelled() {
+        if self.0.cancelled.load(Ordering::Acquire) {
             return;
         }
         self.update(|s| {
@@ -237,7 +353,7 @@ impl Context {
                 return;
             }
             self.0.cancelled.store(true, Ordering::Release);
-            s.status = SessionStatus::Stopping;
+            s.record(SessionStatus::Stopping, Instant::now());
             self.0.changed.notify_all();
         });
     }
@@ -346,7 +462,13 @@ impl SessionManager {
         config: SessionConfig,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<u64> {
-        self.start_with_backend(config, notify, Arc::new(RealBackend))
+        self.start_with_backend(
+            config,
+            notify,
+            Arc::new(RealBackend {
+                check_identity: true,
+            }),
+        )
     }
 
     pub(crate) fn start_with_backend(
@@ -356,13 +478,20 @@ impl SessionManager {
         backend: Arc<dyn Backend>,
     ) -> io::Result<u64> {
         self.start_work(notify, move |ctx| {
-            if config.username.trim().is_empty() || config.password.trim().is_empty() {
-                return SessionOutcome::ConfigurationError("请填写学号和密码");
+            if let Err(detail) =
+                crate::settings::validate_credentials(&config.username, &config.password)
+            {
+                return SessionOutcome::ConfigurationError(detail);
             }
             let mut overrides = HashMap::from([
                 ("username".into(), config.username),
                 ("password".into(), config.password),
             ]);
+            let choice = match config.adapter_id {
+                Some(id) => AdapterChoice::Selected(id),
+                None if config.mac.is_some() => AdapterChoice::UniqueMac,
+                None => AdapterChoice::Configured,
+            };
             if let Some(mac) = config.mac {
                 overrides.insert("mac".into(), mac);
             }
@@ -378,7 +507,7 @@ impl SessionManager {
                             .into_owned();
                         settings
                     };
-                    run_with_backend(settings, false, ctx, backend)
+                    run_with_backend(settings, false, ctx, backend, choice)
                 }
                 Err(e) => SessionOutcome::ConfigurationError(e),
             }
@@ -422,7 +551,12 @@ impl SessionManager {
                 } else {
                     result
                 };
-                owner.update(|s| s.outcome = Some(result));
+                owner.update(|s| {
+                    if s.outcome.is_none() {
+                        s.outcome = Some(result);
+                    }
+                    s.clear_authentication();
+                });
             })?;
         self.active = Some(SessionHandle {
             ctx,
@@ -440,33 +574,91 @@ impl SessionManager {
 }
 
 pub(crate) trait Backend: Send + Sync {
-    fn device(&self, mac: Option<MacAddr>, ip: Option<IpAddr>) -> io::Result<device::Device>;
-    fn resolve(&self, settings: &Settings, ctx: &Context) -> Option<(IpAddr, SocketAddr)>;
-    fn socket(&self, ip: IpAddr, ctx: &Context) -> Option<Arc<dyn socket::Datagram>>;
+    fn device(
+        &self,
+        mac: Option<MacAddr>,
+        ip: Option<IpAddr>,
+        choice: &AdapterChoice,
+    ) -> io::Result<device::Device>;
+    fn resolve(
+        &self,
+        settings: &Settings,
+        binding: Option<device::TransportBinding>,
+        ctx: &Context,
+    ) -> Option<(IpAddr, SocketAddr)>;
+    fn socket(
+        &self,
+        ip: IpAddr,
+        binding: Option<device::TransportBinding>,
+        ctx: &Context,
+    ) -> Option<Arc<dyn socket::Datagram>>;
+    fn device_current(&self, _device: &device::Device) -> bool {
+        true
+    }
     #[cfg(feature = "offline-tests")]
     fn spawn_budget(&self) -> usize {
         usize::MAX
     }
 }
 
-struct RealBackend;
+struct RealBackend {
+    check_identity: bool,
+}
 impl Backend for RealBackend {
-    fn device(&self, mac: Option<MacAddr>, ip: Option<IpAddr>) -> io::Result<device::Device> {
-        device::get_device(mac, ip)
+    fn device(
+        &self,
+        mac: Option<MacAddr>,
+        ip: Option<IpAddr>,
+        choice: &AdapterChoice,
+    ) -> io::Result<device::Device> {
+        match choice {
+            AdapterChoice::Configured => device::get_device(mac, ip),
+            _ => device::selected_interface(device::get_all_interfaces(), choice, mac)
+                .and_then(|adapter| device::Device::from_selected_interface(adapter, ip)),
+        }
     }
-    fn resolve(&self, settings: &Settings, ctx: &Context) -> Option<(IpAddr, SocketAddr)> {
-        socket::resolve_dns(settings, ctx)
+    fn resolve(
+        &self,
+        settings: &Settings,
+        binding: Option<device::TransportBinding>,
+        ctx: &Context,
+    ) -> Option<(IpAddr, SocketAddr)> {
+        socket::resolve_dns(settings, binding, ctx)
     }
-    fn socket(&self, ip: IpAddr, ctx: &Context) -> Option<Arc<dyn socket::Datagram>> {
-        socket::socket_bind(ip, ctx)
+    fn socket(
+        &self,
+        ip: IpAddr,
+        binding: Option<device::TransportBinding>,
+        ctx: &Context,
+    ) -> Option<Arc<dyn socket::Datagram>> {
+        socket::socket_bind(ip, binding, ctx)
             .and_then(|s| socket::Socket::new(s).ok())
             .map(|s| Arc::new(s) as _)
+    }
+    fn device_current(&self, device: &device::Device) -> bool {
+        device::get_all_interfaces().iter().any(|adapter| {
+            if self.check_identity { return device.matches_interface(adapter); }
+            // Keep the independent CLI's pre-existing MAC/address behavior.
+            #[cfg(windows)]
+            let up = adapter.is_up;
+            #[cfg(not(windows))]
+            let up = adapter.is_up();
+            up && adapter.mac == Some(device.mac) && adapter.ips.contains(&device.ip_net)
+        })
     }
 }
 
 #[cfg(feature = "cli")]
 fn run(settings: Settings, debug: bool, ctx: Context) -> SessionOutcome {
-    run_with_backend(settings, debug, ctx, Arc::new(RealBackend))
+    run_with_backend(
+        settings,
+        debug,
+        ctx,
+        Arc::new(RealBackend {
+            check_identity: false,
+        }),
+        AdapterChoice::Configured,
+    )
 }
 
 pub(crate) fn run_with_backend(
@@ -474,16 +666,22 @@ pub(crate) fn run_with_backend(
     debug: bool,
     ctx: Context,
     backend: Arc<dyn Backend>,
+    choice: AdapterChoice,
 ) -> SessionOutcome {
     #[cfg(feature = "offline-tests")]
     ctx.0
         .spawn_budget
         .store(backend.spawn_budget(), Ordering::Release);
+    if let Err(detail) =
+        crate::settings::validate_credentials(&settings.username, &settings.password)
+    {
+        return SessionOutcome::ConfigurationError(detail);
+    }
     let _logs = logger::init(&settings, debug);
     if ctx.cancelled() {
         return SessionOutcome::Stopped;
     }
-    let device = match backend.device(settings.mac, settings.ip) {
+    let device = match backend.device(settings.mac, settings.ip, &choice) {
         Ok(device) => Arc::new(device),
         Err(_) => return SessionOutcome::StartupFailed,
     };
@@ -492,63 +690,91 @@ pub(crate) fn run_with_backend(
     if ctx.cancelled() {
         return SessionOutcome::Stopped;
     }
+    let settings = Arc::new(settings);
+    let mut current = device;
+    while !ctx.cancelled() {
+        let result = run_generation(
+            settings.clone(),
+            ctx.device_generation(),
+            backend.clone(),
+            current,
+            &choice,
+        );
+        if result == SessionOutcome::ThreadFailed {
+            return result;
+        }
+        if ctx.cancelled() {
+            break;
+        }
+        let mut delay = 1;
+        loop {
+            ctx.event(SessionStatus::Recovering);
+            if ctx.wait(Duration::from_secs(delay)) {
+                return SessionOutcome::Stopped;
+            }
+            match backend.device(settings.mac, settings.ip, &choice) {
+                Ok(device) => {
+                    current = Arc::new(device);
+                    break;
+                }
+                Err(_) => delay = (delay * 2).min(settings.reconnect.max(1)),
+            }
+        }
+    }
+    SessionOutcome::Stopped
+}
+
+fn run_generation(
+    settings: Arc<Settings>,
+    ctx: Context,
+    backend: Arc<dyn Backend>,
+    device: Arc<device::Device>,
+    choice: &AdapterChoice,
+) -> SessionOutcome {
+    let binding = match device.transport_binding(choice) {
+        Ok(binding) => binding,
+        Err(_) => return SessionOutcome::StartupFailed,
+    };
     let mac = device.mac;
     let ip = device.ip_net.ip();
     let relay = Arc::new(EapRelay::default());
-    let last_device = Arc::new(Mutex::new(Some(device.clone())));
-    let settings = Arc::new(settings);
     let eap_worker = {
-        let (ctx2, settings, last_device) = (ctx.clone(), settings.clone(), last_device.clone());
+        let (ctx2, settings, device) = (ctx.clone(), settings.clone(), device.clone());
         let backend = backend.clone();
         let relay = relay.clone();
         ctx.spawn("EAP-Owner", move || {
-            let mut device = Some(device);
             while !ctx2.cancelled() {
                 ctx2.event(SessionStatus::Authenticating);
-                let Some(current) = device.as_ref() else {
-                    break;
-                };
-                let mut process = eap::Process::new(&settings, current.clone(), relay.clone());
+                let mut process = eap::Process::new(&settings, device.clone(), relay.clone());
                 process.set_context(ctx2.clone());
                 let state = process.start();
+                if !matches!(state, State::Sleep) {
+                    ctx2.invalidate_authentication();
+                }
                 relay.publish(ChannelData {
                     state: state.clone(),
                     data: Vec::new(),
+                    generation: 0,
                 });
                 drop(process);
                 if ctx2.cancelled() {
                     break;
                 }
+                if matches!(state, State::Quit) {
+                    ctx2.retire_device();
+                    break;
+                }
                 if matches!(state, State::Sleep) {
                     scheduled_wait(&ctx2);
+                    if !ctx2.cancelled() && !backend.device_current(&device) {
+                        ctx2.retire_device();
+                        break;
+                    }
                     ctx2.event(SessionStatus::Authenticating);
                 } else {
                     ctx2.event(SessionStatus::Recovering);
                     if ctx2.wait(Duration::from_secs(settings.reconnect)) {
                         break;
-                    }
-                }
-                if matches!(state, State::Quit) {
-                    // Retire the failed capture channel before opening a fresh
-                    // handle for the same adapter. No old receiver can survive.
-                    last_device.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    device.take();
-                    let mut delay = 1;
-                    while !ctx2.cancelled() {
-                        match backend.device(Some(mac), Some(ip)) {
-                            Ok(new_device) => {
-                                let new_device = Arc::new(new_device);
-                                *last_device.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(new_device.clone());
-                                device = Some(new_device);
-                                break;
-                            }
-                            Err(_) => {
-                                ctx2.event(SessionStatus::Recovering);
-                                ctx2.wait(Duration::from_secs(delay));
-                                delay = (delay * 2).min(settings.reconnect);
-                            }
-                        }
                     }
                 }
             }
@@ -560,11 +786,17 @@ pub(crate) fn run_with_backend(
     };
     let udp_worker = {
         let (ctx2, relay) = (ctx.clone(), relay.clone());
+        let backend = backend.clone();
+        let device = device.clone();
         ctx.spawn("UDP-Owner", move || {
             while !ctx2.cancelled() {
-                let transport = backend.resolve(&settings, &ctx2).and_then(|(remote, dns)| {
-                    backend.socket(remote, &ctx2).map(|sock| (sock, dns))
+                let current = || !ctx2.cancelled() && (binding.is_none() || backend.device_current(&device));
+                if !current() { ctx2.retire_device(); break; }
+                let transport = backend.resolve(&settings, binding, &ctx2).and_then(|(remote, dns)| {
+                    if !current() { return None; }
+                    backend.socket(remote, binding, &ctx2).map(|sock| (sock, dns))
                 });
+                if !current() { ctx2.retire_device(); break; }
                 let Some((sock, dns)) = transport else {
                     if !ctx2.cancelled() {
                         ctx2.event(SessionStatus::Recovering);
@@ -573,6 +805,7 @@ pub(crate) fn run_with_backend(
                     continue;
                 };
                 while !ctx2.cancelled() {
+                    if !current() { ctx2.retire_device(); break; }
                     // STOP/SLEEP keep the transport, as in the previous
                     // protocol retry loop. Each login owns fresh workers and
                     // checksum state. QUIT retires the socket and DNS result.
@@ -601,15 +834,26 @@ pub(crate) fn run_with_backend(
         ctx.fail();
     }
     while !ctx.cancelled() {
-        ctx.wait(Duration::from_secs(60));
+        if ctx.wait(Duration::from_secs(10)) {
+            break;
+        }
+        let waiting = ctx
+            .0
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            == SessionStatus::ScheduledWait;
+        if !waiting && !backend.device_current(&device) {
+            ctx.retire_device();
+        }
     }
-    ctx.stop();
     let _ = eap_worker.join();
     if let Ok(worker) = udp_worker {
         let _ = worker.join();
     }
     // All ordinary senders are joined. This is the only end-session logoff.
-    if let Some(device) = last_device.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    {
         let started = Instant::now();
         let result = device.send(eap::logoff_frame(device.mac));
         if result.is_err() || started.elapsed() > Duration::from_secs(1) {
@@ -642,7 +886,8 @@ mod tests {
     #[test]
     fn late_udp_completion_cannot_cancel_scheduled_wait() {
         let ctx = Context::detached();
-        ctx.event(SessionStatus::Healthy);
+        let old_generation = ctx.authenticated();
+        ctx.heartbeat(old_generation);
         ctx.event(SessionStatus::ScheduledWait);
         let last_health = ctx.0.snapshot.lock().unwrap().last_health;
         ctx.event(SessionStatus::Healthy);
@@ -652,10 +897,38 @@ mod tests {
         assert_eq!(snapshot.last_health, last_health);
         assert!(snapshot.healthy_since.is_none());
         ctx.event(SessionStatus::Authenticating);
-        ctx.event(SessionStatus::Healthy);
+        let generation = ctx.authenticated();
+        ctx.heartbeat(old_generation);
+        assert_ne!(
+            ctx.0.snapshot.lock().unwrap().status,
+            SessionStatus::Healthy
+        );
+        ctx.heartbeat(generation);
         assert_eq!(
             ctx.0.snapshot.lock().unwrap().status,
             SessionStatus::Healthy
         );
+    }
+
+    #[test]
+    fn failure_invalidates_old_udp_even_after_next_success() {
+        let ctx = Context::detached();
+        ctx.event(SessionStatus::Authenticating);
+        let first = ctx.authenticated();
+        ctx.heartbeat(first);
+        ctx.invalidate_authentication();
+        ctx.heartbeat(first);
+        assert!(!ctx.0.snapshot.lock().unwrap().authenticated);
+        let second = ctx.authenticated();
+        ctx.heartbeat(first);
+        assert!(ctx.0.snapshot.lock().unwrap().last_health.is_none());
+        ctx.heartbeat(second);
+        assert_eq!(
+            ctx.0.snapshot.lock().unwrap().status,
+            SessionStatus::Healthy
+        );
+        ctx.stop();
+        ctx.heartbeat(second);
+        assert!(!ctx.0.snapshot.lock().unwrap().authenticated);
     }
 }

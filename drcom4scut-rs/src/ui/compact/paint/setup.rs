@@ -154,7 +154,7 @@ impl Renderer {
         if confirm {
             self.header(dc, "确认卸载", "此操作无法撤销", t.bad);
         } else {
-            self.header(dc, "卸载客户端", VERSION, t.dim);
+            self.header(dc, "卸载 TideLink", VERSION, t.dim);
         }
         let dpi = self.layout.dpi;
         let gfx = &mut self.gfx;
@@ -279,7 +279,7 @@ impl Renderer {
         let single = DT_SINGLELINE | DT_VCENTER;
         let wrap = DT_WORDBREAK | DT_EDITCONTROL | DT_WORD_ELLIPSIS;
         let (title, detail, dot) = match page {
-            Page::Configure => ("安装客户端", VERSION, t.dim),
+            Page::Configure => ("安装 TideLink", VERSION, t.dim),
             Page::Running => ("正在安装", "请保持窗口打开", t.accent),
             Page::Cancelling => ("正在取消", "等待当前步骤结束", t.warn),
             Page::Ready => ("安装完成", "客户端已就绪", t.good),

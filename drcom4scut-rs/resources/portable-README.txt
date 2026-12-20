@@ -1,4 +1,4 @@
-drcom4scut Windows GUI @VERSION@ 便携版（Windows x64，原生 Win32 构建）
+TideLink @VERSION@ 便携版（Windows x64，原生 Win32 构建）
 
 主窗口使用 Windows 自带的 Win32 / GDI / GDI+ 和系统字体（Microsoft YaHei UI / Segoe UI），不依赖 WebView2、Direct3D 11、GPUI 或额外的 GUI 运行时。
 
@@ -19,7 +19,8 @@ https://npcap.com/#download
 便携模式与数据
 本包免安装，不创建 Windows 卸载登记，也不包含卸载器。
 认证库编译链接到 GUI EXE，认证、心跳与恢复均在同一进程内运行。断开不退出 GUI，回收后可再次连接。正常退出尽力下线；强制结束、进程级崩溃和断电无法保证下线。
-设置、配置和日志位于 %LOCALAPPDATA%\drcom4scutGUI，不会随解压目录移动。
+TideLink 是原 Windows GUI 的延续，保留 drcom4scutGUI.exe 入口文件名以兼容旧启动项。
+设置、配置和日志沿用 %LOCALAPPDATA%\drcom4scutGUI，不会随解压目录移动。
 密码由当前 Windows 用户的 DPAPI 加密；不保证跨账户迁移可用。
 请在独立文件夹中运行，不要放入带 install-state.json 的已安装客户端目录。
 开启“开机启动”后，登录时在托盘后台启动，不弹出主窗口。
@@ -32,5 +33,5 @@ https://npcap.com/#download
 版本与源码
 客户端版本为 @VERSION@。认证和界面在同一进程内运行，收起到托盘后继续保持连接。
 认证核心版本：patched 0.3.2，来源于 SeaLoong/drcom4scut 提交 ef20ae5c71744eb9e096f5e586713490ba01f4ee。
-对应源码、校验清单和版本说明见 https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v@VERSION@
+正式发布的源码、校验清单和版本说明见 https://github.com/LuoMuQAQ/drcom4scut/releases
 许可证见 licenses 文件夹，文件校验值见 SHA256SUMS.txt。EXE 未代码签名。

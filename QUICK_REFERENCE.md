@@ -1,5 +1,7 @@
 # drcom4scut 0.3.5 优化快速参考
 
+> 历史资料（2026-09-23，0.3.5 双进程架构）。现行 TideLink 自 0.4.0 使用进程内认证，`coreproc.rs` 已删除；不要执行下文复制核心、回滚、安装或配置步骤。现行入口：[README](README.md)、[构建说明](drcom4scut-rs/BUILD.txt)、[0.4.2 候选验收](drcom4scut-rs/TIDELINK_0.4.2_REPORT.md)。
+
 ## 🎯 核心改进
 
 ### 睡眠唤醒问题 - 已解决 ✅

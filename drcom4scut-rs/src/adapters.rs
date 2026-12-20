@@ -23,9 +23,21 @@ pub fn connection_available(selected: Option<&Adapter>, current: &[Adapter]) -> 
 }
 
 pub(crate) fn match_identity(id: &str, mac: &str, current: &[Adapter]) -> Option<usize> {
+    if !id.is_empty() {
+        let mut matches = current
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| drcom_core::adapter_identity_matches(id, &a.id));
+        let first = matches.next()?.0;
+        return matches.next().is_none().then_some(first);
+    }
     let mac = normalize_mac(mac);
-    current.iter().position(|a| !id.is_empty() && a.id.eq_ignore_ascii_case(id))
-        .or_else(|| current.iter().position(|a| !mac.is_empty() && normalize_mac(&a.mac) == mac))
+    let mut matches = current
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !mac.is_empty() && normalize_mac(&a.mac) == mac);
+    let first = matches.next()?.0;
+    matches.next().is_none().then_some(first)
 }
 
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
@@ -274,12 +286,19 @@ unsafe fn has_real_ipv4_gateway(entry: *const RawAddressEntry) -> bool {
 /// # Safety
 /// `entry` 必须指向缓冲内的单播地址链表节点，或为空。
 unsafe fn first_unicast_is_ipv4(entry: *const RawAddressEntry) -> bool {
-    if entry.is_null() {
-        return false;
+    let mut node = entry;
+    while !node.is_null() {
+        let sa = (*node).address.sockaddr;
+        if !sa.is_null() && (*sa).family == AF_INET_SOCK {
+            let data = std::ptr::addr_of!((*sa).data).read_unaligned();
+            let address = std::net::Ipv4Addr::new(data[2], data[3], data[4], data[5]);
+            if !address.is_unspecified() && !address.is_link_local() && !address.is_loopback() {
+                return true;
+            }
+        }
+        node = (*node).next;
     }
-    // SAFETY: entry 指向缓冲内合法节点；sockaddr 指向合法的 SOCKADDR。
-    let sa = (*entry).address.sockaddr;
-    !sa.is_null() && (*sa).family == AF_INET_SOCK
+    false
 }
 
 /// 读取 NUL 结尾的 UTF-16 字符串（FriendlyName）。
@@ -316,18 +335,8 @@ unsafe fn ansi_to_string(ptr: *const u8) -> String {
 /// 3. 「Up 且有 IPv4 网关」的适配器恰好唯一时取之；
 /// 4. 否则返回 `None`（.NET 的「自动选择」项语义由调用方决定）。
 pub fn select(saved_adapter_id: &str, saved_mac: &str, adapters: &[Adapter]) -> Option<usize> {
-    if let Some(index) = adapters
-        .iter()
-        .position(|a| a.id.eq_ignore_ascii_case(saved_adapter_id))
-    {
-        return Some(index);
-    }
-    let mac = normalize_mac(saved_mac);
-    if let Some(index) = adapters
-        .iter()
-        .position(|a| normalize_mac(&a.mac) == mac && !mac.is_empty())
-    {
-        return Some(index);
+    if !saved_adapter_id.is_empty() || !saved_mac.is_empty() {
+        return match_identity(saved_adapter_id, saved_mac, adapters);
     }
     let candidates: Vec<usize> = adapters
         .iter()
@@ -408,9 +417,9 @@ mod tests {
             adapter("{AAA}", "aa:bb:cc:dd:ee:01", "以太网", true, true),
             adapter("{BBB}", "AA-BB-CC-DD-EE-02", "WLAN", true, true),
         ];
-        // Id 未命中时按 normalize_mac 后的 MAC 匹配（分隔符/大小写无关）。
-        assert_eq!(select("{XXX}", "aabbccddee02", &adapters), Some(1));
-        assert_eq!(select("{XXX}", "AA:BB:CC:DD:EE:02", &adapters), Some(1));
+        // Only a legacy setting without an ID may fall back to a unique MAC.
+        assert_eq!(select("", "aabbccddee02", &adapters), Some(1));
+        assert_eq!(select("{XXX}", "AA:BB:CC:DD:EE:02", &adapters), None);
     }
 
     #[test]

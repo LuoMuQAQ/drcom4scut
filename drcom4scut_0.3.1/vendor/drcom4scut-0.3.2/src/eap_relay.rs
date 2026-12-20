@@ -58,6 +58,7 @@ mod tests {
 
     fn success(value: u8) -> ChannelData {
         ChannelData {
+            generation: 0,
             state: State::Success,
             data: vec![value; 16],
         }
@@ -98,6 +99,7 @@ mod tests {
             relay.publish(success(3));
             drop(relay.subscribe());
             relay.publish(ChannelData {
+                generation: 0,
                 state: state.clone(),
                 data: Vec::new(),
             });
@@ -120,6 +122,7 @@ mod tests {
         let retired = relay.subscribe();
         assert_eq!(retired.try_recv().unwrap().data, vec![1; 16]);
         relay.publish(ChannelData {
+            generation: 0,
             state: State::Sleep,
             data: Vec::new(),
         });
@@ -169,6 +172,7 @@ mod tests {
                 thread::spawn(move || {
                     start.wait();
                     relay.publish(ChannelData {
+                        generation: 0,
                         state: State::Stop,
                         data: Vec::new(),
                     });

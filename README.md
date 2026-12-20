@@ -1,6 +1,10 @@
-# <img src="drcom4scut-rs/resources/app.svg" width="36" height="36" alt="潮生"> drcom4scut Windows GUI 0.4.1
+# <img src="drcom4scut-rs/resources/app.svg" width="36" height="36" alt="潮生"> TideLink
 
-基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 的 Windows 图形客户端。本项目是独立维护的 GUI fork，感谢原作者提供认证核心。
+**TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。当前正式版 **0.4.1** 的界面和下载文件仍使用旧名称。
+
+当前源码目标为 **0.4.2 候选版（未发布）**。安装目录、内部入口 `drcom4scutGUI.exe`、配置目录、单实例与开机任务标识继续沿用旧版。验收范围见 [0.4.2 验收报告](drcom4scut-rs/TIDELINK_0.4.2_REPORT.md)。
+
+本项目基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 独立维护，感谢原作者提供认证核心。
 
 Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，认证、心跳、托盘和主窗口在同一进程中运行，保留既有认证协议及设置格式。
 
@@ -18,7 +22,7 @@ Windows 可执行文件未签名。可在 [0.4.1 发布页](https://github.com/L
 
 ## 终端安装与升级
 
-在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
+以下是正式版 0.4.1 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
 $p = Start-Process -FilePath .\drcom4scut-Setup-0.4.1.exe `
@@ -64,7 +68,7 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-Windows GUI、安装包和便携版的版本号为 **0.4.1**，对应 Git 标签 `windows-v0.4.1`。
+已发布版本为 **0.4.1**，对应 Git 标签 `windows-v0.4.1`。当前源码构建产物为 TideLink 0.4.2 候选版，尚无正式标签和下载链接。
 
 进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；0.4.0 架构验收见[单进程验收报告](drcom4scut-rs/SINGLE_PROCESS_REPORT.md)。
 
@@ -76,16 +80,20 @@ Windows GUI、安装包和便携版的版本号为 **0.4.1**，对应 Git 标签
 
 ```powershell
 cd drcom4scut-rs
-$env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'drcom4scut-rs-target'
+$work = Join-Path $env:TEMP ('tidelink-build-' + [guid]::NewGuid().ToString('N'))
+$env:LOCALAPPDATA = Join-Path $work 'appdata'
+New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
+$env:CARGO_TARGET_DIR = Join-Path $work 'test-target'
 cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu --lib --bin drcom4scut-Setup --bin uninstall
-powershell -NoProfile -File .\publish-setup.ps1
-powershell -NoProfile -File .\publish-portable.ps1
+powershell -NoProfile -File .\publish-setup.ps1 -BuildDirectory "$work\prod-target" -PayloadDirectory "$work\payload" -ReleaseDirectory "$work\release"
+powershell -NoProfile -File .\publish-portable.ps1 -ReleaseDirectory "$work\release"
+python scripts/verify-native-release.py "$work\release" "$work\payload"
 ```
 
 在非管理员会话中可用发布预览 harness 检查 UI（使用示例凭据，跳过认证、真实设置和托盘）：
 
 ```powershell
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --example ui_preview
+cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --example ui_preview
 powershell -NoProfile -File scripts/capture-states.ps1
 powershell -NoProfile -File scripts/ui-smoke.ps1
 powershell -NoProfile -File scripts/ui-dpi.ps1
@@ -93,7 +101,7 @@ powershell -NoProfile -File scripts/measure-footprint.ps1
 powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 ```
 
-临时目录含非 ASCII 字符时，向发布脚本传入 `-BuildDirectory C:\drcom-build -PayloadDirectory C:\drcom-payload`。安装包在 `drcom4scut-rs/release/setup`，GUI 和便携 ZIP 在 `drcom4scut-rs/release`。进程内认证库及构建说明见 `drcom4scut-rs/BUILD.txt`。
+请使用纯 ASCII 临时路径；构建和校验需要 Python 3.12、Pillow 12.3.0 及 GNU objdump。以上候选产物在 `$work\release`，安装包名为 `TideLink-Setup-0.4.2.exe`，GUI 为 `TideLink-0.4.2.exe`，便携 ZIP 为 `TideLink-Portable-0.4.2-win-x64.zip`。进程内认证库及构建说明见 [BUILD.txt](drcom4scut-rs/BUILD.txt)。不要在正在使用校园网的系统上运行候选安装器进行测试。
 
 历史 0.3.10 验证（不代表 0.4.1 实测）：除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
 

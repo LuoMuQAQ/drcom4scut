@@ -1,7 +1,7 @@
 //! Automatic dependency installation, independent of the setup window.
 use super::driver::*;
-use super::flow::InstallOptions;
-use std::path::Path;
+use super::flow::{InstallOptions, InstallResult};
+use std::path::{Path, PathBuf};
 
 pub struct DriverProgress {
     pub percent: u32,
@@ -92,11 +92,18 @@ mod tests {
             "drcom-driver-test-{}",
             super::super::identity::new_install_id()
         ));
-        let opts = InstallOptions {
-            install_npcap_if_missing: false,
-            ..Default::default()
-        };
-        let result = ensure_with_hash(host, &opts, &cache, hash, report, cancelled);
+        let opts = InstallOptions::default();
+        let result = ensure_with_hash(
+            host,
+            &opts,
+            || {
+                std::fs::create_dir(&cache).map_err(|e| e.to_string())?;
+                Ok(cache.clone())
+            },
+            hash,
+            report,
+            cancelled,
+        );
         assert!(
             !cache.join(NPCAP_FILE_NAME).exists(),
             "never leave executable downloads behind"
@@ -118,6 +125,79 @@ mod tests {
         assert_eq!(h.runs.get(), 0);
     }
     #[test]
+    fn round2_cache_failure_is_a_retryable_installed_result() {
+        let host = Host::default();
+        let opts = InstallOptions {
+            install_dir: PathBuf::from(r"C:\synthetic\TideLink"),
+            ..Default::default()
+        };
+        let calls = Cell::new(0);
+        let run = || {
+            installed_result(
+                &host,
+                &opts,
+                Some("迁移提示".into()),
+                || {
+                    calls.set(calls.get() + 1);
+                    Err("injected cache failure".into())
+                },
+                &mut |_| {},
+                &|| false,
+            )
+        };
+        let failed = run();
+        assert!(failed.ok);
+        assert_eq!(failed.install_dir, opts.install_dir.to_string_lossy());
+        assert_eq!(failed.version, super::super::APP_VERSION);
+        assert_eq!(failed.driver, "download-failed");
+        assert!(!failed.launch && !failed.need_reboot);
+        assert!(failed.message.contains("迁移提示") && failed.message.contains("重试驱动"));
+        let json = serde_json::to_string(&failed).unwrap();
+        let roundtrip: InstallResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.driver, failed.driver);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(host.downloads.get(), 0);
+        assert_eq!(host.runs.get(), 0);
+        host.available.set(true);
+        let retry = run();
+        assert!(retry.ok && retry.launch && ready(&retry.driver));
+        assert_eq!(calls.get(), 1, "compatible driver must not touch cache");
+    }
+
+    #[test]
+    fn round2_driver_cache_cleanup_preserves_unknown_objects() {
+        let host = Host {
+            offline: true,
+            ..Default::default()
+        };
+        let cache = std::env::temp_dir().join(format!(
+            "tidelink-driver-residue-{}",
+            super::super::identity::new_install_id()
+        ));
+        let opts = InstallOptions::default();
+        let result = installed_result(
+            &host,
+            &opts,
+            None,
+            || {
+                std::fs::create_dir(&cache).unwrap();
+                std::fs::write(cache.join("third-party.txt"), b"keep").unwrap();
+                Ok(cache.clone())
+            },
+            &mut |_| {},
+            &|| false,
+        );
+        assert!(result.ok && !result.launch);
+        assert_eq!(result.driver, "download-failed");
+        assert!(result.message.contains("暂存目录未清理"));
+        assert_eq!(
+            std::fs::read(cache.join("third-party.txt")).unwrap(),
+            b"keep"
+        );
+        std::fs::remove_file(cache.join("third-party.txt")).unwrap();
+        std::fs::remove_dir(cache).unwrap();
+    }
+    #[test]
     fn wpcap_alone_and_orphan_packet_dll_are_not_ready() {
         let h = Host {
             available: Cell::new(true),
@@ -133,7 +213,7 @@ mod tests {
         assert_ne!(detect_with(&h), DriverStatus::Available);
     }
     #[test]
-    fn missing_driver_is_automatic_and_rechecked_even_with_old_checkbox_false() {
+    fn missing_driver_is_automatic_and_rechecked() {
         let h = Host::default();
         let mut progress = Vec::new();
         let result = exercise(&h, &sha256_hex(b"test-payload"), &|| false, &mut |p| {
@@ -246,13 +326,69 @@ pub fn ensure_driver<H: DriverHost>(
     report: &mut dyn FnMut(DriverProgress),
     cancelled: &dyn Fn() -> bool,
 ) -> (String, bool, String) {
-    ensure_with_hash(host, opts, cache, NPCAP_SHA256, report, cancelled)
+    ensure_with_hash(
+        host,
+        opts,
+        || {
+            super::acl::verify_recovery_acl(cache)?;
+            Ok(cache.to_path_buf())
+        },
+        NPCAP_SHA256,
+        report,
+        cancelled,
+    )
+}
+
+/// Application installation has already committed. Driver preparation is a
+/// retryable, separate result, including failure to create the private cache.
+pub fn installed_result<H: DriverHost>(
+    host: &H,
+    opts: &InstallOptions,
+    migration_notice: Option<String>,
+    create_cache: impl FnOnce() -> Result<PathBuf, String>,
+    report: &mut dyn FnMut(DriverProgress),
+    cancelled: &dyn Fn() -> bool,
+) -> InstallResult {
+    let mut created = None;
+    let (driver, need_reboot, mut message) = ensure_with_hash(
+        host,
+        opts,
+        || {
+            let cache = create_cache()?;
+            created = Some(cache.clone());
+            Ok(cache)
+        },
+        NPCAP_SHA256,
+        report,
+        cancelled,
+    );
+    if let Some(notice) = migration_notice {
+        message.push('\n');
+        message.push_str(&notice);
+    }
+    if let Some(cache) = created {
+        if let Err(error) = std::fs::remove_dir(&cache) {
+            message.push_str(&format!(
+                "\n驱动暂存目录未清理，已保留：{}：{error}",
+                cache.display()
+            ));
+        }
+    }
+    InstallResult {
+        ok: true,
+        install_dir: opts.install_dir.to_string_lossy().into_owned(),
+        version: super::APP_VERSION.into(),
+        launch: opts.launch_after && ready(&driver) && !need_reboot && !cancelled(),
+        driver,
+        need_reboot,
+        message,
+    }
 }
 
 fn ensure_with_hash<H: DriverHost>(
     host: &H,
     opts: &InstallOptions,
-    cache: &Path,
+    create_cache: impl FnOnce() -> Result<PathBuf, String>,
     expected_hash: &str,
     report: &mut dyn FnMut(DriverProgress),
     cancelled: &dyn Fn() -> bool,
@@ -278,15 +414,8 @@ fn ensure_with_hash<H: DriverHost>(
     if cancelled() {
         return cancel();
     }
-    if let Err(e) = std::fs::create_dir_all(cache) {
-        return (
-            "download-failed".into(),
-            false,
-            format!("无法准备驱动下载目录：{e}"),
-        );
-    }
     let mut downloaded = false;
-    let dest = cache.join(NPCAP_FILE_NAME);
+    let dest;
     let (installer, hash, args) = if let Some(oem) = opts.oem_silent_npcap.as_deref() {
         let Some(hash) = opts.oem_sha256.as_deref() else {
             return (
@@ -297,6 +426,12 @@ fn ensure_with_hash<H: DriverHost>(
         };
         (oem, hash, oem_silent_args())
     } else {
+        let cache = match create_cache() {
+            Ok(cache) => cache,
+            Err(e) => return ("download-failed".into(), false,
+                format!("TideLink 已安装，驱动准备失败：{e}。请点击“重试驱动”。")),
+        };
+        dest = cache.join(NPCAP_FILE_NAME);
         let mut error = String::new();
         for url in NPCAP_URLS {
             if cancelled() {

@@ -62,6 +62,8 @@ pub struct Process<'a> {
     data: Arc<RwLock<ProcessData>>,
     idle_wait: IdleWait,
     ctx: Context,
+    auth_generation: Option<u64>,
+    awaiting_heartbeat4: bool,
     receive_channel: Option<Receiver<Vec<u8>>>,
     send_channel: Option<Sender<(Vec<u8>, bool)>>,
     send_ts: Arc<AtomicI64>,
@@ -90,6 +92,8 @@ impl<'a> Process<'a> {
             data: Arc::new(RwLock::new(ProcessData::default())),
             idle_wait: IdleWait::new(),
             ctx: Context::detached(),
+            auth_generation: None,
+            awaiting_heartbeat4: false,
             receive_channel: None,
             send_channel: None,
             send_ts: Arc::new(AtomicI64::new(0)),
@@ -381,8 +385,10 @@ impl<'a> Process<'a> {
             State::Success => {
                 info!("Receive SUCCESS from EAP.");
                 self.data.write().unwrap_or_else(|e| e.into_inner()).cks_md5 = message.data;
+                self.auth_generation = Some(message.generation);
             }
             state => {
+                self.auth_generation = None;
                 self.data
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -523,11 +529,17 @@ impl<'a> Process<'a> {
                                 error!("Failed to acquire write lock for heartbeat2 flux");
                             }
                             self.send_misc_heartbeat_3();
+                            self.awaiting_heartbeat4 = true;
                         }
                         4 => {
+                            if !std::mem::take(&mut self.awaiting_heartbeat4) || raw.len() < 20 {
+                                continue;
+                            }
                             info!("Receive MiscHeartbeat4.");
                             self.timeout.store(0, Ordering::Release);
-                            self.ctx.event(SessionStatus::Healthy);
+                            if let Some(generation) = self.auth_generation {
+                                self.ctx.heartbeat(generation);
+                            }
                             info!("Heartbeat done.");
                         }
                         x => error!("Unexpected packet MiscHeartbeat Type{}", x),
@@ -838,6 +850,7 @@ mod reconnect_tests {
 
     fn success(byte: u8) -> ChannelData {
         ChannelData {
+            generation: 0,
             state: State::Success,
             data: vec![byte; 16],
         }
@@ -881,6 +894,7 @@ mod reconnect_tests {
             let (tx, rx) = unbounded();
             tx.send(success(1)).unwrap();
             tx.send(ChannelData {
+                generation: 0,
                 state: state.clone(),
                 data: vec![],
             })
@@ -938,6 +952,7 @@ mod reconnect_tests {
                 select.ready_deadline(deadline).unwrap();
                 control
                     .send(ChannelData {
+                        generation: 0,
                         state: State::Stop,
                         data: vec![],
                     })
@@ -967,6 +982,7 @@ mod reconnect_tests {
         // An unpark token is not authentication; STOP must terminate the wait.
         thread::current().unpark();
         tx.send(ChannelData {
+            generation: 0,
             state: State::Stop,
             data: vec![],
         })

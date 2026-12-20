@@ -1,4 +1,4 @@
-Windows GUI 0.4.1 (native Win32 / GDI / GDI+)
+TideLink 0.4.2 candidate (unreleased; native Win32 / GDI / GDI+)
 
 The visible client is a self-drawn Win32 window. It uses system fonts and has no
 GPUI, WebView2, Direct3D, embedded font payload, or continuous render loop.
@@ -15,8 +15,8 @@ both as parameters to override its temp defaults.
 publish-setup.ps1:
 - builds drcom4scutGUI, uninstall and Setup with default features (system fonts);
 - embeds the GUI and uninstaller payload into Setup;
-- writes release/drcom4scutGUI-<version>.exe and
-  release/setup/drcom4scut-Setup-<version>.exe;
+- writes release/TideLink-<version>.exe and
+  release/setup/TideLink-Setup-<version>.exe;
 - leaves release/drcom4scutGUI.exe untouched by default because that file may
   be the copy the user is currently running; pass -UpdateUnversioned only when
   the user explicitly wants that convenience copy refreshed.
@@ -27,11 +27,14 @@ for isolated output. Portable packaging writes SHA256SUMS-native-<version>.txt
 with paths relative to that directory (including setup/). Verify the complete
 payload and PE manifests without running any EXE:
   python scripts/verify-native-release.py <ReleaseDirectory> <PayloadDirectory>
+  Python 3.12 and Pillow 12.3.0 are used for resource verification.
+  Use --source REV ZIP PREFIX/ for an explicitly selected Git revision archive.
 Do not run ignored tests indiscriminately: the legacy Run value and real device
 tests require a disposable environment. The offscreen snapshot tests only render.
 
 UI verification and reproducible measurements (release preview harness):
-  cargo build --release --example ui_preview
+  cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --example ui_preview
+  Preview scripts resolve explicit -Exe, then CARGO_TARGET_DIR, then target/.
   powershell -NoProfile -File scripts\capture-states.ps1
   powershell -NoProfile -File scripts\ui-smoke.ps1
   powershell -NoProfile -File scripts\ui-smoke.ps1 -MeasureSwitches
@@ -61,7 +64,12 @@ Linked authentication library source:
    session_smoke.exe --cycles 1 --rounds 4 --out <new isolated directory>
  See SINGLE_PROCESS_REPORT.md for evidence and limitations.
 
-Release uploads: Setup, Portable ZIP, revision source ZIP, and SHA256SUMS.
+Icon generation (writes only a new output path; never replace the approved ICO automatically):
+  cargo +nightly-2026-09-06-x86_64-pc-windows-gnu run --locked --release --target x86_64-pc-windows-gnu --example icon_asset -- <new-file.ico>
+  python scripts/check-icon.py <new-file.ico>
+  Renderer and PNG encoder are locked by Cargo.lock, with direct per-size SVG rendering.
+
+Future release uploads: TideLink-Setup, TideLink-Portable ZIP, TideLink-Source ZIP, SHA256SUMS.
 Release tag format: windows-v<version>.
 
 Terminal installation: run Setup --install [--install-dir PATH] [--launch] [--json] from an administrator terminal.

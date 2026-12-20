@@ -12,6 +12,7 @@ mod controller;
 mod dropdown;
 mod paint;
 pub(crate) mod window;
+pub(super) use controller::tray_stopping;
 
 pub use paint::setup;
 

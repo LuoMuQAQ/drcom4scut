@@ -1,5 +1,7 @@
 # drcom4scut 稳定性问题深度分析报告
 
+> 历史 0.3.x 双进程审查，原始结论保留供追溯，并非现行 TideLink 的实测结果。0.4.x 已删除 `coreproc.rs`，不再将认证 EXE 放入 GUI resources。现行入口：[README](README.md)、[构建说明](drcom4scut-rs/BUILD.txt)。
+
 ## 执行摘要
 
 本报告基于源代码审查，识别了 7 个主要稳定性问题，并实施了针对性修复。重点解决了**睡眠唤醒后不自动重连**的核心问题。

@@ -17,6 +17,8 @@ pub struct NetworkInterface {
     pub index: u32,
     pub mac: Option<MacAddr>,
     pub ips: Vec<IpNetwork>,
+    pub is_up: bool,
+    pub has_gateway: bool,
 }
 
 #[cfg(windows)]
@@ -45,9 +47,72 @@ pub type CaptureChannel = (
 pub struct Device {
     pub mac: MacAddr,
     pub ip_net: IpNetwork,
+    interface_name: String,
+    interface_index: u32,
     sender: Mutex<Box<dyn DataLinkSender>>,
     receiver: Mutex<Box<dyn DataLinkReceiver>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// The IP Helper AdapterName and Packet's NPF name represent the same GUID.
+/// Strip only the documented prefix and optional paired braces, never a suffix.
+pub fn adapter_identity_matches(a: &str, b: &str) -> bool {
+    fn normalize(name: &str) -> String {
+        let name = name.to_ascii_lowercase();
+        let id = name.strip_prefix(r"\device\npf_").unwrap_or(&name);
+        id.strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(id)
+            .to_owned()
+    }
+    !a.is_empty() && !b.is_empty() && normalize(a) == normalize(b)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum AdapterChoice {    Configured,
+    Selected(String),
+    UniqueMac,
+}
+
+/// Runtime-only binding, derived from the device actually opened for this
+/// generation. The system index is deliberately not a saved adapter ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TransportBinding {
+    pub source: Ipv4Addr,
+    pub index: u32,
+}
+
+pub(crate) fn selected_interface(
+    interfaces: Vec<NetworkInterface>,
+    choice: &AdapterChoice,
+    mac: Option<MacAddr>,
+) -> Result<NetworkInterface> {
+    let mut matches = interfaces.into_iter().filter(|adapter| match choice {
+        AdapterChoice::Selected(id) => adapter_identity_matches(id, &adapter.name),
+        AdapterChoice::UniqueMac => mac.is_some() && adapter.mac == mac,
+        AdapterChoice::Configured => false,
+    });
+    let first = matches
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "Selected adapter unavailable"))?;
+    if matches.next().is_some() {
+        return Err(Error::new(
+            ErrorKind::AddrNotAvailable,
+            "Selected adapter is ambiguous",
+        ));
+    }
+    Ok(first)
+}
+
+#[cfg(windows)]
+fn preferred_auto_interface(interfaces: Vec<NetworkInterface>) -> Option<NetworkInterface> {
+    let mut candidates: Vec<_> = interfaces.into_iter().filter(|adapter| adapter.is_up && adapter.ips.iter().any(|ip| matches!(ip.ip(), IpAddr::V4(address) if !address.is_unspecified() && !address.is_link_local() && !address.is_loopback()))).collect();
+    candidates.sort_by(|a, b| {
+        b.has_gateway
+            .cmp(&a.has_gateway)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    candidates.into_iter().next()
 }
 
 #[inline]
@@ -87,9 +152,75 @@ impl Device {
         Self {
             mac: interface.mac.unwrap(),
             ip_net,
+            interface_name: interface.name,
+            interface_index: interface.index,
             sender: Mutex::new(tx),
             receiver: Mutex::new(rx),
             wake,
+        }
+    }
+
+    pub(crate) fn from_selected_interface(
+        interface: NetworkInterface,
+        ip: Option<IpAddr>,
+    ) -> Result<Device> {
+        #[cfg(windows)]
+        let up = interface.is_up;
+        #[cfg(not(windows))]
+        let up = interface.is_up();
+        if !up {
+            return Err(Error::new(
+                ErrorKind::AddrNotAvailable,
+                "Selected adapter is down",
+            ));
+        }
+        if let Some(ip) = ip {
+            let ip_net = interface
+                .ips
+                .iter()
+                .find(|net| net.ip() == ip)
+                .copied()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::AddrNotAvailable,
+                        "Configured address is not assigned to the selected adapter",
+                    )
+                })?;
+            Self::with_ip_net(interface, ip_net)
+        } else {
+            Self::new(interface)
+        }
+    }
+
+    pub(crate) fn matches_interface(&self, adapter: &NetworkInterface) -> bool {
+        #[cfg(windows)]
+        let up = adapter.is_up;
+        #[cfg(not(windows))]
+        let up = adapter.is_up();
+        up && adapter_identity_matches(&self.interface_name, &adapter.name)
+            && adapter.index == self.interface_index
+            && adapter.mac == Some(self.mac)
+            && adapter.ips.contains(&self.ip_net)
+    }
+
+    pub(crate) fn transport_binding(
+        &self,
+        choice: &AdapterChoice,
+    ) -> Result<Option<TransportBinding>> {
+        if matches!(choice, AdapterChoice::Configured) {
+            return Ok(None);
+        }
+        match self.ip_net.ip() {
+            IpAddr::V4(source) if !source.is_unspecified() && self.interface_index != 0 => {
+                Ok(Some(TransportBinding {
+                    source,
+                    index: self.interface_index,
+                }))
+            }
+            _ => Err(Error::new(
+                ErrorKind::AddrNotAvailable,
+                "Selected adapter transport unavailable",
+            )),
         }
     }
     pub fn from_mac(mac: MacAddr, ip: Option<IpAddr>) -> Result<Device> {
@@ -98,20 +229,32 @@ impl Device {
             None => false,
         });
         match interface {
-            Some(interface) => match ip {
-                Some(ip) => {
-                    let ip_net = interface
-                        .ips
-                        .iter()
-                        .find(|i| i.ip() == ip)
-                        .copied()
-                        .unwrap_or_else(|| {
-                            IpNetwork::new(ip, if ip.is_ipv4() { 32 } else { 128 }).unwrap()
-                        });
-                    Device::with_ip_net(interface, ip_net)
+            Some(interface) => {
+                #[cfg(windows)]
+                if !interface.is_up {
+                    return Err(Error::new(
+                        ErrorKind::AddrNotAvailable,
+                        "Selected adapter is down",
+                    ));
                 }
-                None => Device::new(interface),
-            },
+                match ip {
+                    Some(ip) => {
+                        let ip_net = interface
+                            .ips
+                            .iter()
+                            .find(|i| i.ip() == ip)
+                            .copied()
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::AddrNotAvailable,
+                                    "Configured address is not assigned to the selected adapter",
+                                )
+                            })?;
+                        Device::with_ip_net(interface, ip_net)
+                    }
+                    None => Device::new(interface),
+                }
+            }
             None => Err(Error::new(
                 ErrorKind::NotFound,
                 format!("Can't get interface which MAC address is {mac}."),
@@ -142,10 +285,10 @@ impl Device {
     pub fn new(interface: NetworkInterface) -> Result<Device> {
         let ip = if let Some(ip) = get_first_valid_ip(&interface) {
             ip.to_owned()
-        } else if let Some(ip) = interface.ips.first() {
+        } else if let Some(ip) = interface.ips.iter().find(|ip| matches!(ip.ip(), IpAddr::V4(address) if !address.is_unspecified() && !address.is_link_local() && !address.is_loopback())) {
             ip.to_owned()
         } else {
-            IpNetwork::new(IpAddr::from(Ipv4Addr::new(0, 0, 0, 0)), 0).unwrap()
+            return Err(Error::new(ErrorKind::AddrNotAvailable, "No usable IPv4 address on selected adapter"));
         };
         Device::with_ip_net(interface, ip)
     }
@@ -179,23 +322,34 @@ impl Device {
             wake,
             mac: interface.mac.unwrap(),
             ip_net,
+            interface_name: interface.name,
+            interface_index: interface.index,
         })
     }
 
     pub fn default() -> Result<Device> {
         let all_interfaces = get_all_interfaces();
-        for e in &all_interfaces {
-            if let Some(ip_net) = get_first_valid_ip(e) {
-                return Device::with_ip_net(e.to_owned(), ip_net.to_owned());
-            }
+        #[cfg(windows)]
+        {
+            return preferred_auto_interface(all_interfaces)
+                .ok_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "No usable adapter"))
+                .and_then(Device::new);
         }
-        if let Some(e) = all_interfaces.first() {
-            Device::new(e.to_owned())
-        } else {
-            Err(Error::new(
-                ErrorKind::NotFound,
-                "Can't get the default interface.",
-            ))
+        #[cfg(not(windows))]
+        {
+            for e in &all_interfaces {
+                if let Some(ip_net) = get_first_valid_ip(e) {
+                    return Device::with_ip_net(e.to_owned(), ip_net.to_owned());
+                }
+            }
+            if let Some(e) = all_interfaces.first() {
+                Device::new(e.to_owned())
+            } else {
+                Err(Error::new(
+                    ErrorKind::NotFound,
+                    "Can't get the default interface.",
+                ))
+            }
         }
     }
 
@@ -248,6 +402,50 @@ fn receive_eapol_frame(receiver: &mut dyn DataLinkReceiver) -> Result<Option<Vec
 mod receive_tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[cfg(windows)]
+    #[test]
+    fn selected_adapter_and_auto_selection_use_exact_identity() {
+        let mac = MacAddr(2, 0, 0, 0, 0, 1);
+        let a = NetworkInterface {
+            name: r"\Device\NPF_{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}".into(),
+            index: 1,
+            mac: Some(mac),
+            ips: vec!["10.0.0.1/24".parse().unwrap()],
+            is_up: true,
+            has_gateway: false,
+        };
+        let mut b = a.clone();
+        b.name = r"\Device\NPF_{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}".into();
+        b.index = 2;
+        b.has_gateway = true;
+        let choice = AdapterChoice::Selected("BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB".into());
+        for inventory in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            assert_eq!(
+                selected_interface(inventory.clone(), &choice, Some(mac))
+                    .unwrap()
+                    .name,
+                b.name
+            );
+            assert_eq!(
+                preferred_auto_interface(inventory.clone()).unwrap().name,
+                b.name
+            );
+            assert!(selected_interface(inventory, &AdapterChoice::UniqueMac, Some(mac)).is_err());
+        }
+        assert!(selected_interface(vec![a.clone()], &choice, Some(mac)).is_err());
+        assert_eq!(
+            selected_interface(vec![a.clone()], &AdapterChoice::UniqueMac, Some(mac))
+                .unwrap()
+                .name,
+            a.name
+        );
+        assert!(Device::from_selected_interface(b, Some("10.0.0.99".parse().unwrap())).is_err());
+        assert!(!adapter_identity_matches(
+            "{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}",
+            r"\Device\VPN_{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"
+        ));
+    }
 
     #[derive(Default)]
     struct Receiver {

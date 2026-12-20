@@ -169,8 +169,8 @@ fn install(options: &Options) -> Result<InstallResult, Failure> {
 
 pub fn help() -> String {
     format!(
-        "drcom4scut Setup {}\n\n\
-Usage (administrator terminal):\n  drcom4scut-Setup.exe --install [options]\n\n\
+        "TideLink Setup {}\n\n\
+Usage (administrator terminal):\n  TideLink-Setup-{}.exe --install [options]\n\n\
   --install, --silent         Install/upgrade without installer windows\n\
   --install-dir PATH         Target directory (defaults to existing installation)\n\
   --launch                  Start the installed client in the background\n\
@@ -181,6 +181,7 @@ Requires an existing compatible x64 Npcap/WinPcap driver.\n\
 Exit codes: 0 success, 2 invalid arguments, 740 administrator required,\n\
 1603 installation/prerequisite failure, 1618 another install/uninstall is active.\n\
 PowerShell: use Start-Process -PassThru, then WaitForExit() and ExitCode.\n",
+        super::APP_VERSION,
         super::APP_VERSION
     )
 }

@@ -209,6 +209,37 @@ fn get_str(overrides: &HashMap<String, String>, cfg: &Config, key: &str) -> Opti
         .filter(|s| !s.trim().is_empty())
 }
 
+/// Capacity of the UDP MiscInfo username field, measured in UTF-8 bytes.
+pub const MAX_USERNAME_BYTES: usize = 25;
+
+pub fn validate_credentials(username: &str, password: &str) -> Result<(), &'static str> {
+    if username.trim().is_empty() {
+        return Err("请填写学号");
+    }
+    if username.len() > MAX_USERNAME_BYTES {
+        return Err("学号的 UTF-8 编码不能超过 25 字节");
+    }
+    if password.trim().is_empty() {
+        return Err("请填写密码");
+    }
+    if password.len() > 1024 {
+        return Err("密码长度超限");
+    }
+    Ok(())
+}
+
+#[test]
+fn username_limit_is_encoded_bytes_and_not_password_limit() {
+    for length in [24, 25] {
+        assert!(validate_credentials(&"a".repeat(length), &"p".repeat(26)).is_ok());
+    }
+    assert!(validate_credentials(&"a".repeat(26), "p").is_err());
+    assert!(validate_credentials(&format!("{}a", "中".repeat(8)), "p").is_ok());
+    assert!(validate_credentials(&format!("{}aa", "中".repeat(8)), "p").is_err());
+    assert!(validate_credentials("", "p").is_err());
+    assert!(validate_credentials("a", "  ").is_err());
+}
+
 impl Settings {
     pub fn read_config(
         path: &Path,
@@ -238,9 +269,7 @@ impl Settings {
         }
         settings.username = get_str(overrides, &cfg, "username").ok_or("请填写学号")?;
         settings.password = get_str(overrides, &cfg, "password").ok_or("请填写密码")?;
-        if settings.username.len() > 128 || settings.password.len() > 1024 {
-            return Err("凭据长度超限");
-        }
+        validate_credentials(&settings.username, &settings.password)?;
         if let Ok(vs) = cfg.get_array("dns") {
             for v in vs {
                 let mut s = v.into_string().map_err(|_| "DNS 格式错误")?;

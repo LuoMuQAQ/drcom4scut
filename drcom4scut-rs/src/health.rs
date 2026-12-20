@@ -116,7 +116,7 @@ impl HealthMonitor {
                 self.eap_authenticated = s.authenticated;
                 self.scheduled_wait = s.status == SessionStatus::ScheduledWait;
                 self.state = match s.status {
-                    SessionStatus::Healthy => LinkState::Online,
+                    SessionStatus::Healthy if s.authenticated => LinkState::Online,
                     SessionStatus::Recovering | SessionStatus::Stopping => LinkState::Degraded,
                     SessionStatus::ScheduledWait => LinkState::Waiting,
                     _ => LinkState::Connecting,
@@ -171,6 +171,7 @@ mod tests {
                 authenticated: false,
                 outcome: None,
             };
+            snapshot.record(SessionStatus::Authenticated, t);
             snapshot.record(SessionStatus::Healthy, t);
             monitor.observe_snapshot(t, Some(&snapshot));
             let boundary = if gap == 31 { 211 } else { 180 };
@@ -239,6 +240,7 @@ mod tests {
             authenticated: false,
             outcome: None,
         };
+        snapshot.record(SessionStatus::Authenticated, now);
         snapshot.record(SessionStatus::Healthy, now);
         let old = snapshot.clone();
         assert_eq!(
@@ -285,6 +287,11 @@ mod tests {
             outcome: None,
         };
         if let Some(event) = event {
+            // These timing scenarios model an already authenticated session
+            // when the first observation is a completed UDP heartbeat.
+            if event == SessionStatus::Healthy && !s.authenticated {
+                s.record(SessionStatus::Authenticated, t);
+            }
             s.record(event, t);
         }
         m.observe_snapshot(t, Some(&s))

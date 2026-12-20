@@ -238,37 +238,7 @@ impl DriverHost for RealDriverHost {
     }
 
     fn driver_service_present(&self, path: &Path) -> bool {
-        use windows::core::PCWSTR;
-        use windows::Win32::System::Services::*;
-        unsafe {
-            let Ok(manager) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else {
-                return false;
-            };
-            let names: &[&str] = if path
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|n| n.eq_ignore_ascii_case("Npcap"))
-            {
-                &["npcap"]
-            } else {
-                &["npcap", "npf"]
-            };
-            let found = names.iter().any(|name| {
-                let name = crate::ui::winutil::wide(name);
-                let Ok(service) =
-                    OpenServiceW(manager, PCWSTR(name.as_ptr()), SERVICE_QUERY_STATUS)
-                else {
-                    return false;
-                };
-                let mut status = SERVICE_STATUS::default();
-                let ok = QueryServiceStatus(service, &mut status).is_ok()
-                    && status.dwServiceType == SERVICE_KERNEL_DRIVER;
-                let _ = CloseServiceHandle(service);
-                ok
-            });
-            let _ = CloseServiceHandle(manager);
-            found
-        }
+        drcom_core::driver_service_usable(path)
     }
 
     fn download(&self, url: &str, dest: &Path) -> Result<(), String> {

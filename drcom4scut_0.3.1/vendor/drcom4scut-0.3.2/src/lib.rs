@@ -14,11 +14,13 @@ mod socket;
 mod udp;
 mod util;
 
+pub use device::adapter_identity_matches;
 #[cfg(windows)]
-pub use npcap::{DriverError, driver_status, probe_packet_path, system_dir};
+pub use npcap::{DriverError, driver_service_usable, driver_status, probe_packet_path, system_dir};
 pub use session::{
-    SessionConfig, SessionHandle, SessionManager, SessionOutcome, SessionSnapshot, SessionStatus,
+    Rejection, SessionConfig, SessionHandle, SessionManager, SessionOutcome, SessionSnapshot,
+    SessionStatus,
 };
-pub use settings::Settings;
 #[cfg(feature = "cli")]
 pub use settings::cli_settings;
+pub use settings::{MAX_USERNAME_BYTES, Settings, validate_credentials};

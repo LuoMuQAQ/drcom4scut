@@ -84,7 +84,9 @@ pub const NPCAP_DOWNLOAD_URL: &str = "https://npcap.com/#download";
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
 /// schtasks 超时，对齐 .NET `RunSchtasks` 的 10 秒（`Services.cs:858`）。
-const SCHTASKS_TIMEOUT_MS: u64 = 10_000;
+// Leave room within the existing eight-second maintenance wait for Logoff,
+// encrypted settings persistence and the final window teardown.
+const SCHTASKS_TIMEOUT_MS: u64 = 4_000;
 
 // ---------------------------------------------------------------------------
 // 单实例
@@ -412,9 +414,16 @@ fn run_schtasks(args: &[String], timeout: Duration) -> Result<SchtasksResult, St
 /// 安装（或以 /F 覆盖）开机启动计划任务。权限不足等失败返回含
 /// 「需要管理员权限」的用户可读错误。
 pub fn install(exe_path: &str) -> Result<(), String> {
+    install_with_budget(exe_path, Duration::from_millis(SCHTASKS_TIMEOUT_MS))
+}
+
+pub(crate) fn install_with_budget(exe_path: &str, budget: Duration) -> Result<(), String> {
+    if budget.is_zero() {
+        return Err("开机启动更新已达到退出时间预算".into());
+    }
     let result = run_schtasks(
         &build_create_command(exe_path),
-        Duration::from_millis(SCHTASKS_TIMEOUT_MS),
+        budget.min(Duration::from_millis(SCHTASKS_TIMEOUT_MS)),
     )?;
     if result.code == 0 {
         return Ok(());
@@ -428,11 +437,21 @@ pub fn install(exe_path: &str) -> Result<(), String> {
 
 /// 删除开机启动计划任务；任务不存在视为成功。
 pub fn remove() -> Result<(), String> {
+    remove_with_budget(Duration::from_millis(SCHTASKS_TIMEOUT_MS))
+}
+
+pub(crate) fn remove_with_budget(budget: Duration) -> Result<(), String> {
+    if budget.is_zero() {
+        return Err("开机启动更新已达到退出时间预算".into());
+    }
     let args: Vec<String> = ["/Delete", "/TN", TASK_NAME, "/F"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let result = run_schtasks(&args, Duration::from_millis(SCHTASKS_TIMEOUT_MS))?;
+    let result = run_schtasks(
+        &args,
+        budget.min(Duration::from_millis(SCHTASKS_TIMEOUT_MS)),
+    )?;
     if result.code == 0 {
         return Ok(());
     }

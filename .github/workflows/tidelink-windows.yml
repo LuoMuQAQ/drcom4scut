@@ -1,0 +1,110 @@
+name: TideLink Windows x64 offline
+
+on:
+  push:
+    paths:
+      - 'drcom4scut-rs/**'
+      - 'drcom4scut_0.3.1/vendor/**'
+      - 'drcom4scut_0.3.1/build-core.ps1'
+      - '.github/workflows/tidelink-windows.yml'
+  pull_request:
+    paths:
+      - 'drcom4scut-rs/**'
+      - 'drcom4scut_0.3.1/vendor/**'
+      - 'drcom4scut_0.3.1/build-core.ps1'
+      - '.github/workflows/tidelink-windows.yml'
+  workflow_dispatch:
+    inputs:
+      long_smoke:
+        type: boolean
+        default: false
+        description: Run 100 simulated sessions
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-binutils mingw-w64-x86_64-gcc
+          path-type: inherit
+          release: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Prepare isolated build
+        run: |
+          (Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64\bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $work = Join-Path $env:RUNNER_TEMP ('tidelink-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force "$work\appdata" | Out-Null
+          "TIDELINK_WORK=$work" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CARGO_TARGET_DIR=$work\test-target" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "LOCALAPPDATA=$work\appdata" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          rustup toolchain install nightly-2026-09-06-x86_64-pc-windows-gnu --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install Pillow==12.3.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Core, controller and maintenance tests
+        working-directory: drcom4scut-rs
+        run: |
+          $tc = '+nightly-2026-09-06-x86_64-pc-windows-gnu'
+          $target = 'x86_64-pc-windows-gnu'
+          $core = '../drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/Cargo.toml'
+          rustc $tc --version --verbose
+          windres --version; ar --version; objdump --version
+          cargo $tc test --locked --target $target --manifest-path $core
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo $tc test --locked --target $target --manifest-path $core --no-default-features --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo $tc test --locked --target $target --manifest-path $core --features offline-tests --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo $tc test --locked --target $target --lib --bin drcom4scut-Setup --bin uninstall --features offline-tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo $tc test --locked --release --target $target --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Offline integration and resources
+        working-directory: drcom4scut-rs
+        run: |
+          $tc = '+nightly-2026-09-06-x86_64-pc-windows-gnu'
+          $target = 'x86_64-pc-windows-gnu'
+          cargo $tc build --locked --release --target $target --features offline-tests --example session_smoke --example icon_asset
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $examples = Join-Path $env:CARGO_TARGET_DIR "$target\release\examples"
+          $cycles = if ('${{ inputs.long_smoke }}' -eq 'true') { 100 } else { 2 }
+          & "$examples\session_smoke.exe" --cycles $cycles --out "$env:TIDELINK_WORK\smoke" | Tee-Object "$env:TIDELINK_WORK\smoke.log"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -O scripts/verify-session.py "$env:TIDELINK_WORK\smoke.log" --cycles $cycles
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -O scripts/test-verify-session.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$examples\icon_asset.exe" "$env:TIDELINK_WORK\generated.ico"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$examples\icon_asset.exe" --probe-resource "$env:TIDELINK_WORK\icon-probe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/check-icon.py "$env:TIDELINK_WORK\generated.ico"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & scripts/test-resolve-preview.ps1 -Scratch $env:TIDELINK_WORK
+      - name: Default feature packaging and tamper checks
+        working-directory: drcom4scut-rs
+        run: |
+          $work = $env:TIDELINK_WORK
+          powershell -NoProfile -File publish-setup.ps1 -BuildDirectory "$work\prod-target" -PayloadDirectory "$work\payload" -ReleaseDirectory "$work\release"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -NoProfile -File publish-portable.ps1 -ReleaseDirectory "$work\release"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/verify-native-release.py "$work\release" "$work\payload"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-verify-native-release.py "$work\release" "$work\payload" $work
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -O scripts/test-verify-native-release.py "$work\release" "$work\payload" $work
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

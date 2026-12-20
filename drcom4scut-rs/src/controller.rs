@@ -84,7 +84,7 @@ impl ReconnectBackoff {
     }
 
     #[cfg(test)]
-    fn state(&self) -> (u32, usize) {
+    pub(crate) fn state(&self) -> (u32, usize) {
         (self.failures, self.launches.len())
     }
 }

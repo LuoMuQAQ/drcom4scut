@@ -7,10 +7,11 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $toml = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw -Encoding UTF8
 if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Missing package version' }
 $version = $Matches[1]
+$product = (Get-Content -LiteralPath (Join-Path $root 'resources/product-name.txt') -Raw -Encoding UTF8).Trim()
 $release = [IO.Path]::GetFullPath($ReleaseDirectory)
-$guiName = "drcom4scutGUI-$version.exe"
-$setupName = "setup/drcom4scut-Setup-$version.exe"
-$zipName = "drcom4scut-Portable-$version-win-x64.zip"
+$guiName = "$product-$version.exe"
+$setupName = "setup/$product-Setup-$version.exe"
+$zipName = "$product-Portable-$version-win-x64.zip"
 $gui = Join-Path $release $guiName
 $setupBytes = [IO.File]::ReadAllBytes((Join-Path $release $setupName))
 $guiBytes = [IO.File]::ReadAllBytes($gui)
@@ -40,7 +41,7 @@ $sums = foreach ($entry in $files.GetEnumerator()) {
 $files['SHA256SUMS.txt'] = [Text.Encoding]::UTF8.GetBytes(($sums -join "`n") + "`n")
 $zip = Join-Path $release $zipName
 $temporaryZip = "$zip.$([Guid]::NewGuid().ToString('N')).tmp"
-$folder = "drcom4scut-Portable-$version/"
+$folder = "$product-Portable-$version/"
 try {
     $stream = [IO.File]::Open($temporaryZip, [IO.FileMode]::CreateNew)
     try {

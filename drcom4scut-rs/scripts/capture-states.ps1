@@ -9,13 +9,10 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Exe)) {
-    $Exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe"
-}
+. (Join-Path $PSScriptRoot 'resolve-preview.ps1')
+$Exe = Resolve-PreviewExe $Exe
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $root "screens\states" }
-$Exe = [System.IO.Path]::GetFullPath($Exe)
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
-if (!(Test-Path -LiteralPath $Exe)) { throw "Preview executable not found: $Exe" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $capture = Join-Path $PSScriptRoot "capture-preview.ps1"
 

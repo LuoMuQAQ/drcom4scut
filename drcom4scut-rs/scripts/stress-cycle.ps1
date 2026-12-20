@@ -105,11 +105,10 @@ public static class NativeStress {
 [NativeStress]::SetProcessDPIAware() | Out-Null
 
 $root = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe" }
+. (Join-Path $PSScriptRoot 'resolve-preview.ps1')
+$Exe = Resolve-PreviewExe $Exe
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $root "screens\perf" }
-$Exe = [System.IO.Path]::GetFullPath($Exe)
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
-if (!(Test-Path -LiteralPath $Exe)) { throw "Preview executable not found: $Exe" }
 if ($Cycles -lt 1) { throw "Cycles must be positive" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 

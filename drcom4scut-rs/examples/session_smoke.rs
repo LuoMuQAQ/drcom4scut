@@ -8,7 +8,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes,
+};
 
 fn sample(cycle: usize) {
     unsafe {
@@ -40,7 +42,22 @@ fn sample(cycle: usize) {
             }
         }
         let _ = CloseHandle(snap);
-        println!("sample cycle={cycle} threads={threads} handles={handles} private_bytes={} working_set={}", memory.PrivateUsage, memory.WorkingSetSize);
+        let mut created = Default::default();
+        let mut exited = Default::default();
+        let mut kernel = Default::default();
+        let mut user = Default::default();
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .unwrap();
+        let ticks = |time: windows::Win32::Foundation::FILETIME| {
+            (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+        };
+        println!("sample cycle={cycle} threads={threads} handles={handles} private_bytes={} working_set={} cpu_100ns={}", memory.PrivateUsage, memory.WorkingSetSize, ticks(kernel) + ticks(user));
     }
 }
 
@@ -68,7 +85,7 @@ fn main() {
             println!("round={round}/{rounds}");
             root.join(format!("round-{round}"))
         };
-        drcom_core::offline::smoke(&dir, cycles, sample);
+        drcom_core::offline::smoke(&dir, cycles, round, sample);
     }
     println!("evidence={}", root.display());
 }

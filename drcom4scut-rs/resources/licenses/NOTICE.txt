@@ -1,7 +1,7 @@
-校园网认证客户端（drcom4scutGUI）
+TideLink 校园网认证客户端（兼容内部标识 drcom4scutGUI）
 
 本安装包含：
-- drcom4scutGUI 及其原生安装器/卸载器（GPL-3.0-or-later）
+- TideLink 及其原生安装器/卸载器（GPL-3.0-or-later）
 - 静态链接的认证库 drcom4scut 0.3.2，来源提交 ef20ae5c71744eb9e096f5e586713490ba01f4ee（上游许可声明存在 GPL/LGPL 冲突，分发按 GPL-3.0-or-later 保守处理）
 - Lucide 图标（ISC，见 lucide-LICENSE）
 - windows / serde / sha2 / resvg / tiny-skia / flate2 等 Rust 依赖（MIT / Apache-2.0 / MPL 等；精确版本见 Cargo.lock）
@@ -13,7 +13,7 @@
 
 --- Optional font resources ---
 
-The drcom4scutGUI client, Setup and uninstaller use Windows system fonts
+The TideLink client, Setup and uninstaller use Windows system fonts
 (Microsoft YaHei UI / Segoe UI). The following license covers the optional
 Noto Sans SC resources for builds with the embedded-fonts feature.
 

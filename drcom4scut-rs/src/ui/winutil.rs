@@ -838,46 +838,67 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 确保图标文件存在于数据目录（从内嵌字节释放），返回文件路径。
-///
-/// .NET 版直接从嵌入资源加载；Win32 LoadImageW 需要文件或资源，故落盘一次。
-pub fn ensure_icon_file() -> Option<std::path::PathBuf> {
-    const ICON_BYTES: &[u8] = include_bytes!("../../resources/app.ico");
-    let dir = crate::paths::root()?;
-    let path = dir.join("app.ico");
-    let needs_write = match std::fs::metadata(&path) {
-        Ok(m) => m.len() != ICON_BYTES.len() as u64,
-        Err(_) => true,
-    };
-    if needs_write {
-        std::fs::write(&path, ICON_BYTES).ok()?;
-    }
-    Some(path)
+/// An exclusively owned icon, including a copied system fallback.
+pub struct AppIcon {
+    pub handle: HICON,
+    pub size: (i32, i32),
+    pub from_resource: bool,
 }
 
-/// 从图标文件加载指定尺寸的 HICON。
-pub fn load_icon(path: &std::path::Path, cx: i32, cy: i32) -> Option<HICON> {
-    use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_LOADFROMFILE};
-    let wide = wide(&path.to_string_lossy());
+impl Drop for AppIcon {
+    fn drop(&mut self) {
+        destroy_icon(self.handle);
+    }
+}
+
+pub fn app_icon(size: (i32, i32)) -> Option<AppIcon> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CopyIcon, LoadIconW, LoadImageW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    };
     unsafe {
-        let handle = LoadImageW(
-            None,
-            windows::core::PCWSTR(wide.as_ptr()),
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+        let loaded = LoadImageW(
+            Some(module.into()),
+            windows::core::PCWSTR(1usize as *const u16),
             IMAGE_ICON,
-            cx,
-            cy,
-            LR_LOADFROMFILE,
+            size.0,
+            size.1,
+            LR_DEFAULTCOLOR,
         );
-        match handle {
-            Ok(h) => {
-                if h.is_invalid() {
-                    None
-                } else {
-                    Some(HICON(h.0))
-                }
+        if let Ok(handle) = loaded {
+            if !handle.is_invalid() {
+                return Some(AppIcon {
+                    handle: HICON(handle.0),
+                    size,
+                    from_resource: true,
+                });
             }
-            Err(_) => None,
         }
+        let handle = CopyIcon(LoadIconW(None, IDI_APPLICATION).ok()?).ok()?;
+        Some(AppIcon {
+            handle,
+            size,
+            from_resource: false,
+        })
+    }
+}
+
+pub fn icon_size(dpi: u32, small: bool) -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON};
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
+    }
+    let (x, y) = if small {
+        (SM_CXSMICON, SM_CYSMICON)
+    } else {
+        (SM_CXICON, SM_CYICON)
+    };
+    unsafe {
+        (
+            GetSystemMetricsForDpi(x.0, dpi).max(1),
+            GetSystemMetricsForDpi(y.0, dpi).max(1),
+        )
     }
 }
 

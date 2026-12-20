@@ -35,9 +35,8 @@ public static class NativeCapture {
 }
 "@
 [NativeCapture]::SetProcessDPIAware() | Out-Null
-if ([string]::IsNullOrWhiteSpace($Exe)) {
-    $Exe = Join-Path (Split-Path -Parent $PSScriptRoot) "target\x86_64-pc-windows-gnu\release\examples\ui_preview.exe"
-}
+. (Join-Path $PSScriptRoot 'resolve-preview.ps1')
+$Exe = Resolve-PreviewExe $Exe
 $proc = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -WindowStyle Hidden
 try {
     $hwnd = [IntPtr]::Zero

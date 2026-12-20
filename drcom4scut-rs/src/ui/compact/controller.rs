@@ -11,12 +11,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW, IsWindow,
-    KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, GWLP_USERDATA, IDI_APPLICATION, IDYES,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
-    SM_CXSMICON, SM_CYSMICON, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_NCDESTROY, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetWindowLongPtrW, IsWindow,
+    KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetTimer, SetWindowLongPtrW, GWLP_USERDATA, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_NCDESTROY,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::controller::ReconnectBackoff;
@@ -49,7 +48,6 @@ const TIMER_PREVIEW_TRAY: usize = 3;
 const TIMER_PREFERENCES: usize = 4;
 
 type Cell = RefCell<Controller>;
-type IconHandle = windows::Win32::UI::WindowsAndMessaging::HICON;
 
 /// Non-secret immutable snapshot handed to the UI thread.
 #[derive(Clone, Debug)]
@@ -59,6 +57,7 @@ pub(super) struct ViewModel {
     pub status_title: String,
     pub status_detail: String,
     pub active: bool,
+    pub stopping: bool,
     pub connect_enabled: bool,
     /// auto_login, remember_password, start_with_windows, minimize_to_tray.
     pub toggles: [bool; 4],
@@ -88,13 +87,7 @@ pub(super) struct Draft {
 
 impl Draft {
     fn missing_field(&self) -> Option<&'static str> {
-        if self.username.trim().is_empty() {
-            Some("请填写学号")
-        } else if self.password.trim().is_empty() {
-            Some("请填写密码")
-        } else {
-            None
-        }
+        drcom_core::validate_credentials(self.username.trim(), &self.password).err()
     }
 }
 
@@ -103,6 +96,46 @@ enum StartGate {
     Ready,
     Blocked,
     Busy,
+}
+
+enum StartProbe {
+    Ready(Option<Adapter>),
+    WaitingNetwork,
+    Blocked(&'static str),
+    Cancelled,
+    Stale,
+}
+
+fn check_start_network(chosen: Option<&Adapter>, current: &[Adapter]) -> StartProbe {
+    if !adapters::connection_available(chosen, current) {
+        return StartProbe::WaitingNetwork;
+    }
+    StartProbe::Ready(
+        chosen
+            .and_then(|a| adapters::match_identity(&a.id, &a.mac, current))
+            .map(|index| current[index].clone()),
+    )
+}
+
+fn session_config(
+    credentials: Draft,
+    adapter: Option<Adapter>,
+    config_file: std::path::PathBuf,
+    data_root: std::path::PathBuf,
+) -> SessionConfig {
+    let adapter_id = adapter
+        .as_ref()
+        .map(|a| a.id.clone())
+        .filter(|id| !id.is_empty());
+    let mac = adapter.map(|a| a.mac).filter(|mac| !mac.is_empty());
+    SessionConfig {
+        username: credentials.username,
+        password: credentials.password,
+        mac,
+        adapter_id,
+        config_file,
+        data_root,
+    }
 }
 
 const TRAY_RECOVERY_FAILURES: u8 = 3;
@@ -116,13 +149,17 @@ pub(super) struct Controller {
     preview_open_settings: bool,
     silent_start: bool,
     initializing: bool,
+    init_job: Option<std::thread::JoinHandle<Initialization>>,
+    init_cancel: Arc<AtomicBool>,
     settings_ready: bool,
     exiting: bool,
     exit_started: bool,
+    exit_deadline: Option<Instant>,
     opening_ui: bool,
     ui: HWND,
     settings: Settings,
     pending_save: Option<PreferenceWrite>,
+    pending_hide: Option<HWND>,
     // The EDITs own the draft. The session survives window destruction and
     // owns the credentials used by every retry until the user cancels it.
     session: Option<Draft>,
@@ -132,6 +169,11 @@ pub(super) struct Controller {
     status_title: String,
     status_detail: String,
     starting: bool,
+    start_probe: Option<std::thread::JoinHandle<StartProbe>>,
+    probe_adapter: (String, String),
+    next_network_probe: Option<Instant>,
+    intent_revision: u64,
+    probe_revision: u64,
     connect_enabled: bool,
     manager: SessionManager,
     stopping: Option<Instant>,
@@ -140,7 +182,6 @@ pub(super) struct Controller {
     tray_busy: bool,
     recover_tray: bool,
     tray_failures: u8,
-    icon_small: IconHandle,
     backoff: ReconnectBackoff,
     health: Option<HealthMonitor>,
 }
@@ -156,13 +197,17 @@ impl Controller {
             preview_open_settings: false,
             silent_start: false,
             initializing: !preview,
+            init_job: None,
+            init_cancel: Arc::new(AtomicBool::new(false)),
             settings_ready: preview,
             exiting: false,
             exit_started: false,
+            exit_deadline: None,
             opening_ui: false,
             ui: HWND(std::ptr::null_mut()),
             settings: Settings::default(),
             pending_save: None,
+            pending_hide: None,
             session: None,
             adapters: Vec::new(),
             adapter_sel: 0,
@@ -170,6 +215,11 @@ impl Controller {
             status_title: "未连接".into(),
             status_detail: "未连接".into(),
             starting: false,
+            start_probe: None,
+            probe_adapter: Default::default(),
+            next_network_probe: None,
+            intent_revision: 0,
+            probe_revision: 0,
             connect_enabled: preview,
             manager: SessionManager::default(),
             stopping: None,
@@ -178,7 +228,6 @@ impl Controller {
             tray_busy: false,
             recover_tray: false,
             tray_failures: 0,
-            icon_small: windows::Win32::UI::WindowsAndMessaging::HICON(std::ptr::null_mut()),
             backoff: ReconnectBackoff::new(),
             health: None,
         };
@@ -350,7 +399,12 @@ impl Controller {
     }
 
     fn start_gate(&self, retry: bool) -> StartGate {
-        if self.exiting || self.starting || self.is_active() != retry || self.manager.active().is_some() {
+        if self.exiting
+            || self.starting
+            || self.stopping.is_some()
+            || self.is_active() != retry
+            || self.manager.active().is_some()
+        {
             StartGate::Busy
         } else if !self.connect_enabled || self.initializing || !self.settings_ready {
             StartGate::Blocked
@@ -379,6 +433,88 @@ impl Controller {
     fn begin_session(&mut self, draft: Draft) {
         self.session = Some(draft);
         self.backoff.reset();
+        self.next_network_probe = None;
+        self.intent_revision = self.intent_revision.wrapping_add(1);
+    }
+
+    fn waiting_for_network(&self, now: Instant) -> bool {
+        self.probe_adapter == (self.settings.adapter_id.clone(), self.settings.mac.clone())
+            && self
+                .next_network_probe
+                .is_some_and(|deadline| now < deadline)
+    }
+
+    fn network_probe_ready(&self, now: Instant) -> bool {
+        self.start_gate(true) == StartGate::Ready
+            && self.pending_save.is_none()
+            && !self.waiting_for_network(now)
+            && self.backoff.can_attempt(now)
+    }
+
+    fn network_probe_waiting(&mut self, now: Instant) {
+        self.probe_adapter = (self.settings.adapter_id.clone(), self.settings.mac.clone());
+        self.next_network_probe = Some(now + std::time::Duration::from_millis(TIMER_MS.into()));
+    }
+
+    fn start_probe_job(
+        &mut self,
+        now: Instant,
+        work: impl FnOnce() -> StartProbe + Send + 'static,
+    ) -> std::io::Result<bool> {
+        self.start_probe_with(now, || std::thread::Builder::new().spawn(work))
+    }
+
+    fn start_probe_with(
+        &mut self,
+        now: Instant,
+        spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<StartProbe>>,
+    ) -> std::io::Result<bool> {
+        if !self.network_probe_ready(now) {
+            return Ok(false);
+        }
+        let job = match spawn() {
+            Ok(job) => job,
+            Err(error) => {
+                self.session = None;
+                self.next_network_probe = None;
+                return Err(error);
+            }
+        };
+        self.starting = true;
+        self.next_network_probe = None;
+        self.probe_adapter = (self.settings.adapter_id.clone(), self.settings.mac.clone());
+        self.start_probe = Some(job);
+        self.probe_revision = self.intent_revision;
+        Ok(true)
+    }
+
+    fn take_start_probe(&mut self, now: Instant) -> Option<StartProbe> {
+        if !self
+            .start_probe
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+        {
+            return None;
+        }
+        self.starting = false;
+        let result = self
+            .start_probe
+            .take()?
+            .join()
+            .unwrap_or(StartProbe::Blocked("网络检查线程意外退出"));
+        if self.stopping.is_some() || self.exiting || !self.is_active() {
+            self.stopping = None;
+            return Some(StartProbe::Cancelled);
+        }
+        if self.probe_revision != self.intent_revision
+            || self.probe_adapter != (self.settings.adapter_id.clone(), self.settings.mac.clone())
+        {
+            return Some(StartProbe::Stale);
+        }
+        if matches!(result, StartProbe::WaitingNetwork) {
+            self.network_probe_waiting(now);
+        }
+        Some(result)
     }
 
     /// A manual disconnect cancels intent first. A live manager remains
@@ -387,18 +523,31 @@ impl Controller {
         self.session = None;
         self.backoff.reset();
         self.health = None;
+        self.next_network_probe = None;
+        self.intent_revision = self.intent_revision.wrapping_add(1);
         if let Some(core) = self.manager.active() {
             core.request_stop();
+            self.stopping.get_or_insert(Instant::now());
+        }
+        if self.start_probe.is_some() {
             self.stopping.get_or_insert(Instant::now());
         }
         self.stopping.is_some()
     }
 
     fn reap_session(&mut self, now: Instant) -> Option<(SessionOutcome, bool)> {
-        let outcome = self.manager.reap()?;
+        let mut outcome = self.manager.reap()?;
+        if self.stopping.is_some() && !self.is_active() {
+            outcome = SessionOutcome::Stopped;
+        }
         self.stopping = None;
         self.health = None;
-        if matches!(outcome, SessionOutcome::ConfigurationError(_)) { self.session = None; }
+        if matches!(
+            outcome,
+            SessionOutcome::ConfigurationError(_) | SessionOutcome::Rejected(_)
+        ) {
+            self.session = None;
+        }
         let desired = self.is_active() && !self.exiting;
         if desired { self.backoff.record_failure(now); }
         Some((outcome, desired))
@@ -420,7 +569,8 @@ impl Controller {
             status_title: self.status_title.clone(),
             status_detail: self.status_detail.clone(),
             active: self.is_active() || self.manager.active().is_some(),
-            connect_enabled: self.connect_enabled && self.stopping.is_none() && !self.exiting,
+            stopping: self.is_stopping(),
+            connect_enabled: self.connect_enabled && !self.is_stopping() && !self.exiting,
             toggles: [
                 self.settings.auto_login,
                 self.settings.remember_password,
@@ -445,6 +595,10 @@ impl Controller {
         }
     }
 
+    fn is_stopping(&self) -> bool {
+        self.stopping.is_some() || (!self.is_active() && self.manager.active().is_some())
+    }
+
     fn discard_stale_password(&self, draft: &mut Draft) {
         if draft.username.trim() != self.settings.username && !draft.password_edited {
             draft.password.clear();
@@ -455,7 +609,7 @@ impl Controller {
     /// settings. Only accept EDIT contents from the inactive form.
     fn capture(&self, draft: Option<&Draft>) -> Settings {
         let mut next = self.settings.for_persistence();
-        if let Some(draft) = draft.filter(|_| !self.is_active()) {
+        if let Some(draft) = draft.filter(|draft| !self.is_active() && draft.username.trim().len() <= drcom_core::MAX_USERNAME_BYTES) {
             let changed_account = next.username != draft.username.trim();
             next.username = draft.username.trim().to_string();
             if next.remember_password {
@@ -479,7 +633,7 @@ impl Controller {
                     if let Some(credentials) = self.session.as_ref() {
                         next.username.clone_from(&credentials.username);
                         next.password.clone_from(&credentials.password);
-                    } else if let Some(draft) = draft {
+                    } else if let Some(draft) = draft.filter(|draft| draft.username.trim().len() <= drcom_core::MAX_USERNAME_BYTES) {
                         // A preference write must not rebind an unchanged password
                         // to a different account before the next submit.
                         if draft.password_edited || draft.username.trim() == self.settings.username {
@@ -504,10 +658,6 @@ impl Drop for Controller {
     fn drop(&mut self) {
         if let Some(core) = self.manager.active() { core.request_stop(); }
         self.tray.take();
-        if !self.icon_small.0.is_null() {
-            winutil::destroy_icon(self.icon_small);
-            self.icon_small = windows::Win32::UI::WindowsAndMessaging::HICON(std::ptr::null_mut());
-        }
     }
 }
 
@@ -582,7 +732,7 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     match msg {
         WM_TIMER => {
             if wp.0 == TIMER_PREFERENCES {
-                finish_preferences(hwnd, false);
+                finish_preferences(hwnd);
             } else if wp.0 == TIMER_POLL {
                 on_timer(hwnd);
             } else if wp.0 == TIMER_PREVIEW {
@@ -600,18 +750,9 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         WM_APP_INITIALIZE => {
             if with_ctrl(hwnd, |c| c.initializing && !c.exiting) == Some(true) {
                 initialize_real(hwnd);
-            }
-            let auto = with_ctrl(hwnd, |c| {
-                c.initializing = false;
-                if c.exiting { None } else { c.auto_login_credentials() }
-            }).flatten();
-            if with_ctrl(hwnd, |c| c.exiting) == Some(true) {
-                begin_exit(hwnd);
             } else {
-                if let Some(draft) = auto { let _ = begin_connection(hwnd, draft, false); }
-                if with_ctrl(hwnd, |c| !c.silent_start) == Some(true) && show_ui(hwnd).is_none() {
-                    let _ = MessageBoxW(None, w!("无法创建主窗口。"), w!("校园网"), MB_OK | MB_ICONWARNING);
-                }
+                with_ctrl(hwnd, |c| c.initializing = false);
+                begin_exit(hwnd);
             }
             LRESULT(0)
         }
@@ -687,6 +828,7 @@ pub(super) unsafe fn notify_ui(ctrl: HWND) {
 
 unsafe fn show_ui(ctrl: HWND) -> Option<HWND> {
     let existing = with_ctrl(ctrl, |c| {
+        c.pending_hide = None;
         c.silent_start = false;
         if c.exiting || c.opening_ui || c.initializing { return None; }
         c.opening_ui = true;
@@ -730,6 +872,10 @@ pub(super) unsafe fn snapshot(ctrl: HWND) -> Option<ViewModel> {
     with_ctrl(ctrl, |c| c.view_model())
 }
 
+pub(crate) unsafe fn tray_stopping(ctrl: HWND) -> bool {
+    with_ctrl(ctrl, |c| c.is_stopping() || c.exiting).unwrap_or(true)
+}
+
 pub(super) unsafe fn initial_fields(ctrl: HWND) -> Option<InitialFields> {
     with_ctrl(ctrl, |c| c.initial_fields())
 }
@@ -742,11 +888,23 @@ struct PreferenceWrite {
     job: std::thread::JoinHandle<Result<(), String>>,
 }
 
-fn persist_preferences(before: &Settings, next: &Settings) -> Result<(), String> {
+fn persist_preferences(
+    before: &Settings,
+    next: &Settings,
+    deadline: Instant,
+) -> Result<(), String> {
     settings::save(next).map_err(|e| e.message().to_string())?;
     if next.start_with_windows != before.start_with_windows {
         let result = std::env::current_exe().map_err(|e| e.to_string())
-            .and_then(|exe| apply_startup(next.start_with_windows, &exe));
+            .and_then(|exe| {
+                let budget = deadline.saturating_duration_since(Instant::now());
+                platform::remove_legacy_run_value();
+                if next.start_with_windows {
+                    platform::install_with_budget(&exe.to_string_lossy(), budget)
+                } else {
+                    platform::remove_with_budget(budget)
+                }
+            });
         if let Err(e) = result {
             return match settings::save(before) {
                 Ok(()) => Err(e),
@@ -770,7 +928,11 @@ impl Controller {
 
     fn start_save(&mut self, before: Settings, writing: Settings) -> Result<(), String> {
         let (old, new) = (before.clone(), writing.clone());
-        let job = std::thread::Builder::new().spawn(move || persist_preferences(&old, &new))
+        let deadline = self
+            .exit_deadline
+            .unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(4));
+        let job = std::thread::Builder::new()
+            .spawn(move || persist_preferences(&old, &new, deadline))
             .map_err(|e| e.to_string())?;
         self.pending_save = Some(PreferenceWrite { before, writing, job });
         Ok(())
@@ -805,24 +967,49 @@ impl Controller {
 
 /// Before another writer (connect, hide, exit), drain outstanding work so
 /// an older preference snapshot can never overwrite newer credentials.
-pub(super) unsafe fn finish_preferences(ctrl: HWND, wait: bool) -> bool {
-    loop {
-        match with_ctrl(ctrl, |c| c.collect_save(wait)) {
-            Some(Ok(false)) if wait => continue,
-            Some(Ok(false)) => return false,
-            Some(Ok(true)) => {
-                let _ = KillTimer(Some(ctrl), TIMER_PREFERENCES);
-                return true;
+pub(super) unsafe fn finish_preferences(ctrl: HWND) -> bool {
+    match with_ctrl(ctrl, |c| c.collect_save(false)) {
+        Some(Ok(false)) => return false,
+        Some(Ok(true)) => {
+            let _ = KillTimer(Some(ctrl), TIMER_PREFERENCES);
+            let hide = with_ctrl(ctrl, |c| c.pending_hide.take()).flatten();
+            if let Some(ui) = hide {
+                if IsWindow(Some(ui)).as_bool() {
+                    let draft = window::read_draft(ui);
+                    let unchanged = with_ctrl(ctrl, |c| {
+                        !c.exiting && c.ui == ui && c.capture(draft.as_ref()) == c.settings
+                    }) == Some(true);
+                    if unchanged && update_tray(ctrl, true, false) {
+                        with_ctrl(ctrl, |c| {
+                            c.recover_tray = true;
+                            c.tray_failures = 0;
+                        });
+                        let _ = DestroyWindow(ui);
+                    }
+                }
             }
-            Some(Err(e)) => {
-                let _ = KillTimer(Some(ctrl), TIMER_PREFERENCES);
-                notify_ui(ctrl);
-                let owner = with_ctrl(ctrl, |c| c.ui).filter(|h| !h.is_invalid());
-                show_warning(owner, "无法保存设置", &format!("{e}\n未保存的偏好更改已撤回。"));
-                return false;
-            }
-            None => return false,
+            return true;
         }
+        Some(Err(e)) => {
+            let _ = KillTimer(Some(ctrl), TIMER_PREFERENCES);
+            let connecting = with_ctrl(ctrl, |c| {
+                c.pending_hide = None;
+                let connecting = c.manager.active().is_none() && c.is_active();
+                if connecting {
+                    c.cancel_intent();
+                }
+                connecting
+            })
+            .unwrap_or(false);
+            if connecting {
+                set_status(ctrl, LinkState::Error, "保存失败", &e);
+            }
+            notify_ui(ctrl);
+            let owner = with_ctrl(ctrl, |c| c.ui).filter(|h| !h.is_invalid());
+            show_warning(owner, "无法保存设置", &format!("{e}\n未保存的偏好更改已撤回。"));
+            false
+        }
+        None => false,
     }
 }
 
@@ -842,7 +1029,7 @@ pub(super) unsafe fn toggle_setting(
         Ok(start)
     }).ok_or_else(|| "窗口已关闭。".to_owned())??;
     if start && SetTimer(Some(ctrl), TIMER_PREFERENCES, 32, None) == 0 {
-        finish_preferences(ctrl, true);
+        SetTimer(Some(ctrl), TIMER_PREFERENCES, 100, None);
     }
     Ok(())
 }
@@ -860,6 +1047,8 @@ pub(super) unsafe fn set_adapter(ctrl: HWND, sel: i32) {
             .unwrap_or_default();
         c.settings.adapter_id = id;
         c.settings.mac = mac;
+        c.next_network_probe = None;
+        c.intent_revision = c.intent_revision.wrapping_add(1);
         true
     })
     .unwrap_or(false);
@@ -899,13 +1088,28 @@ pub(super) unsafe fn request_close_to_tray(ctrl: HWND, ui: HWND, draft: Option<D
     }
     let next = with_ctrl(ctrl, |c| c.settings_ready.then(|| c.capture(draft.as_ref()))).flatten();
     if let Some(next) = next {
-        if !preview {
-            if let Err(e) = settings::save(&next) {
-                show_warning(Some(ui), "无法保存设置", &format!("{}\n窗口将保持打开，避免丢失当前设置。", e.message()));
+        let result = with_ctrl(ctrl, |c| {
+            if !preview && c.pending_save.is_none() {
+                c.start_save(c.settings.clone(), next.clone())?;
+            }
+            c.settings = next;
+            if c.pending_save.is_some() {
+                c.pending_hide = Some(ui);
+            }
+            Ok::<bool, String>(c.pending_save.is_none())
+        });
+        match result {
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => {
+                SetTimer(Some(ctrl), TIMER_PREFERENCES, 32, None);
                 return false;
             }
+            Some(Err(error)) => {
+                show_warning(Some(ui), "无法保存设置", &error);
+                return false;
+            }
+            None => return false,
         }
-        with_ctrl(ctrl, |c| c.settings = next);
     }
     with_ctrl(ctrl, |c| {
         c.recover_tray = true;
@@ -1063,8 +1267,18 @@ unsafe fn on_preview_timer(hwnd: HWND) {
 // Real background initialization and connection orchestration
 // ---------------------------------------------------------------------------
 
-unsafe fn initialize_real(hwnd: HWND) {
-    update_tray(hwnd, true, false);
+#[derive(Default)]
+struct Initialization {
+    settings: Option<Settings>,
+    adapters: Vec<Adapter>,
+    issue: Option<(&'static str, String, bool)>,
+}
+
+fn load_initialization(cancel: &AtomicBool) -> Initialization {
+    let mut result = Initialization::default();
+    if cancel.load(Ordering::Acquire) {
+        return result;
+    }
     if paths::is_installed() {
         match paths::ensure_dirs() {
             Ok(()) => {
@@ -1075,80 +1289,38 @@ unsafe fn initialize_real(hwnd: HWND) {
                     (paths::legacy_local_app_data_root(), paths::root())
                 {
                     if let Err(e) = crate::install::migrate::migrate_user_data(&legacy, &dest) {
-                        let detail = e.message().to_string();
-                        set_status(hwnd, LinkState::Error, "设置迁移失败", &detail);
-                        let text = winutil::wide(&detail);
-                        let _ = startup_message(
-                            hwnd,
-                            PCWSTR(text.as_ptr()),
-                            w!("设置迁移失败"),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                        return;
+                        result.issue = Some(("设置迁移失败", e.message().to_string(), false));
+                        return result;
                     }
                 }
             }
             Err(e) => {
-                with_ctrl(hwnd, |c| {
-                    c.connect_enabled = false;
-                    c.link_state = LinkState::Error;
-                    c.status_title = "需要初始化".into();
-                    c.status_detail = "当前用户数据目录无法创建。请重新运行安装包以初始化此账户，不要回落到 LocalAppData。".into();
-                });
-                let text = winutil::wide(&format!(
-                    "安装版不能把数据写到 LocalAppData。请重新运行安装包完成本用户初始化。\n{e}"
-                ));
-                let _ = startup_message(
-                    hwnd,
-                    PCWSTR(text.as_ptr()),
-                    w!("用户数据未初始化"),
-                    MB_OK | MB_ICONWARNING,
-                );
-                refresh_tray(hwnd);
-                notify_ui(hwnd);
-                return;
+                result.issue = Some(("需要初始化", format!("安装版不能把数据写到 LocalAppData。请重新运行安装包完成本用户初始化。\n{e}"), false));
+                return result;
             }
         }
     }
 
+    if cancel.load(Ordering::Acquire) {
+        return result;
+    }
     match settings::migrate_legacy() {
         Ok(s) => {
-            with_ctrl(hwnd, |c| {
-                c.settings = s.for_persistence();
-                c.settings_ready = true;
-            });
+            result.settings = Some(s.for_persistence());
         }
         Err(e) => {
-            let detail = e.message().to_string();
-            with_ctrl(hwnd, |c| {
-                c.link_state = LinkState::Error;
-                c.status_title = "设置迁移失败".into();
-                c.status_detail = detail.clone();
-            });
-            let text = winutil::wide(&detail);
-            let _ = startup_message(
-                hwnd,
-                PCWSTR(text.as_ptr()),
-                w!("设置迁移失败"),
-                MB_OK | MB_ICONWARNING,
-            );
-            return;
+            result.issue = Some(("设置迁移失败", e.message().to_string(), false));
+            return result;
         }
     }
 
-    let list = adapters::enumerate();
-    with_ctrl(hwnd, |c| {
-        if c.settings.adapter_id.is_empty() && c.settings.mac.is_empty() {
-            if let Some(i) = adapters::select("", "", &list) {
-                c.settings.adapter_id.clone_from(&list[i].id);
-                c.settings.mac.clone_from(&list[i].mac);
-            }
-        }
-        c.refresh_adapters(list);
-    });
+    if cancel.load(Ordering::Acquire) {
+        return result;
+    }
+    result.adapters = adapters::enumerate();
     if let Err(e) = paths::ensure_default_config() {
-        set_status(hwnd, LinkState::Error, "配置初始化失败", &e.to_string());
-        return;
+        result.issue = Some(("配置初始化失败", e.to_string(), false));
+        return result;
     }
 
     if platform::npcap_status() != platform::NpcapStatus::Available {
@@ -1156,35 +1328,120 @@ unsafe fn initialize_real(hwnd: HWND) {
             Err(error) => error.to_string(),
             Ok(()) => "已找到 Packet.dll，但未检测到可用的 Npcap 或 WinPcap 驱动服务。".into(),
         };
-        with_ctrl(hwnd, |c| c.connect_enabled = false);
-        set_status(hwnd, LinkState::Error, "缺少可用驱动", &detail);
-        let ask = winutil::wide(&format!("{detail}\n\n是否打开 Npcap 官方下载页？"));
-        if startup_message(hwnd, PCWSTR(ask.as_ptr()), w!("需要安装 Npcap"), MB_YESNO | MB_ICONINFORMATION) == IDYES {
-            let _ = ShellExecuteW(None, w!("open"), w!("https://npcap.com/#download"), None, None, SW_SHOW);
-        }
-        return;
+        result.issue = Some(("缺少可用驱动", detail, true));
+        return result;
     }
-    if with_ctrl(hwnd, |c| c.exiting) == Some(true) { return; }
+    if cancel.load(Ordering::Acquire) {
+        return result;
+    }
 
     platform::remove_legacy_run_value();
-    let start_with_windows = with_ctrl(hwnd, |c| c.settings.start_with_windows).unwrap_or(false);
+    let start_with_windows = result
+        .settings
+        .as_ref()
+        .is_some_and(|s| s.start_with_windows);
     if start_with_windows {
         if let Ok(exe) = std::env::current_exe() {
             let _ = apply_startup(true, &exe);
         }
     }
-
-    with_ctrl(hwnd, |c| c.connect_enabled = true);
-    refresh_tray(hwnd);
-    notify_ui(hwnd);
+    result
 }
 
-unsafe fn startup_message(
-    hwnd: HWND,
-    text: PCWSTR,
-    caption: PCWSTR,
-    style: MESSAGEBOX_STYLE,
-) -> MESSAGEBOX_RESULT {
+unsafe fn initialize_real(hwnd: HWND) {
+    update_tray(hwnd, true, false);
+    let Some(cancel) = with_ctrl(hwnd, |c| c.init_cancel.clone()) else {
+        return;
+    };
+    match std::thread::Builder::new().spawn(move || load_initialization(&cancel)) {
+        Ok(job) => {
+            with_ctrl(hwnd, |c| c.init_job = Some(job));
+            SetTimer(Some(hwnd), TIMER_POLL, STOP_POLL_MS, None);
+        }
+        Err(e) => complete_initialization(
+            hwnd,
+            Initialization {
+                issue: Some(("初始化失败", e.to_string(), false)),
+                ..Default::default()
+            },
+        ),
+    }
+}
+
+unsafe fn complete_initialization(hwnd: HWND, result: Initialization) {
+    let Initialization {
+        settings,
+        adapters,
+        issue,
+    } = result;
+    let auto = with_ctrl(hwnd, |c| {
+        c.initializing = false;
+        if c.exiting {
+            return None;
+        }
+        if let Some(settings) = settings {
+            c.settings = settings;
+            c.settings_ready = true;
+        }
+        c.refresh_adapters(adapters);
+        c.connect_enabled = issue.is_none() && c.settings_ready;
+        if c.connect_enabled {
+            c.auto_login_credentials()
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if with_ctrl(hwnd, |c| c.exiting) == Some(true) {
+        begin_exit(hwnd);
+        return;
+    }
+    SetTimer(Some(hwnd), TIMER_POLL, TIMER_MS, None);
+    if let Some((title, detail, driver)) = issue {
+        set_status(hwnd, LinkState::Error, title, &detail);
+        if driver {
+            let ask = winutil::wide(&format!("{detail}\n\n是否打开 Npcap 官方下载页？"));
+            if startup_message(hwnd, PCWSTR(ask.as_ptr()), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("https://npcap.com/#download"),
+                    None,
+                    None,
+                    SW_SHOW,
+                );
+            }
+        } else {
+            let _ = startup_message(
+                hwnd,
+                PCWSTR(winutil::wide(&detail).as_ptr()),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+    if let Some(draft) = auto {
+        let _ = begin_connection(hwnd, draft, false);
+    } else if let Some(detail) = with_ctrl(hwnd, |c| {
+        (c.connect_enabled && c.settings.auto_login)
+            .then(|| c.saved_credentials().missing_field())
+            .flatten()
+    })
+    .flatten()
+    {
+        set_status(hwnd, LinkState::Error, "配置错误", detail);
+    }
+    if with_ctrl(hwnd, |c| !c.silent_start) == Some(true) && show_ui(hwnd).is_none() {
+        let _ = MessageBoxW(
+            None,
+            w!("无法创建主窗口。"),
+            PCWSTR(winutil::wide(crate::install::APP_DISPLAY_NAME).as_ptr()),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+    refresh_tray(hwnd);
+}
+
+unsafe fn startup_message(hwnd: HWND, text: PCWSTR, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let silent = with_ctrl(hwnd, |c| c.silent_start).unwrap_or(true);
     if silent {
         return MESSAGEBOX_RESULT(0);
@@ -1197,12 +1454,17 @@ unsafe fn startup_message(
         }
     })
     .flatten();
-    MessageBoxW(owner, text, caption, style)
+    MessageBoxW(
+        owner,
+        text,
+        PCWSTR(winutil::wide(crate::install::APP_DISPLAY_NAME).as_ptr()),
+        style,
+    )
 }
 
 unsafe fn show_warning(owner: Option<HWND>, title: &str, text: &str) {
-    let title_w = winutil::wide(title);
-    let text_w = winutil::wide(text);
+    let title_w = winutil::wide(crate::install::APP_DISPLAY_NAME);
+    let text_w = winutil::wide(&format!("{title}\n{text}"));
     let _ = MessageBoxW(
         owner,
         PCWSTR(text_w.as_ptr()),
@@ -1222,7 +1484,6 @@ fn apply_startup(enable: bool, exe: &std::path::Path) -> Result<(), String> {
 }
 
 unsafe fn user_connect(hwnd: HWND, draft: Option<Draft>) -> Option<String> {
-    if !finish_preferences(hwnd, true) { return None; }
     let draft = draft.or_else(|| with_ctrl(hwnd, |c| c.saved_credentials()))?;
     begin_connection(hwnd, draft, true)
 }
@@ -1242,26 +1503,44 @@ unsafe fn begin_connection(hwnd: HWND, mut draft: Draft, persist: bool) -> Optio
     }
     if persist {
         let next = with_ctrl(hwnd, |c| c.capture(Some(&draft)))?;
-        if !preview {
-            if let Err(e) = settings::save(&next) {
-                set_status(hwnd, LinkState::Error, "保存失败", e.message());
-                return None;
+        let result = with_ctrl(hwnd, |c| {
+            if !preview && c.pending_save.is_none() {
+                c.start_save(c.settings.clone(), next.clone())?;
             }
+            c.settings = next;
+            Ok::<(), String>(())
+        })?;
+        if let Err(error) = result {
+            set_status(hwnd, LinkState::Error, "保存失败", &error);
+            return None;
         }
-        with_ctrl(hwnd, |c| c.settings = next);
     }
     with_ctrl(hwnd, |c| c.begin_session(draft));
+    if with_ctrl(hwnd, |c| c.pending_save.is_some()) == Some(true) {
+        set_status(
+            hwnd,
+            LinkState::Connecting,
+            "正在保存设置",
+            "保存成功后开始认证",
+        );
+        SetTimer(Some(hwnd), TIMER_PREFERENCES, 32, None);
+        return None;
+    }
     attempt_start(hwnd);
     None
 }
 
 unsafe fn attempt_start(hwnd: HWND) {
-    let Some((gate, preview, credentials)) = with_ctrl(hwnd, |c| {
-        (c.start_gate(true), c.preview, c.session.clone())
+    let Some((ready, preview, credentials)) = with_ctrl(hwnd, |c| {
+        (
+            c.network_probe_ready(Instant::now()),
+            c.preview,
+            c.session.clone(),
+        )
     }) else {
         return;
     };
-    if gate != StartGate::Ready {
+    if !ready {
         return;
     }
     let Some(credentials) = credentials else { return };
@@ -1276,37 +1555,88 @@ unsafe fn attempt_start(hwnd: HWND) {
         set_status(hwnd, LinkState::Connecting, "正在连接", "正在认证校园网");
         return;
     }
-    with_ctrl(hwnd, |c| c.starting = true);
-
     let chosen = with_ctrl(hwnd, |c| c.selected_adapter().cloned()).flatten();
-    let current = adapters::enumerate();
-    if !adapters::connection_available(chosen.as_ref(), &current) {
-        with_ctrl(hwnd, |c| c.starting = false);
-        set_status(hwnd, LinkState::Waiting, "等待网络", "网络可用后将自动连接");
-        return;
+    #[cfg(test)]
+    let test_enumerator = TEST_START_ENUMERATOR.with(|hook| hook.borrow().clone());
+    let job = with_ctrl(hwnd, |c| {
+        c.start_probe_job(Instant::now(), move || {
+            #[cfg(test)]
+            let current = test_enumerator.map_or_else(adapters::enumerate, |enumerate| enumerate());
+            #[cfg(not(test))]
+            let current = adapters::enumerate();
+            let outcome = check_start_network(chosen.as_ref(), &current);
+            if matches!(outcome, StartProbe::Ready(_)) && legacy_core::same_name_running() {
+                return StartProbe::Blocked("检测到另一认证核心正在运行，请先自行关闭");
+            }
+            outcome
+        })
+    });
+    match job {
+        Some(Ok(true)) => {
+            if with_ctrl(hwnd, |c| c.status_title != "等待网络") == Some(true) { set_status(
+                hwnd,
+                LinkState::Connecting,
+                "正在连接",
+                "正在检查网络和认证组件",
+            ); }
+            SetTimer(Some(hwnd), TIMER_POLL, STOP_POLL_MS, None);
+        }
+        Some(Err(error)) => {
+            set_status(hwnd, LinkState::Error, "启动失败", &error.to_string());
+        }
+        _ => {}
     }
-    if legacy_core::same_name_running() {
-        with_ctrl(hwnd, |c| { c.session = None; c.starting = false; });
-        set_status(
-            hwnd,
-            LinkState::Error,
-            "启动失败",
-            "检测到另一个校园网核心正在运行。为避免中断现有连接，本应用不会接管或关闭它。",
-        );
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_START_ENUMERATOR: RefCell<Option<std::sync::Arc<dyn Fn() -> Vec<Adapter> + Send + Sync>>> = RefCell::new(None);
+}
+
+unsafe fn finish_start_probe(hwnd: HWND) {
+    let Some(result) = with_ctrl(hwnd, |c| c.take_start_probe(Instant::now())).flatten() else {
         return;
-    }
+    };
+    let interval = if with_ctrl(hwnd, |c| c.exiting && c.pending_save.is_some()) == Some(true) {
+        STOP_POLL_MS
+    } else {
+        TIMER_MS
+    };
+    SetTimer(Some(hwnd), TIMER_POLL, interval, None);
+    let adapter = match result {
+        StartProbe::Ready(adapter) => adapter,
+        StartProbe::WaitingNetwork => {
+            set_status(hwnd, LinkState::Waiting, "等待网络", "网络可用后将自动连接");
+            return;
+        }
+        StartProbe::Blocked(detail) => {
+            with_ctrl(hwnd, |c| c.session = None);
+            set_status(hwnd, LinkState::Error, "启动失败", detail);
+            return;
+        }
+        StartProbe::Stale => return,
+        StartProbe::Cancelled => {
+            if with_ctrl(hwnd, |c| !c.exiting) == Some(true) {
+                set_status(hwnd, LinkState::Offline, "未连接", "已手动断开");
+            }
+            return;
+        }
+    };
+    let Some(credentials) = with_ctrl(hwnd, |c| c.session.clone()).flatten() else {
+        return;
+    };
     let Some(config_path) = paths::config_file() else {
         with_ctrl(hwnd, |c| { c.session = None; c.starting = false; });
         set_status(hwnd, LinkState::Error, "启动失败", "无法确定配置路径");
         return;
     };
-    let mac = chosen.as_ref()
-        .and_then(|a| adapters::match_identity(&a.id, &a.mac, &current))
-        .map(|i| current[i].mac.clone()).filter(|mac| !mac.is_empty());
     let now = Instant::now();
-    let Some(data_root) = paths::root() else { return; };
-    let config = SessionConfig { username: credentials.username, password: credentials.password,
-        mac, config_file: config_path, data_root };
+    let Some(data_root) = paths::root() else {
+        with_ctrl(hwnd, |c| c.session = None);
+        set_status(hwnd, LinkState::Error, "启动失败", "无法确定数据目录");
+        return;
+    };
+    let config = session_config(credentials, adapter, config_path, data_root);
     let addr = hwnd.0 as usize;
     let result = with_ctrl(hwnd, |c| {
         c.backoff.record_launch(now);
@@ -1364,6 +1694,10 @@ unsafe fn begin_exit(hwnd: HWND) {
     let Some((preview, ui, initializing)) = with_ctrl(hwnd, |c| {
         if c.exit_started { return None; }
         c.exiting = true;
+        c.init_cancel.store(true, Ordering::Release);
+        c.exit_deadline
+            .get_or_insert_with(|| Instant::now() + std::time::Duration::from_secs(5));
+        c.pending_hide = None;
         c.exit_started = !c.initializing;
         Some((c.preview, c.ui, c.initializing))
     }).flatten() else { return; };
@@ -1378,9 +1712,15 @@ unsafe fn begin_exit(hwnd: HWND) {
         }
         Ok::<(), String>(())
     });
-    if let Some(Err(e)) = save_result { show_warning(Some(ui), "无法保存设置", &e); }
-    if with_ctrl(hwnd, |c| c.manager.active().is_none() && c.pending_save.is_none()) == Some(true) { let _ = DestroyWindow(hwnd); }
-    else {
+    if let Some(Err(e)) = save_result {
+        show_warning(Some(ui), "无法保存设置", &e);
+    }
+    if with_ctrl(hwnd, |c| {
+        c.manager.active().is_none() && c.pending_save.is_none() && c.start_probe.is_none()
+    }) == Some(true)
+    {
+        let _ = DestroyWindow(hwnd);
+    } else {
         SetTimer(Some(hwnd), TIMER_POLL, STOP_POLL_MS, None);
         set_status(hwnd, LinkState::Waiting, "正在退出", "正在下线并回收认证资源");
     }
@@ -1391,6 +1731,22 @@ unsafe fn begin_exit(hwnd: HWND) {
 // ---------------------------------------------------------------------------
 
 unsafe fn on_timer(hwnd: HWND) {
+    let init = with_ctrl(hwnd, |c| {
+        if c.init_job.as_ref().is_some_and(|job| job.is_finished()) {
+            c.init_job.take()
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(job) = init {
+        let result = job.join().unwrap_or_else(|_| Initialization {
+            issue: Some(("初始化失败", "初始化线程意外退出".into(), false)),
+            ..Default::default()
+        });
+        complete_initialization(hwnd, result);
+    }
+    finish_start_probe(hwnd);
     let Some((preview, starting, exiting)) =
         with_ctrl(hwnd, |c| (c.preview, c.starting, c.exiting))
     else {
@@ -1398,9 +1754,14 @@ unsafe fn on_timer(hwnd: HWND) {
     };
     if preview || starting || with_ctrl(hwnd, |c| c.initializing).unwrap_or(true) { return; }
     if exiting {
-        finish_preferences(hwnd, false);
-        with_ctrl(hwnd, |c| { let _ = c.reap_session(Instant::now()); });
-        if with_ctrl(hwnd, |c| c.manager.active().is_none() && c.pending_save.is_none()) == Some(true) {
+        finish_preferences(hwnd);
+        with_ctrl(hwnd, |c| {
+            let _ = c.reap_session(Instant::now());
+        });
+        if with_ctrl(hwnd, |c| {
+            c.manager.active().is_none() && c.pending_save.is_none() && c.start_probe.is_none()
+        }) == Some(true)
+        {
             let _ = DestroyWindow(hwnd);
             return;
         }
@@ -1413,6 +1774,8 @@ unsafe fn on_timer(hwnd: HWND) {
         SetTimer(Some(hwnd), TIMER_POLL, TIMER_MS, None);
         if let SessionOutcome::ConfigurationError(detail) = outcome {
             set_status(hwnd, LinkState::Error, "配置错误", detail);
+        } else if let SessionOutcome::Rejected(reason) = outcome {
+            set_status(hwnd, LinkState::Error, "认证失败", reason.message());
         } else if desired {
             set_status(hwnd, LinkState::Waiting, "等待重连", "认证会话已回收，将自动重试");
         } else {
@@ -1424,9 +1787,26 @@ unsafe fn on_timer(hwnd: HWND) {
         if stopping.elapsed().as_secs() >= 3 { set_status(hwnd, LinkState::Waiting, "正在等待资源释放", "驱动或网络操作仍在结束，请稍候"); }
         return;
     }
-    if exiting { return; }
+    if exiting {
+        return;
+    }
+    if with_ctrl(hwnd, |c| {
+        c.pending_save.is_some() && c.manager.active().is_none()
+    }) == Some(true)
+    {
+        return;
+    }
     let snapshot = with_ctrl(hwnd, |c| c.manager.active().map(|core| core.snapshot())).flatten();
     if let Some(snapshot) = snapshot {
+        if let Some(SessionOutcome::Rejected(reason)) = snapshot.outcome {
+            with_ctrl(hwnd, |c| {
+                c.session = None;
+                c.backoff.reset();
+                c.health = None;
+            });
+            set_status(hwnd, LinkState::Error, "认证失败", reason.message());
+            return;
+        }
         let decision = with_ctrl(hwnd, |c| {
             let decision = c.health.get_or_insert_with(|| HealthMonitor::new(now)).observe_snapshot(now, Some(&snapshot));
             if decision.stable { c.backoff.reset(); }
@@ -1450,9 +1830,12 @@ unsafe fn on_timer(hwnd: HWND) {
         return;
     }
     let now = Instant::now();
+    if with_ctrl(hwnd, |c| c.waiting_for_network(now)) == Some(true) {
+        return;
+    }
     let Some((can, cooling, secs)) = with_ctrl(hwnd, |c| {
         (
-            c.backoff.can_attempt(now),
+            c.network_probe_ready(now),
             c.backoff.in_cooldown(now),
             c.backoff.seconds_until_next_attempt(now),
         )
@@ -1498,35 +1881,31 @@ unsafe fn refresh_tray(hwnd: HWND) {
 // Shell calls can dispatch messages. Move the registration out of the borrow
 // and let only the outer update add/delete an icon.
 unsafe fn update_tray(hwnd: HWND, allow_create: bool, reset: bool) -> bool {
-    let Some((mut tray, tip, icon)) = with_ctrl(hwnd, |c| {
+    let Some((mut tray, tip)) = with_ctrl(hwnd, |c| {
         if c.preview || c.exiting || c.tray_busy || (!allow_create && c.tray.is_none()) {
             return None;
         }
         c.tray_busy = true;
-        Some((c.tray.take(), format!("校园网 · {}", c.status_title), c.icon_small))
-    }).flatten() else { return false };
-    if reset || tray.as_ref().is_some_and(|t| !t.set_tooltip(&tip)) {
+        Some((
+            c.tray.take(),
+            format!("{} · {}", crate::install::APP_DISPLAY_NAME, c.status_title),
+        ))
+    })
+    .flatten() else {
+        return false;
+    };
+    let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or(hwnd);
+    let size = winutil::icon_size(winutil::window_dpi(taskbar), true);
+    if reset
+        || tray
+            .as_mut()
+            .is_some_and(|t| !t.set_tooltip(&tip) || !t.refresh_icon(size))
+    {
         tray = None;
     }
     if allow_create && tray.is_none() {
-        let icon = if icon.is_invalid() {
-            let owned = winutil::ensure_icon_file().and_then(|path| {
-                let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-                let cy = GetSystemMetrics(SM_CYSMICON).max(16);
-                winutil::load_icon(&path, cx, cy)
-            });
-            if let Some(owned) = owned {
-                if with_ctrl(hwnd, |c| c.icon_small = owned).is_none() {
-                    winutil::destroy_icon(owned);
-                    return false;
-                }
-                owned
-            } else {
-                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
-            }
-        } else { icon };
         if with_ctrl(hwnd, |c| !c.exiting) == Some(true) {
-            tray = Tray::create(hwnd, icon, &tip);
+            tray = winutil::app_icon(size).and_then(|icon| Tray::create(hwnd, icon, &tip));
         }
     }
     with_ctrl(hwnd, |c| {
@@ -1688,6 +2067,225 @@ mod tests {
     }
 
     #[test]
+    fn round2_no_network_probe_respects_poll_interval() {
+        let mut c = Controller::new(true);
+        c.preview = false;
+        c.begin_session(draft("synthetic", "synthetic"));
+        let now = Instant::now();
+        assert!(c.network_probe_ready(now));
+        c.network_probe_waiting(now);
+        for ms in [0, 50, 100, 150, 200, 250, 300, 1999] {
+            assert!(
+                !c.network_probe_ready(now + std::time::Duration::from_millis(ms)),
+                "probe repeated at {ms} ms"
+            );
+        }
+        assert!(c.network_probe_ready(now + std::time::Duration::from_millis(2000)));
+    }
+
+    #[test]
+    fn round3_actual_timer_and_session_wake_share_network_deadline() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        TEST_START_ENUMERATOR.with(|hook| {
+            *hook.borrow_mut() = Some(std::sync::Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }))
+        });
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut controller = Controller::new(true);
+            controller.preview = false;
+            controller.tray_busy = true;
+            controller.begin_session(draft("offline-only", "synthetic"));
+            let cell = RefCell::new(controller);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&cell as *const Cell) as isize);
+            attempt_start(hwnd);
+            let wait = Instant::now();
+            while !cell
+                .borrow()
+                .start_probe
+                .as_ref()
+                .is_some_and(|job| job.is_finished())
+            {
+                assert!(wait.elapsed() < Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            for _ in 0..6 {
+                on_timer(hwnd);
+                controller_proc(hwnd, WM_APP_SESSION, WPARAM(0), LPARAM(0));
+                assert_eq!(cell.borrow().status_title, "等待网络");
+                assert!(!cell.borrow().starting);
+                assert!(cell.borrow().manager.active().is_none());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cell.borrow_mut().cancel_intent();
+            on_timer(hwnd);
+            controller_proc(hwnd, WM_APP_SESSION, WPARAM(0), LPARAM(0));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(cell.borrow().start_probe.is_none());
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+        TEST_START_ENUMERATOR.with(|hook| hook.borrow_mut().take());
+    }
+
+    #[test]
+    fn round2_controller_probe_threads_wait_and_cancel() {
+        use std::time::Duration;
+        let mut c = Controller::new(true);
+        c.preview = false;
+        c.begin_session(draft("synthetic", "synthetic"));
+        let start = Instant::now();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut completions = 0;
+        for ms in (0..=60_000).step_by(50) {
+            let now = start + Duration::from_millis(ms);
+            let count = starts.clone();
+            let launched = c
+                .start_probe_job(now, move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    check_start_network(None, &[])
+                })
+                .unwrap();
+            if launched {
+                assert!(!c
+                    .start_probe_job(now, || panic!("duplicate probe"))
+                    .unwrap());
+                let limit = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if let Some(result) = c.take_start_probe(now) {
+                        assert!(matches!(result, StartProbe::WaitingNetwork));
+                        completions += 1;
+                        break;
+                    }
+                    assert!(Instant::now() < limit);
+                    std::thread::yield_now();
+                }
+            }
+            assert!(!c.network_probe_ready(now));
+            assert!(c.manager.active().is_none());
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 31);
+        assert_eq!(completions, 31);
+        assert_eq!(c.backoff.state(), (0, 0));
+        assert!(!c.backoff.in_cooldown(start + Duration::from_secs(60)));
+        let resumed = start + Duration::from_secs(3600);
+        let (release, wait) = std::sync::mpsc::channel();
+        assert!(c
+            .start_probe_job(resumed, move || {
+                wait.recv().unwrap();
+                StartProbe::Ready(None)
+            })
+            .unwrap());
+        assert!(!c
+            .start_probe_job(resumed, || panic!("catch-up probe"))
+            .unwrap());
+        assert!(c.cancel_intent());
+        release.send(()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(result) = c.take_start_probe(resumed) {
+                assert!(matches!(result, StartProbe::Cancelled));
+                break;
+            }
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        assert!(c.manager.active().is_none());
+        assert!(c.start_gate(false) == StartGate::Ready);
+        c.begin_session(draft("new-account", "synthetic"));
+        assert!(c.network_probe_ready(resumed));
+    }
+
+    #[test]
+    fn round2_network_deadline_preserves_backoff_and_discards_stale_work() {
+        use std::time::Duration;
+        let mut c = Controller::new(true);
+        c.preview = false;
+        c.begin_session(draft("synthetic", "synthetic"));
+        let now = Instant::now();
+        c.backoff.record_launch(now);
+        assert_eq!(c.backoff.record_failure(now), Duration::from_secs(2));
+        assert_eq!(c.backoff.record_failure(now), Duration::from_secs(5));
+        c.network_probe_waiting(now);
+        assert!(!c.network_probe_ready(now + Duration::from_secs(2)));
+        assert_eq!(c.backoff.state(), (2, 1));
+        let due = now + Duration::from_secs(5);
+        let (release, wait) = std::sync::mpsc::channel();
+        assert!(c
+            .start_probe_job(due, move || {
+                wait.recv().unwrap();
+                StartProbe::Ready(None)
+            })
+            .unwrap());
+        c.settings.adapter_id = "synthetic-other".into();
+        c.intent_revision = c.intent_revision.wrapping_add(1);
+        release.send(()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(result) = c.take_start_probe(due) {
+                assert!(matches!(result, StartProbe::Stale));
+                break;
+            }
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        assert!(c.manager.active().is_none());
+        assert!(c.network_probe_ready(due));
+        c.exiting = true;
+        assert!(!c.network_probe_ready(due));
+        c.exiting = false;
+        c.begin_session(draft("synthetic", "synthetic"));
+        assert!(c
+            .start_probe_with(due, || Err(std::io::Error::other(
+                "injected thread creation failure"
+            )))
+            .is_err());
+        assert!(!c.starting && c.start_probe.is_none() && !c.is_active());
+        assert!(c.start_gate(false) == StartGate::Ready);
+    }
+
+    #[test]
+    fn round2_probe_keeps_selected_guid_with_duplicate_mac() {
+        let mut c = Controller::new(true);
+        let a = c.adapters[0].clone();
+        let mut b = c.adapters[1].clone();
+        b.mac = a.mac.clone();
+        b.is_up = true;
+        c.settings.adapter_id = b.id.clone();
+        c.settings.mac = b.mac.clone();
+        c.refresh_adapters(vec![a.clone(), b.clone()]);
+        for current in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            match check_start_network(c.selected_adapter(), &current) {
+                StartProbe::Ready(Some(selected)) => assert_eq!(selected.id, b.id),
+                _ => panic!("selected adapter not found"),
+            }
+        }
+        assert!(matches!(
+            check_start_network(c.selected_adapter(), &[a]),
+            StartProbe::WaitingNetwork
+        ));
+    }
+
+    #[test]
     fn tray_recovery_requires_user_close_and_consecutive_failures() {
         let mut c = Controller::new(true);
         for _ in 0..5 { assert!(!c.record_tray_result(false)); }
@@ -1714,7 +2312,7 @@ mod tests {
     #[cfg(feature = "offline-tests")]
     #[test]
     fn controller_owns_real_offline_session_through_disconnect_and_reconnect() {
-        use drcom_core::{SessionStatus, offline::start_controller_peer};
+        use drcom_core::{offline::start_controller_peer_with_adapters, SessionStatus};
         use std::time::Duration;
         let root = std::env::temp_dir().join(format!("drcom-controller-session-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1731,10 +2329,19 @@ mod tests {
             c.begin_session(draft(username, password));
             assert!(c.start_gate(true) == StartGate::Ready);
             let now = Instant::now();
-            let id = start_controller_peer(&mut c.manager, SessionConfig {
-                username: username.into(), password: password.into(), mac: Some(mac.into()),
-                config_file: config_file.clone(), data_root: root.clone(),
-            }).unwrap();
+            let mut a = c.adapters[0].clone();
+            let mut b = c.adapters[1].clone();
+            a.mac = mac.into(); b.mac = mac.into(); b.is_up = true;
+            a.id = "{11111111-1111-1111-1111-111111111111}".into();
+            b.id = "{22222222-2222-2222-2222-222222222222}".into();
+            c.settings.adapter_id = b.id.clone(); c.settings.mac = mac.into();
+            let mut current = vec![a.clone(), b.clone()];
+            if previous_id != 0 { current.reverse(); }
+            c.refresh_adapters(current.clone());
+            let StartProbe::Ready(selected) = check_start_network(c.selected_adapter(), &current) else { panic!("selected adapter unavailable"); };
+            let config = session_config(c.session.clone().unwrap(), selected, config_file.clone(), root.clone());
+            let names = current.iter().map(|adapter| format!(r"\Device\NPF_{}", adapter.id)).collect();
+            let (id, opened) = start_controller_peer_with_adapters(&mut c.manager, config, names).unwrap();
             assert!(id > previous_id);
             previous_id = id;
             c.health = Some(HealthMonitor::new(now));
@@ -1744,6 +2351,7 @@ mod tests {
                 if snapshot.status == SessionStatus::Healthy {
                     let decision = c.health.as_mut().unwrap().observe_snapshot(Instant::now(), Some(&snapshot));
                     assert_eq!(status_view(&decision).state, LinkState::Online);
+                    assert_eq!(opened(), vec![format!(r"\Device\NPF_{}", b.id)]);
                     break;
                 }
                 assert!(now.elapsed() < Duration::from_secs(8));

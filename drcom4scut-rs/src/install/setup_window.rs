@@ -62,7 +62,6 @@ impl State {
     pub(crate) fn read_install_options(&mut self) {
         self.options.install_dir = PathBuf::from(ui::edit_text(self.path).trim());
         self.options.desktop_shortcut = ui::is_checked(self.desktop);
-        self.options.start_menu_shortcut = true;
         // The worker reports eligibility only. The completion page owns the final choice.
         self.options.launch_after = true;
     }
@@ -195,6 +194,14 @@ unsafe fn init(hwnd: HWND) -> State {
     }
     if let Ok(Some(existing)) = drcom4scut_gui::install::registry::registered_install_dir() {
         options.install_dir = existing;
+    }
+    if let Ok(state) = drcom4scut_gui::install::identity::load_state(
+        &options.install_dir.join("install-state.json"),
+    ) {
+        if drcom4scut_gui::install::identity::state_matches_dir(&state, &options.install_dir) {
+            options.desktop_shortcut = state.desktop_shortcut;
+            options.start_menu_shortcut = state.start_menu_shortcut;
+        }
     }
     let (tx, detection) = mpsc::channel();
     std::thread::spawn(move || {
@@ -638,8 +645,7 @@ pub(crate) unsafe extern "system" fn wndproc(
 }
 pub fn run() {
     unsafe {
-        if let Some(hwnd) = ui::create_popup(w!("DrcomSetup"), "校园网客户端安装", Some(wndproc))
-        {
+        if let Some(hwnd) = ui::create_popup(w!("DrcomSetup"), "安装 TideLink", Some(wndproc)) {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if !IsDialogMessageW(hwnd, &msg).as_bool() {
@@ -692,7 +698,7 @@ mod tests {
             for enabled in [true, false] {
                 state.read_install_options();
                 assert_eq!(state.options.desktop_shortcut, enabled);
-                assert!(state.options.start_menu_shortcut);
+                assert!(!state.options.start_menu_shortcut);
                 assert!(!state.should_launch());
                 let _ = SendMessageW(state.desktop, BM_CLICK, None, None);
             }

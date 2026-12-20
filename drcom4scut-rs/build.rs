@@ -1,6 +1,7 @@
 //! 构建脚本：嵌入 Windows manifest 和图标资源。
 
 fn main() {
+    println!("cargo:rustc-env=TIDELINK_PRODUCT_NAME={}", product_name());
     println!("cargo:rustc-check-cfg=cfg(embed_payload)");
     println!("cargo:rerun-if-env-changed=DRCOM_GUI_EXE");
     println!("cargo:rerun-if-env-changed=DRCOM_UNINSTALL_EXE");
@@ -34,6 +35,10 @@ fn main() {
     }
 }
 
+fn product_name() -> &'static str {
+    include_str!("resources/product-name.txt").trim()
+}
+
 fn embed_manifest(binary: &str, level: &str) {
     // 生成 manifest 内容
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -44,7 +49,7 @@ fn embed_manifest(binary: &str, level: &str) {
     version="@VERSION@"
     processorArchitecture="amd64"/>
 
-  <description>校园网认证客户端</description>
+  <description>@PRODUCT@</description>
 
   <!-- 请求管理员权限（用于开机启动计划任务） -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -88,6 +93,7 @@ fn embed_manifest(binary: &str, level: &str) {
     let manifest = manifest
         .replace("@BINARY@", binary)
         .replace("@LEVEL@", level)
+        .replace("@PRODUCT@", product_name())
         .replace(
             "@VERSION@",
             &format!("{}.0", std::env::var("CARGO_PKG_VERSION").unwrap()),
@@ -106,6 +112,15 @@ fn embed_with_windres(binary: &str, manifest_path: &std::path::Path) {
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let rc_path = std::path::Path::new(&out_dir).join(format!("{binary}.rc"));
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let version_quad = format!("{version}.0");
+    let version_nums = version_quad.replace('.', ",");
+    let product = product_name();
+    let description = match binary {
+        "drcom4scut-Setup" => format!("{product} Setup"),
+        "uninstall" => format!("{product} Uninstaller"),
+        _ => product.to_owned(),
+    };
 
     // 生成 .rc 文件
     let rc_content = format!(
@@ -121,6 +136,29 @@ fn embed_with_windres(binary: &str, manifest_path: &std::path::Path) {
 
 // Full OFL/copyright notice travels with each standalone executable.
 103 RCDATA "resources/fonts/NOTICE.txt"
+
+1 VERSIONINFO
+FILEVERSION {version_nums}
+PRODUCTVERSION {version_nums}
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "ProductName", "{product}\0"
+      VALUE "FileDescription", "{description}\0"
+      VALUE "FileVersion", "{version_quad}\0"
+      VALUE "ProductVersion", "{version_quad}\0"
+      VALUE "OriginalFilename", "{binary}.exe\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
 "#,
         manifest_path.display().to_string().replace("\\", "\\\\")
     );

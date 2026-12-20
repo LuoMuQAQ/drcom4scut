@@ -10,6 +10,7 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 fn main() {
+    let title = ui::winutil::wide(drcom4scut_gui::install::APP_DISPLAY_NAME);
     let autostart = platform::is_autostart_launch();
     let guard = match platform::acquire(platform::MUTEX_NAME) {
         Ok(g) => g,
@@ -27,7 +28,7 @@ fn main() {
                     let _ = MessageBoxW(
                         None,
                         windows::core::PCWSTR(wide.as_ptr()),
-                        w!("校园网"),
+                        windows::core::PCWSTR(title.as_ptr()),
                         MB_OK | MB_ICONERROR,
                     );
                 }
@@ -42,7 +43,7 @@ fn main() {
                 let _ = MessageBoxW(
                     None,
                     w!("无法创建后台控制器。"),
-                    w!("校园网"),
+                    windows::core::PCWSTR(title.as_ptr()),
                     MB_OK | MB_ICONERROR,
                 );
             }

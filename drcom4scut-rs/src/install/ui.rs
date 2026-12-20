@@ -82,7 +82,7 @@ pub fn pick_directory(owner: HWND, current: &str) -> Option<PathBuf> {
                 let _ = dlg.SetFolder(&item);
             }
         }
-        let _ = dlg.SetTitle(w!("选择校园网客户端安装文件夹"));
+        let _ = dlg.SetTitle(w!("选择 TideLink 安装文件夹"));
         if dlg.Show(Some(owner)).is_err() {
             return None;
         }

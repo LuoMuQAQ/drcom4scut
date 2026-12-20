@@ -572,7 +572,8 @@ impl Gfx {
     }
 
     pub fn clear_theme_caches(&mut self) {
-        self.vectors.clear();
+        self.vectors
+            .retain(|(key, _)| matches!(key.kind, VecKind::Logo));
         self.scene = None;
         self.spinner_patch = None;
         // The cached frame will be rebuilt with the new palette on next paint.
@@ -582,6 +583,8 @@ impl Gfx {
         if self.surface.as_ref().is_some_and(|s| s.w == w && s.h == h) {
             return true;
         }
+        self.vectors
+            .retain(|(key, _)| !matches!(key.kind, VecKind::Logo));
         self.surface = Dib::new(w, h);
         self.spinner_patch = None;
         self.surface.is_some()
@@ -1094,7 +1097,7 @@ unsafe fn draw_brand(gfx: &mut Gfx, dc: HDC, layout: &Layout, dark: bool, page: 
         gfx.fonts.brand,
         theme.text,
         brand_rect,
-        "drcom4scut",
+        crate::install::APP_DISPLAY_NAME,
         DT_VCENTER | DT_SINGLELINE | DT_LEFT,
     );
 }
@@ -1446,7 +1449,7 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
             gfx.fonts.small,
             theme.sub,
             layout.version_left,
-            "drcom4scut",
+            crate::install::APP_DISPLAY_NAME,
             DT_VCENTER | DT_SINGLELINE | DT_LEFT,
         );
         draw_text(
@@ -1645,10 +1648,14 @@ pub(super) unsafe fn render_scene(ui: &mut Ui) {
         }
 
         if live {
-            let label = match vm.link_state {
-                LinkState::Online => "断开连接",
-                LinkState::Degraded => "停止重连",
-                _ => "取消连接",
+            let label = if vm.stopping {
+                "正在断开…"
+            } else {
+                match vm.link_state {
+                    LinkState::Online => "断开连接",
+                    LinkState::Degraded => "停止重连",
+                    _ => "取消连接",
+                }
             };
             let mut action_rect = layout.action;
             action_rect.top -= 1;

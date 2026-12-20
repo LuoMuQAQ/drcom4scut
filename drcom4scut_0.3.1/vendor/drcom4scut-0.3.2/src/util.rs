@@ -11,6 +11,19 @@ use rand::random;
 // control events do not wait for this timer; a panic may not send any signal.
 const WORKER_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
+#[cfg(feature = "offline-tests")]
+static READY_WAKEUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "offline-tests")]
+static FALLBACK_WAKEUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "offline-tests")]
+pub(crate) fn take_wait_counts() -> (u64, u64) {
+    (
+        READY_WAKEUPS.swap(0, Ordering::Relaxed),
+        FALLBACK_WAKEUPS.swap(0, Ordering::Relaxed),
+    )
+}
+
 pub struct IdleWait {
     tx: Sender<()>,
     rx: Receiver<()>,
@@ -45,6 +58,12 @@ impl IdleWait {
         // Wait only for readiness. Leave packet/control reads to the process
         // loop so health checks and EAP notifications keep their old priority.
         let signalled = ready.ready_timeout(timeout).is_ok();
+        #[cfg(feature = "offline-tests")]
+        if signalled {
+            READY_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FALLBACK_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+        }
         let _ = self.rx.try_recv();
         signalled
     }
@@ -108,6 +127,7 @@ pub enum State {
 
 #[derive(Clone)]
 pub struct ChannelData {
+    pub generation: u64,
     pub state: State,
     pub data: Vec<u8>,
 }
@@ -142,6 +162,7 @@ mod idle_wait_tests {
         let (control, control_rx) = unbounded();
         control
             .send(ChannelData {
+                generation: 0,
                 state: State::Stop,
                 data: vec![],
             })

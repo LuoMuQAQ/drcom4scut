@@ -3,6 +3,9 @@
 ================================================================================
 
 优化完成时间: 2026-09-23
+历史资料：仅适用于 0.3.5 双进程架构。现行 TideLink 0.4.x 使用进程内认证；
+不要复制旧核心至 drcom4scut-rs/resources 或编辑已删除的 coreproc.rs。
+当前入口：README.md、drcom4scut-rs/BUILD.txt、drcom4scut-rs/TIDELINK_0.4.2_REPORT.md。
 执行人: AI Assistant
 审查方式: 完整源代码审查 + 针对性修复
 

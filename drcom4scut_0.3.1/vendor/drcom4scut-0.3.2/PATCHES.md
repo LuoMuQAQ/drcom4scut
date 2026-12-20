@@ -1,5 +1,11 @@
 # Local v3 patch
 
+## TideLink Windows 0.4.2 candidate (unreleased)
+
+- EAP Success is the authentication source; cached Identity responses only acknowledge retransmission or keepalive. Typed account rejection terminates retries; UDP health is tied to an authentication generation. Username validation uses the 25-byte UDP field capacity.
+- Normal cancellation suppresses the orderly send-channel disconnection error. Device retirement cancels and joins both EAP and UDP before reopening with configured address/identity or a fresh automatic selection; explicit unavailable IPv4 addresses are rejected.
+- Driver probing and runtime loading share the trusted Packet.dll candidate/service policy, including demand-start drivers. Offline evidence and unresolved live-network behavior are recorded in `drcom4scut-rs/TIDELINK_0.4.2_REPORT.md`. The upstream crate name, version, revision and licensing are unchanged.
+
 ## Windows 0.4.0
 
 The entries below describe the historical standalone executable through 0.3.12.
@@ -56,3 +62,16 @@ The root `build-core.ps1` now defaults to the native GUI resource, checks the bu
 - `PacketSetSnapLen` is not called; the BPF `RET #65535` controls the snapshot length. The `bpf_hdr` decoder validates every header and record against the received byte count.
 - `Device::wake_receiver` is called on EAP stop, quit and `Drop`; `receive_eapol_frame` maps `Interrupted` to `Ok(None)`. Authentication packets, UDP heartbeats, the EAP state machine, GUI log strings and the independent Logoff sender are unchanged.
 - Tests cover the Windows x64 ABI, the soft BPF interpreter (short, IPv4, VLAN, other-MAC and this-MAC EAPOL frames), record alignment with malformed tails, timeout handling and interrupted wake. On 2026-11-24 the local A1/B1/B2/A2 ABBA run (60 s each on a 100 Mbps link, 3.5 MiB/s single-stream) reduced NPF reads by ≥99.999%, read bytes by 99.9999%, `bs_capt` by ≥99.999% with zero drops, and core CPU by 92.4% / 95.2%; the 90 s cold start authenticated in 7.33 s, answered two EAP heartbeats and exited with code 0.
+
+## TideLink Windows 0.4.2 candidate, round 3: selected adapter transport
+
+- An opened device now carries the current IPv4 interface index alongside its stable adapter identity and address. Explicit GUID and uniquely resolved legacy MAC selections derive the same generation-local source IPv4 and index for DNS and UDP. The independent CLI retains its configured MAC/IP device selection and unbound transport policy.
+- Windows selected-mode sockets bind the selected source address and set `IP_UNICAST_IF` in network byte order before connecting (round 4 corrects the readback described here). Interface/address failures stop that attempt rather than scanning ports or falling back to a wildcard. Only local port collisions advance the authentication UDP port.
+- `trust-dns-resolver` 0.23.2's UDP `GenericConnector` does not pass `NameServerConfig.bind_addr` to its creator. The custom runtime enforces the generation's IPv4 source and interface in the actual socket factory, keeping the resolver's port selection, configured servers and cancellation. The constrained TCP factory also binds and selects the interface; selected-mode IPv6 destinations are rejected.
+- The owner verifies the selected device before and after establishing transport; an index change, address change or lost stable identity retires the generation. Offline tests assert matching DNS/UDP binding parameters, same-MAC selection, index reuse, loopback source binding and option error handling. Physical egress, real DNS routing and Windows 10022 remain unverified pending authorized isolated-network tests. Authentication formats and heartbeat rules are unchanged.
+
+## TideLink Windows 0.4.2 round 4 (unreleased)
+
+- WinSock takes the IPv4 interface index in network byte order and returns a native four-byte DWORD on the tested Windows x64 host. The selection helper rejects zero, short/oversize results, socket errors and any other index, including the byte-swapped one. Windows tests query only software loopback and use explicit loopback addresses and ephemeral UDP ports without sending data. The DNS source, TCP preparation and bounded UDP port/route policy tests use injected operations. A delayed offline resolution retires with its old device generation. Real routing and historical error 10022 still require independent validation.
+- The feature-gated smoke host samples milliseconds once from the first stop request through reap. Already-finished faults measure the request/reap overhead and may report zero. The deliberate three-second blocked open belongs to the fault group. Each round has N normal sessions, 12 faults and one recovery. Sort each group and use zero-based indices `n/2`, `(n-1)*95/100` (integer division) and `n-1`. For two values these are 1, 0 and 1. Empty groups have no percentiles. One recovery sample describes only that observation.
+- Use `python -O scripts/verify-session.py LOG --cycles N --rounds R` from the GUI project to check every row, sample and summary. Use `--legacy` only for the former mixed summaries. Authentication and production stop/retry timing are unchanged.

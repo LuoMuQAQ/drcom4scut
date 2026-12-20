@@ -1,4 +1,4 @@
-use crate::session::{Context, SessionStatus};
+use crate::session::{Context, Rejection, SessionStatus};
 use std::cmp::min;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -30,6 +30,7 @@ enum NotificationAction {
     Continue,
     /// Fatal account/state problem; stop and reconnect later.
     Stop,
+    Reject(Rejection),
     /// Not allowed to access the internet now; sleep until next scheduled time.
     Sleep,
 }
@@ -48,6 +49,7 @@ pub struct Process<'a> {
     device: Arc<Device>,
     relay: Arc<EapRelay>,
     auth_valid: bool,
+    expected_success: Option<u8>,
     timeout: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
@@ -78,6 +80,7 @@ impl Process<'_> {
             },
             relay,
             auth_valid: false,
+            expected_success: None,
             timeout: Arc::new(AtomicU8::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
             quit: Arc::new(AtomicBool::new(false)),
@@ -263,9 +266,11 @@ impl Process<'_> {
                         }
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                         Err(_) => {
-                            set_and_wake(&quit, &wake);
-                            error!("Unexpected! Send channel is disconnected!");
-                            continue;
+                            if !ctx.cancelled() && !quit.swap(true, Ordering::AcqRel) {
+                                error!("Unexpected! Send channel is disconnected!");
+                                set_and_wake(&quit, &wake);
+                            }
+                            return;
                         }
                     }
                     let mut cnt = 0;
@@ -363,6 +368,7 @@ impl Process<'_> {
                 self.relay.publish(ChannelData {
                     state: State::Quit,
                     data: Vec::new(),
+                    generation: 0,
                 });
                 self.device.wake_receiver();
                 return State::Quit;
@@ -438,10 +444,15 @@ impl Process<'_> {
                                             self.relay.publish(ChannelData {
                                                 state: State::Sleep,
                                                 data: Vec::new(),
+                                                generation: 0,
                                             });
                                             self.stop.store(true, Ordering::Release);
                                         }
                                         NotificationAction::Stop => {
+                                            self.stop.store(true, Ordering::Release);
+                                        }
+                                        NotificationAction::Reject(reason) => {
+                                            self.ctx.reject(reason);
                                             self.stop.store(true, Ordering::Release);
                                         }
                                         NotificationAction::Continue => {}
@@ -455,15 +466,19 @@ impl Process<'_> {
                         eap_codes::RESPONSE => {
                             error!("Unexpected packet received: RESPONSE");
                         }
-                        eap_codes::SUCCESS => self.on_success(),
+                        eap_codes::SUCCESS => self.on_success(eap_header.identifier),
                         eap_codes::FAILURE => {
                             // Login's initial Logoff can legitimately receive FAILURE.
-                            if self.auth_valid {
+                            if self.auth_valid || self.expected_success.is_some() {
                                 self.auth_valid = false;
-                                self.ctx.event(SessionStatus::Recovering);
+                                self.expected_success = None;
+                                self.data.response_identity_packet = None;
+                                self.data.md5.clear();
+                                self.ctx.invalidate_authentication();
                                 self.relay.publish(ChannelData {
                                     state: State::Stop,
                                     data: Vec::new(),
+                                    generation: 0,
                                 });
                             }
                             debug!("Received: FAILURE");
@@ -491,11 +506,15 @@ impl Process<'_> {
     fn login_start(&mut self) {
         self.timeout.store(0, Ordering::Release);
         self.data.response_identity_packet = None;
+        self.data.md5.clear();
+        self.expected_success = None;
+        self.ctx.event(SessionStatus::Authenticating);
         if self.auth_valid {
             self.auth_valid = false;
             self.relay.publish(ChannelData {
                 state: State::Stop,
                 data: Vec::new(),
+                generation: 0,
             });
         }
         self.relay.begin_authentication();
@@ -512,8 +531,13 @@ impl Process<'_> {
         if let Some(ref mut v) = self.data.response_identity_packet {
             v[19] = eap_header.identifier;
             let v = v.clone();
-            self.ctx.event(SessionStatus::Authenticated);
-            info!("Send Heartbeat(Response, Identity) packet.");
+            if self.auth_valid {
+                self.ctx.identity_heartbeat();
+                info!("Send Heartbeat(Response, Identity) packet.");
+            } else {
+                self.expected_success = Some(eap_header.identifier);
+                info!("Resend Response, Identity packet.");
+            }
             self.send(v, false);
         } else if eap_header.identifier > 1 {
             warn!("Maybe you have been login.");
@@ -549,9 +573,9 @@ impl Process<'_> {
         if let Some(s) = s.strip_prefix("userid error") {
             if let Ok(x) = i32::from_str(s) {
                 match x {
-                    1 => error!("Account does not exist."),
-                    2 | 3 => error!("Username or password invalid."),
-                    4 => error!("This account might be expended."),
+                    1 => return NotificationAction::Reject(Rejection::AccountMissing),
+                    2 | 3 => return NotificationAction::Reject(Rejection::InvalidCredentials),
+                    4 => return NotificationAction::Reject(Rejection::AccountExpired),
                     _ => (),
                 }
             }
@@ -559,15 +583,15 @@ impl Process<'_> {
         } else if let Some(s) = s.strip_prefix("Authentication Fail ErrCode=") {
             if let Ok(x) = i32::from_str(s) {
                 match x {
-                    0 => error!("Username or password invalid."),
-                    5 => error!("This account is suspended."),
-                    9 => error!("This account might be expended."),
-                    11 => error!("You are not allowed to perform a radius authentication."),
+                    0 => return NotificationAction::Reject(Rejection::InvalidCredentials),
+                    5 => return NotificationAction::Reject(Rejection::AccountSuspended),
+                    9 => return NotificationAction::Reject(Rejection::AccountExpired),
+                    11 => return NotificationAction::Reject(Rejection::RadiusForbidden),
                     16 => {
                         error!("You are not allowed to access the internet now.");
                         return NotificationAction::Sleep;
                     }
-                    30 | 63 => error!("No more time available for this account."),
+                    30 | 63 => return NotificationAction::Reject(Rejection::TimeExhausted),
                     _ => (),
                 }
             }
@@ -576,8 +600,7 @@ impl Process<'_> {
             error!("AdminReset.");
             NotificationAction::Stop
         } else if s.strip_prefix("Mac, IP, NASip, PORT").is_some() {
-            error!("You are not allowed to login using current IP/MAC address.");
-            NotificationAction::Stop
+            NotificationAction::Reject(Rejection::AddressRestricted)
         } else if s.strip_prefix("flowover").is_some() {
             error!("Data usage has reached the limit.");
             NotificationAction::Continue
@@ -602,15 +625,20 @@ impl Process<'_> {
         }
     }
 
-    fn on_success(&mut self) {
+    fn on_success(&mut self, identifier: u8) {
+        if self.auth_valid || self.expected_success != Some(identifier) {
+            return;
+        }
+        self.expected_success = None;
         self.cancel_resend();
-        self.ctx.event(SessionStatus::Authenticated);
+        let generation = self.ctx.authenticated();
         info!("802.1X Authorization success!");
         // notify UDP process should start
         self.auth_valid = true;
         self.relay.publish(ChannelData {
             state: State::Success,
             data: self.data.md5.clone(),
+            generation,
         });
         self.start_heartbeat_thread();
     }
@@ -650,10 +678,11 @@ impl Process<'_> {
                             eap_timeout * cnt as i32
                         );
                         set_and_wake(&stop, &wake);
-                        ctx.event(SessionStatus::Recovering);
+                        ctx.invalidate_authentication();
                         relay.publish(ChannelData {
                             state: State::Stop,
                             data: Vec::new(),
+                            generation: 0,
                         });
                     }
                     timeout.store(cnt.saturating_add(1), Ordering::Relaxed);
@@ -709,6 +738,7 @@ impl Process<'_> {
         .append_to(data);
         data.put(payload);
         self.data.response_identity_packet = Some(data.to_vec());
+        self.expected_success = Some(eap_header.identifier);
         self.send(data.to_vec(), true)
         // Request, MD5-Challenge
     }
@@ -740,6 +770,17 @@ impl Process<'_> {
             not_encrypt
         })[..];
         self.data.md5 = md5.to_vec();
+        if self.auth_valid {
+            self.auth_valid = false;
+            self.ctx.invalidate_authentication();
+            self.relay.publish(ChannelData {
+                state: State::Stop,
+                data: Vec::new(),
+                generation: 0,
+            });
+            self.relay.begin_authentication();
+        }
+        self.expected_success = Some(eap_header.identifier);
         let payload = &mut BytesMut::with_capacity(96);
         payload.put_u8(md5.len() as u8);
         payload.put(md5);

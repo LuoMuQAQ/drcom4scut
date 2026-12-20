@@ -100,7 +100,7 @@ impl MiscInfo {
         let data = &mut BytesMut::with_capacity(244);
 
         data.put(&[0x07, 0x01, 0xf4, 0u8, 0x03][..]); // +5
-        let username_len = min(self.username.len(), 25);
+        let username_len = min(self.username.len(), crate::settings::MAX_USERNAME_BYTES);
         data.put_u8(username_len as u8); // +1
 
         put_mac(data, &self.mac); // +6

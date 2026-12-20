@@ -91,6 +91,7 @@ pub enum DriverError {
     WrongArchitecture,
     MissingExport,
     LoadFailed,
+    ServiceUnavailable,
 }
 
 impl std::fmt::Display for DriverError {
@@ -100,6 +101,7 @@ impl std::fmt::Display for DriverError {
             Self::WrongArchitecture => "Packet.dll 不是 x64 版本",
             Self::MissingExport => "Packet.dll 缺少必要的驱动接口",
             Self::LoadFailed => "无法加载系统 Packet.dll",
+            Self::ServiceUnavailable => "驱动服务缺失、禁用或无法查询",
         })
     }
 }
@@ -189,12 +191,56 @@ fn load_api() -> Result<Arc<PacketApi>, DriverError> {
     let mut error = DriverError::Missing;
     for path in packet_paths()? {
         match PacketApi::load(&path) {
-            Ok(api) => return Ok(Arc::new(api)),
+            Ok(api) if driver_service_usable(&path) => return Ok(Arc::new(api)),
+            Ok(_) => error = DriverError::ServiceUnavailable,
             Err(e) if e != DriverError::Missing => error = e,
             Err(_) => {}
         }
     }
     Err(error)
+}
+
+/// A demand-start driver need not already be running. Never change its configuration.
+pub fn driver_service_usable(path: &Path) -> bool {
+    use windows_sys::Win32::System::Services::*;
+    let names: &[&str] = if path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n.eq_ignore_ascii_case("Npcap"))
+    {
+        &["npcap"]
+    } else {
+        &["npcap", "npf"]
+    };
+    unsafe {
+        let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return false;
+        }
+        let usable = names.iter().any(|name| {
+            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let service = OpenServiceW(
+                manager,
+                wide.as_ptr(),
+                SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS,
+            );
+            if service.is_null() {
+                return false;
+            }
+            let mut needed = 0;
+            QueryServiceConfigW(service, ptr::null_mut(), 0, &mut needed);
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            let usable = needed > 0
+                && QueryServiceConfigW(service, config, needed, &mut needed) != 0
+                && (*config).dwServiceType == SERVICE_KERNEL_DRIVER
+                && (*config).dwStartType != SERVICE_DISABLED;
+            CloseServiceHandle(service);
+            usable
+        });
+        CloseServiceHandle(manager);
+        usable
+    }
 }
 
 pub fn driver_status() -> Result<(), DriverError> {
@@ -244,7 +290,15 @@ pub fn interfaces() -> Vec<NetworkInterface> {
         // Windows owns the linked list only within this aligned buffer.
         // Match the previous pnet Windows enumeration (GetAdaptersInfo,
         // which returns IPv4 addresses/prefixes) and its automatic selection.
-        let code = unsafe { GetAdaptersAddresses(AF_INET as u32, 0, ptr::null(), node, &mut size) };
+        let code = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                ptr::null(),
+                node,
+                &mut size,
+            )
+        };
         if code == 111 {
             continue;
         }
@@ -255,16 +309,18 @@ pub fn interfaces() -> Vec<NetworkInterface> {
         unsafe {
             while let Some(raw) = node.as_ref() {
                 node = raw.Next;
-                if raw.PhysicalAddressLength != 6 || raw.AdapterName.is_null() {
+                if raw.PhysicalAddressLength != 6 || raw.AdapterName.is_null() || raw.IfType == 131
+                {
                     continue;
                 }
                 let id = std::ffi::CStr::from_ptr(raw.AdapterName.cast()).to_string_lossy();
-                let Some(name) = names.iter().find(|name| {
-                    name.to_ascii_lowercase()
-                        .ends_with(&id.to_ascii_lowercase())
-                }) else {
+                let mut matching = names.iter().filter(|name| {
+                    crate::device::adapter_identity_matches(&id, name)
+                });
+                let Some(name) = matching.next() else {
                     continue;
                 };
+                if matching.next().is_some() { continue; }
                 let [a, b, c, d, e, f, ..] = raw.PhysicalAddress;
                 let mut ips = Vec::new();
                 let mut addr = raw.FirstUnicastAddress;
@@ -288,11 +344,26 @@ pub fn interfaces() -> Vec<NetworkInterface> {
                         ips.push(net);
                     }
                 }
+                let mut gateway = raw.FirstGatewayAddress;
+                let mut has_gateway = false;
+                while let Some(entry) = gateway.as_ref() {
+                    gateway = entry.Next;
+                    let sa = entry.Address.lpSockaddr;
+                    if !sa.is_null()
+                        && (*sa).sa_family == AF_INET
+                        && (*sa.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_addr != 0
+                    {
+                        has_gateway = true;
+                        break;
+                    }
+                }
                 result.push(NetworkInterface {
                     name: name.to_string(),
                     index: raw.Anonymous1.Anonymous.IfIndex,
                     mac: Some(MacAddr(a, b, c, d, e, f)),
                     ips,
+                    is_up: raw.OperStatus == 1,
+                    has_gateway,
                 });
             }
         }

@@ -39,7 +39,7 @@ use super::{
 };
 
 const MAIN_CLASS: PCWSTR = w!("DrcomNativeMainWnd");
-const WINDOW_TITLE: PCWSTR = w!("drcom4scut");
+const WINDOW_TITLE: &str = crate::install::APP_DISPLAY_NAME;
 const TIMER_ANIM: usize = 1;
 const TIMER_MENU_CLOSE: usize = 2;
 const TIMER_ADAPTERS: usize = 3;
@@ -150,6 +150,7 @@ pub(super) struct Ui {
     layout_in_progress: bool,
     pub dropdown: Option<Dropdown>,
     scan: Option<std::thread::JoinHandle<Vec<crate::model::Adapter>>>,
+    icons: [Option<winutil::AppIcon>; 2],
 }
 
 type UiCell = RefCell<Ui>;
@@ -349,7 +350,7 @@ pub(super) unsafe fn create_ui(ctrl: HWND) -> Option<HWND> {
     let hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         MAIN_CLASS,
-        WINDOW_TITLE,
+        PCWSTR(wide(WINDOW_TITLE).as_ptr()),
         WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
         0,
         0,
@@ -516,6 +517,7 @@ unsafe fn build_ui(
         layout_in_progress: false,
         dropdown: None,
         scan: None,
+        icons: [None, None],
     };
     apply_window_frame(hwnd, dark);
     // Native controls start hidden until visibility is synchronized below.
@@ -526,8 +528,36 @@ unsafe fn build_ui(
         GWLP_USERDATA,
         Box::into_raw(Box::new(RefCell::new(ui))) as isize,
     );
+    refresh_window_icons(hwnd, display_dpi);
     sync_ui(hwnd);
     true
+}
+
+unsafe fn refresh_window_icons(hwnd: HWND, dpi: u32) {
+    for (index, small) in [true, false].into_iter().enumerate() {
+        let size = winutil::icon_size(dpi, small);
+        if with_ui(hwnd, |ui| {
+            ui.icons[index]
+                .as_ref()
+                .is_some_and(|icon| icon.size == size && icon.from_resource)
+        }) != Some(false)
+        {
+            continue;
+        }
+        if let Some(icon) = winutil::app_icon(size) {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(if small {
+                    ICON_SMALL as usize
+                } else {
+                    ICON_BIG as usize
+                })),
+                Some(LPARAM(icon.handle.0 as isize)),
+            );
+            with_ui(hwnd, |ui| ui.icons[index] = Some(icon));
+        }
+    }
 }
 
 /// Reveal the window only after a complete first frame has been composed.
@@ -613,12 +643,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let new_dpi = (wp.0 & 0xffff) as u32;
                 let work = winutil::rect_work_area(suggested);
                 relayout_window(hwnd, new_dpi, Some(suggested), work);
+                refresh_window_icons(hwnd, new_dpi);
             }
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
             handle_setting_change(hwnd);
             if msg == WM_SETTINGCHANGE {
+                refresh_window_icons(hwnd, winutil::window_dpi(hwnd));
                 schedule_layout(hwnd);
             }
             LRESULT(0)
@@ -754,10 +786,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_NCDESTROY => {
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut UiCell;
+            let result = DefWindowProcW(hwnd, msg, wp, lp);
             if !p.is_null() {
                 drop(Box::from_raw(p));
             }
-            DefWindowProcW(hwnd, msg, wp, lp)
+            result
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -1953,14 +1986,26 @@ unsafe fn connect_command(hwnd: HWND) {
     if let Some(detail) = controller::submit_connect(ctrl, draft) {
         if !with_ui(hwnd, |ui| ui.preview).unwrap_or(true) {
             let msg = wide(&detail);
-            let _ = MessageBoxW(Some(hwnd), PCWSTR(msg.as_ptr()), w!("drcom4scut"), MB_OK | MB_ICONWARNING);
+            let title = wide(WINDOW_TITLE);
+            let _ = MessageBoxW(
+                Some(hwnd),
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONWARNING,
+            );
         }
     }
     sync_ui(hwnd);
 }
 
 unsafe fn action_command(hwnd: HWND) {
-    let Some(ctrl) = with_ui(hwnd, |ui| (!ui.page_settings).then_some(ui.controller)).flatten() else { return };
+    let Some(ctrl) = with_ui(hwnd, |ui| (!ui.page_settings).then_some(ui.controller)).flatten()
+    else {
+        return;
+    };
+    if controller::snapshot(ctrl).is_some_and(|vm| vm.stopping) {
+        return;
+    }
     if controller::snapshot(ctrl).is_some_and(|vm| vm.active) {
         mask_password(hwnd);
         controller::disconnect_from_ui(ctrl);
@@ -2208,7 +2253,6 @@ unsafe fn handle_preview_ui(hwnd: HWND, cmd: usize, arg: usize) {
 
 unsafe fn handle_close(hwnd: HWND) {
     close_dropdown(hwnd);
-    let Some(controller) = with_ui(hwnd, |ui| ui.controller) else { return };
     sync_ui(hwnd);
     let Some((ctrl, minimize)) = with_ui(hwnd, |ui| {
         if ui.closing { return None; }
@@ -2218,7 +2262,7 @@ unsafe fn handle_close(hwnd: HWND) {
     mask_password(hwnd);
     if !minimize {
         if PostMessageW(Some(ctrl), super::WM_APP_EXIT, WPARAM(0), LPARAM(0)).is_ok() { return; }
-    } else if controller::finish_preferences(controller, true) && controller::request_close_to_tray(ctrl, hwnd, read_draft(hwnd)) {
+    } else if controller::request_close_to_tray(ctrl, hwnd, read_draft(hwnd)) {
         if DestroyWindow(hwnd).is_ok() { return; }
     }
     with_ui(hwnd, |ui| ui.closing = false);

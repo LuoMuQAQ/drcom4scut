@@ -1,5 +1,7 @@
 # drcom4scut 0.3.5 深度优化总结
 
+> 历史资料：0.3.5 双进程架构及当时的测试结果。现行 TideLink 0.4.x 使用进程内认证，`coreproc.rs` 已删除，禁止向 GUI resources 复制独立核心。参见 [现行构建](drcom4scut-rs/BUILD.txt) 和 [0.4.2 验收](drcom4scut-rs/TIDELINK_0.4.2_REPORT.md)。
+
 ## 优化时间
 2026-09-23
 

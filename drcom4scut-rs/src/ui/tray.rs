@@ -13,8 +13,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
     GetWindowLongPtrW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    TrackPopupMenu, GWLP_USERDATA, HICON,
-    MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WNDCLASSW, WS_OVERLAPPED,
+    TrackPopupMenu, GWLP_USERDATA, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 /// 托盘回调消息（NOTIFYICONDATAW.uCallbackMessage）。
@@ -38,14 +38,12 @@ unsafe fn post_main(hwnd: HWND, msg: u32) {
 /// 托盘句柄集。Drop 时移除图标并销毁隐藏窗口。
 pub struct Tray {
     hwnd: HWND,
+    icon: super::winutil::AppIcon,
 }
 
 impl Tray {
     /// 创建托盘图标。调用方持有 icon，直到 Tray 被销毁。
-    pub fn create(main: HWND, icon: HICON, tooltip: &str) -> Option<Tray> {
-        if icon.is_invalid() {
-            return None;
-        }
+    pub fn create(main: HWND, icon: super::winutil::AppIcon, tooltip: &str) -> Option<Tray> {
         unsafe {
             let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
             let class_name = w!("DrcomTrayWnd");
@@ -84,7 +82,7 @@ impl Tray {
                 hWnd: hwnd,
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                 uCallbackMessage: WM_APP_TRAY,
-                hIcon: icon,
+                hIcon: icon.handle,
                 szTip: utf16_tip(tooltip),
                 ..Default::default()
             };
@@ -93,7 +91,7 @@ impl Tray {
                 let _ = DestroyWindow(hwnd);
                 return None;
             }
-            Some(Tray { hwnd })
+            Some(Tray { hwnd, icon })
         }
     }
 
@@ -109,6 +107,27 @@ impl Tray {
             };
             Shell_NotifyIconW(NIM_MODIFY, &mut data).as_bool()
         }
+    }
+
+    pub fn refresh_icon(&mut self, size: (i32, i32)) -> bool {
+        if self.icon.size == size && self.icon.from_resource {
+            return true;
+        }
+        let Some(icon) = super::winutil::app_icon(size) else {
+            return true;
+        };
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uFlags: NIF_ICON,
+            hIcon: icon.handle,
+            ..Default::default()
+        };
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() } {
+            return false;
+        }
+        self.icon = icon;
+        true
     }
 }
 
@@ -151,8 +170,12 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     let menu = CreatePopupMenu().unwrap_or_default();
                     if !menu.is_invalid() {
                         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN as usize, w!("打开"));
-                        let _ = AppendMenuW(menu, MF_STRING, ID_CONNECT as usize, w!("连接"));
-                        let _ = AppendMenuW(menu, MF_STRING, ID_DISCONNECT as usize, w!("断开"));
+                        let ctrl = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut _);
+                        let stopping = super::compact::tray_stopping(ctrl);
+                        let flags = if stopping { MF_STRING | MF_GRAYED } else { MF_STRING };
+                        let _ = AppendMenuW(menu, flags, ID_CONNECT as usize, w!("连接"));
+                        let label = if stopping { w!("正在断开…") } else { w!("断开") };
+                        let _ = AppendMenuW(menu, flags, ID_DISCONNECT as usize, label);
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
                         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT as usize, w!("退出"));
                         // 经典要求：先 foreground 再 TrackPopupMenu，否则菜单不消失。

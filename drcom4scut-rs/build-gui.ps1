@@ -3,12 +3,13 @@
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "Building drcom4scut GUI..." -ForegroundColor Green
+Write-Host "Building TideLink..." -ForegroundColor Green
 
 # Save current PATH
 $originalPath = $env:PATH
 
 try {
+    Push-Location $PSScriptRoot
     # Remove any Unix-style paths that might contain conflicting 'link' command
     $env:PATH = ($env:PATH -split ';' | Where-Object { 
         $_ -notmatch 'Git\\usr\\bin'
@@ -18,14 +19,15 @@ try {
     
     # Build release version
     Write-Host "`nCompiling release build..." -ForegroundColor Cyan
-    cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --bin drcom4scutGUI
+    cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --bin drcom4scutGUI
     
     if ($LASTEXITCODE -ne 0) {
         throw "GUI build failed with exit code $LASTEXITCODE"
     }
     
     Write-Host "`nGUI build completed successfully!" -ForegroundColor Green
-    $exePath = "target\x86_64-pc-windows-gnu\release\drcom4scutGUI.exe"
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
+    $exePath = Join-Path $targetDir 'x86_64-pc-windows-gnu\release\drcom4scutGUI.exe'
     Write-Host "Output: $exePath" -ForegroundColor Cyan
     
     # Show file info
@@ -44,6 +46,7 @@ try {
     }
     
 } finally {
+    Pop-Location
     # Restore original PATH
     $env:PATH = $originalPath
 }

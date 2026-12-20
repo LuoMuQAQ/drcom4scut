@@ -144,10 +144,13 @@ fn worker_main(dir: PathBuf, nonce: String) -> i32 {
         }
         let mut migration_notice = None;
         if driver_only {
+            drcom4scut_gui::install::transaction::Transaction::reject_pending(&opts.install_dir)?;
             let state = identity::load_state(&opts.install_dir.join("install-state.json"))?;
-            if !identity::state_matches_dir(&state, &opts.install_dir) {
+            if !identity::state_matches_dir(&state, &opts.install_dir)
+                || state.version != env!("CARGO_PKG_VERSION") || state.state_version != identity::STATE_VERSION {
                 return Err("安装位置已改变，请重新运行安装器。".into());
             }
+            drcom4scut_gui::install::registry::verify_registration(&opts.install_dir)?;
         } else {
             progress(&dir, 8, "正在准备安装文件…");
             let payload = flow::default_payload()?;
@@ -159,34 +162,26 @@ fn worker_main(dir: PathBuf, nonce: String) -> i32 {
                 &|| origin::cancel_requested(&dir),
             )?;
         }
-        // Executed as administrator: cache must not be replaceable by normal users.
-        let cache = opts.install_dir.join(format!(".npcap-setup-{nonce}"));
-        acl::create_dir_with_sddl(&cache, &acl::data_container_sddl())?;
-        let (driver, need_reboot, mut message) = driver_flow::ensure_driver(
+        Ok(driver_flow::installed_result(
             &driver::RealDriverHost,
             &opts,
-            &cache,
+            migration_notice,
+            || {
+                // Keep the full driver executable path within MAX_PATH even
+                // when the install root is 200 UTF-16 units. Exclusive create
+                // still protects against a (120-bit) random-name collision.
+                let id = identity::new_install_id().replace('-', "");
+                let cache = opts.install_dir.join(format!(".npcap-setup-{}", &id[..30]));
+                acl::create_new_secure_dir(&cache, acl::recovery_sddl())?;
+                if let Err(error) = acl::verify_recovery_acl(&cache) {
+                    let _ = std::fs::remove_dir(&cache);
+                    return Err(error);
+                }
+                Ok(cache)
+            },
             &mut |p| progress(&dir, p.percent, &p.message),
             &|| origin::cancel_requested(&dir),
-        );
-        if let Some(notice) = migration_notice {
-            message.push('\n');
-            message.push_str(&notice);
-        }
-        let _ = std::fs::remove_dir_all(&cache);
-        let launch = opts.launch_after
-            && driver_flow::ready(&driver)
-            && !need_reboot
-            && !origin::cancel_requested(&dir);
-        Ok(InstallResult {
-            ok: true,
-            install_dir: opts.install_dir.to_string_lossy().into_owned(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            driver,
-            need_reboot,
-            message,
-            launch,
-        })
+        ))
     };
     let result = action().unwrap_or_else(|message| InstallResult {
         ok: false,
@@ -436,6 +431,40 @@ mod tests {
             );
             assert!(!visible(state.open_client));
             assert!(!state.should_launch());
+            destroy_fixture(parent, old_proc);
+        }
+    }
+
+    #[test]
+    fn round2_driver_preparation_failure_uses_retry_page() {
+        unsafe {
+            let (parent, old_proc) = create_fixture_parent(352, 392);
+            let mut state = fixture_state(parent, false, 96);
+            let result = InstallResult {
+                ok: true,
+                install_dir: r"C:\synthetic\TideLink".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                driver: "download-failed".into(),
+                need_reboot: false,
+                launch: false,
+                message: "TideLink 已安装，驱动准备失败".into(),
+            };
+            let decoded = serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+            setup_window::finish(parent, &mut state, Ok(decoded));
+            assert_eq!(state.page, Page::RetryDriver);
+            assert_eq!(ui::edit_text(state.primary), "重试驱动");
+            assert!(!state.should_launch());
+            setup_window::finish(
+                parent,
+                &mut state,
+                Ok(InstallResult {
+                    driver: "installed".into(),
+                    launch: true,
+                    ..result
+                }),
+            );
+            assert_eq!(state.page, Page::Ready);
+            assert!(state.should_launch());
             destroy_fixture(parent, old_proc);
         }
     }
