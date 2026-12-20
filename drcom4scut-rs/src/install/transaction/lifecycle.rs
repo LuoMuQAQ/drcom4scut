@@ -4,6 +4,7 @@ use super::super::driver::sha256_hex;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 
 pub(super) const SEALS: [&str; 4] = ["ready.seal", "intent.seal", "committed.seal", "rolled.seal"];
@@ -95,6 +96,58 @@ pub(super) struct LegacyInventory {
     pub root_id: ObjectId,
 }
 
+pub(super) const LEGACY_WITNESS_FILE: &str = "legacy-state.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LegacyWitness {
+    pub format: u32,
+    pub transaction_id: String,
+    pub install_dir: PathBuf,
+    pub staging_id: ObjectId,
+    pub root_id: ObjectId,
+    pub journal_id: ObjectId,
+    pub journal: FileEvidence,
+    pub files: BTreeMap<String, FileEvidence>,
+    pub dirs: BTreeMap<String, ObjectId>,
+    pub entries: Option<LegacyEntries>,
+    pub targets: Vec<LegacyTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LegacyEntries {
+    pub evidence: FileEvidence,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LegacyTarget {
+    pub relative: String,
+    pub changed: bool,
+    pub old_hash: Option<String>,
+    pub new_hash: Option<String>,
+    pub adopted: Option<FileEvidence>,
+    pub state: LegacyTargetState,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum LegacyTargetState {
+    Unchanged,
+    Original,
+    AppliedNew,
+    Absent,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LegacyContinuity {
+    pub witness: LegacyWitness,
+    pub witness_ev: FileEvidence,
+    pub journal_ev: FileEvidence,
+}
+
 pub(super) fn pin(path: &Path, dir: bool, id: Option<&ObjectId>) -> Result<File, String> {
     check_path(path)?;
     let f = fs::OpenOptions::new()
@@ -165,6 +218,55 @@ impl Transaction {
             false,
             Some(self.journal.seal_id.as_ref().ok_or("缺少 intent.seal 归属")?),
         )
+    }
+
+    /// Continuous protection for the current entry-action evidence: the dual
+    /// progress pair plus the published entry-state.json. Pins are acquired
+    /// before any test/observation window and re-acquired after every
+    /// verified state publication.
+    pub(super) fn pin_entry_evidence(&self) -> Result<Vec<File>, String> {
+        let mut pins = self.pin_progress_pair()?;
+        if let Some(id) = &self.journal.entry_state_id {
+            pins.push(pin(
+                &self.staging.join(ENTRY_STATE_FILE),
+                false,
+                Some(id),
+            )?);
+        } else if path_id(&self.staging.join(ENTRY_STATE_FILE))?.is_some() {
+            return Err("存在未登记的入口动作记录 entry-state.json，已保留".into());
+        }
+        Ok(pins)
+    }
+
+    /// Revalidate complete recovery capability and current entry evidence
+    /// while protected handles are held, immediately before an entry action.
+    pub(in crate::install) fn verify_step_preconditions(
+        &self,
+        phase: EntryStatePhase,
+        armed: Option<usize>,
+        undo_armed: Option<usize>,
+    ) -> Result<(), String> {
+        self.verify_recovery()?;
+        let es = self
+            .load_entry_state()?
+            .ok_or("缺少入口动作记录 entry-state.json，已保留")?;
+        if es.phase != phase || es.armed_step != armed || es.undo_armed_step != undo_armed {
+            return Err("入口动作记录与即将执行的步骤不一致，已停止操作".into());
+        }
+        let plan = self.build_rollback_plan()?;
+        if !plan
+            .items
+            .iter()
+            .all(|s| *s == RollbackItemState::AppliedNew)
+        {
+            return Err("入口执行前回滚能力不完整，已停止操作".into());
+        }
+        // NOTE: source movability is intentionally not re-probed here: the
+        // entry guards deliberately hold FILE_SHARE_READ pins on our own
+        // swap/target objects to prevent substitution while actions run.
+        // build_rollback_plan above already verifies undo-slot absence, owned
+        // undo directories and complete identity/evidence for every item.
+        Ok(())
     }
 
     pub(super) fn cleaning(&self) -> bool {
@@ -358,6 +460,8 @@ impl Transaction {
     }
 
     fn update_entry_state(&mut self, mut next: EntryState) -> Result<(), String> {
+        // Release our own evidence handles before any verified replacement.
+        self.step_pins.clear();
         if self.journal.format != 4 || self.cleanup_only() {
             return Err("入口动作记录阶段无效".into());
         }
@@ -385,16 +489,27 @@ impl Transaction {
         // Replace old entry-state.json strictly by verified handle, then bind
         // the new ObjectId/hash/seq into both journal.json and checkpoint.json.
         delete_verified_strict(&path, Some(&old_id), Some(&old_hash), false, true)?;
+        #[cfg(test)]
+        test_phase("entry-state-old-removed");
         move_unoccupied(&temp, &path).map_err(|e| format!("发布入口动作记录失败：{e}"))?;
         if path_id(&path)?.as_ref() != Some(&new_id) {
             return Err("入口动作记录发布后身份变化".into());
         }
+        #[cfg(test)]
+        test_phase("entry-state-replaced");
         next.seq = self.journal.entry_seq + 1;
         self.journal.entry_state_id = Some(new_id.clone());
         self.journal.entry_state_hash = Some(new_hash);
         self.journal.entry_seq = next.seq;
         self.journal.owned.insert(ENTRY_STATE_FILE.into(), new_id);
         self.persist()?;
+        // Handoff complete: re-acquire protection on the new evidence before
+        // exposing the published state to any observer/test window.
+        self.step_pins = self.pin_entry_evidence()?;
+        self.verify_recovery()?;
+        // Re-read through the hash/ID verifier before exposing the published
+        // action record to any further step or test handoff window.
+        let _ = self.load_entry_state()?;
         #[cfg(test)]
         test_phase("entry-state-persisted");
         Ok(())
@@ -831,6 +946,41 @@ impl Transaction {
     pub(in crate::install) fn pin_rollback_dirs(&self, plan: &RollbackPlan) -> Result<Vec<File>, String> {
         let j = &self.journal;
         let mut pins = Vec::new();
+        if j.format < 3 {
+            let (root_id, staging_id) = if let Some(cont) = &self.legacy {
+                (Some(&cont.witness.root_id), Some(&cont.witness.staging_id))
+            } else {
+                (j.root_id.as_ref(), j.staging_id.as_ref())
+            };
+            pins.push(pin(&self.dest, true, root_id)?);
+            pins.push(pin(&self.staging, true, staging_id)?);
+            if let Some(cont) = &self.legacy {
+                for dir in ["old", "old/licenses", "undo", "undo/licenses"] {
+                    let path = self.staging.join(dir);
+                    if path_id(&path)?.is_some() {
+                        let id = cont
+                            .witness
+                            .dirs
+                            .get(dir)
+                            .ok_or_else(|| format!("回滚保护缺少见证目录授权：{dir}"))?;
+                        pins.push(pin(&path, true, Some(id))?);
+                    }
+                }
+            } else {
+                for dir in ["old", "old/licenses", "undo", "undo/licenses"] {
+                    let path = self.staging.join(dir);
+                    if path_id(&path)?.is_some() {
+                        // Legacy records never had owned directory fields; the
+                        // witness is created before any mutation if needed.
+                        pins.push(pin(&path, true, None)?);
+                    }
+                }
+            }
+            for src in &plan.move_sources {
+                probe_movable(src)?;
+            }
+            return Ok(pins);
+        }
         pins.push(pin(&self.dest, true, j.root_id.as_ref())?);
         pins.push(pin(&self.staging, true, j.staging_id.as_ref())?);
         if plan.need_target_licenses {
@@ -1001,116 +1151,974 @@ impl Transaction {
         Ok(files)
     }
 
-    // ---- Legacy (< 3) ownership inventory (R4-D) ----
+    // ---- Legacy (< 3) immutable compatibility witness (Round 6) ----
 
-    pub(super) fn build_legacy_inventory(&self) -> Result<LegacyInventory, String> {
-        let j = &self.journal;
-        let staging_id = path_id(&self.staging)?.ok_or("旧事务目录已消失")?;
-        let root_id = path_id(&self.dest)?.ok_or("安装根目录已消失")?;
-        let mut files = BTreeMap::new();
-        let mut dirs = BTreeMap::new();
-
-        // Walk the exact staging tree and accept only files that ALREADY exist
-        // AND can be authenticated for this format < 3 record right now.
-        // journal.next, restore.tmp, checkpoint.json, plan.json are NEVER authorized.
+    /// Attach and validate an existing immutable witness when loading a
+    /// legacy record. Untouched records (no witness file) remain admissible;
+    /// binding fields without a witness or any witness mismatch are preserved.
+    pub(super) fn attach_legacy_continuity(&mut self) -> Result<(), String> {
+        if self.journal.format >= 3 || self.residue {
+            return Ok(());
+        }
+        let wpath = self.staging.join(LEGACY_WITNESS_FILE);
         let primary = self.staging.join("journal.json");
         let primary_ev = evidence(&primary)?.ok_or("旧事务缺少 journal.json")?;
+        if &serde_json::from_slice::<Journal>(&std::fs::read(&primary).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("旧事务记录损坏：{e}"))?
+            != &self.journal
+        {
+            return Err("旧事务记录内容与内存状态不符".into());
+        }
+        let Some(wev) = evidence(&wpath)? else {
+            if self.journal.legacy_witness.is_some()
+                || self.journal.legacy_origin_journal.is_some()
+            {
+                return Err("旧格式事务缺少兼容见证记录，已保留现场".into());
+            }
+            return Ok(());
+        };
+        if !self.skip_acl {
+            super::super::acl::verify_recovery_acl(&wpath)?;
+        }
+        let wbytes = fs::read(&wpath).map_err(|e| e.to_string())?;
+        let witness: LegacyWitness = serde_json::from_slice(&wbytes)
+            .map_err(|e| format!("旧格式兼容见证损坏：{e}"))?;
+        if witness.format != 1
+            || witness.transaction_id != self.journal.transaction_id
+            || super::super::identity::normalize_for_compare(&witness.install_dir)
+                != super::super::identity::normalize_for_compare(&self.dest)
+            || path_id(&self.staging)? != Some(witness.staging_id.clone())
+            || path_id(&self.dest)? != Some(witness.root_id.clone())
+        {
+            return Err("旧格式兼容见证与事务目录不匹配，已保留现场".into());
+        }
+        if super::super::driver::sha256_hex(&wbytes) != wev.hash
+            || wbytes.len() as u64 != wev.len
+        {
+            return Err("旧格式兼容见证证据不一致，已保留现场".into());
+        }
+        match (
+            &self.journal.legacy_witness,
+            &self.journal.legacy_origin_journal,
+        ) {
+            (None, None) => {
+                if primary_ev != witness.journal {
+                    return Err("旧格式事务记录与兼容见证初始绑定不符，已保留现场".into());
+                }
+            }
+            (Some(ev), Some(origin)) => {
+                if ev != &wev || origin != &witness.journal.id || primary_ev.id == witness.journal.id
+                {
+                    return Err("旧格式事务记录与兼容见证绑定无效，已保留现场".into());
+                }
+            }
+            _ => return Err("旧格式事务兼容见证绑定不完整，已保留现场".into()),
+        }
+        self.legacy = Some(LegacyContinuity {
+            witness,
+            witness_ev: wev,
+            journal_ev: primary_ev,
+        });
+        let cont = self.legacy.as_ref().unwrap();
+        self.verify_legacy_continuity(cont)
+    }
+
+    /// Validate the immutable legacy compatibility witness, its ACL/binding,
+    /// the staging inventory (allowing only consumed/absent witness objects and
+    /// owned undo slots) and the legal per-target rollback states.
+    pub(super) fn verify_legacy_continuity(
+        &self,
+        cont: &LegacyContinuity,
+    ) -> Result<(), String> {
+        let w = &cont.witness;
+        if w.format != 1
+            || w.journal_id != w.journal.id
+            || w.transaction_id != self.journal.transaction_id
+            || super::super::identity::normalize_for_compare(&w.install_dir)
+                != super::super::identity::normalize_for_compare(&self.dest)
+            || path_id(&self.staging)? != Some(w.staging_id.clone())
+            || path_id(&self.dest)? != Some(w.root_id.clone())
+        {
+            return Err("旧格式兼容见证与事务目录不匹配，已保留现场".into());
+        }
+        let wpath = self.staging.join(LEGACY_WITNESS_FILE);
+        let wev = evidence(&wpath)?.ok_or("旧格式兼容见证记录已缺失，已保留现场")?;
+        if wev != cont.witness_ev {
+            return Err("旧格式兼容见证记录内容或身份已变化，已保留现场".into());
+        }
+        if !self.skip_acl {
+            super::super::acl::verify_recovery_acl(&wpath)?;
+        }
+        let wbytes = fs::read(&wpath).map_err(|e| e.to_string())?;
+        if super::super::driver::sha256_hex(&wbytes) != cont.witness_ev.hash
+            || wbytes.len() as u64 != cont.witness_ev.len
+            || serde_json::from_slice::<LegacyWitness>(&wbytes).map_err(|e| e.to_string())? != *w
+        {
+            return Err("旧格式兼容见证记录内容与内存不一致，已保留现场".into());
+        }
+        let primary = self.staging.join("journal.json");
+        let pev = evidence(&primary)?.ok_or("旧格式事务缺少 journal.json")?;
+        if pev != cont.journal_ev {
+            return Err("旧格式事务记录在恢复期间被替换或修改，已保留现场".into());
+        }
+        let fields = (&self.journal.legacy_witness, &self.journal.legacy_origin_journal);
+        match fields {
+            (None, None) => {
+                if pev != w.journal {
+                    return Err("旧格式事务记录缺少兼容见证绑定，已保留现场".into());
+                }
+            }
+            (Some(ev), Some(origin)) => {
+                if ev != &cont.witness_ev || origin != &w.journal.id {
+                    return Err("旧格式事务记录与兼容见证绑定不一致，已保留现场".into());
+                }
+                if pev != w.journal && pev.id == w.journal.id {
+                    return Err("旧格式事务记录发布对象身份异常，已保留现场".into());
+                }
+            }
+            _ => return Err("旧格式事务兼容见证绑定不完整，已保留现场".into()),
+        }
+        if w.targets.len() != MANAGED_FILES.len() {
+            return Err("旧格式兼容见证目标清单不完整，已保留现场".into());
+        }
+        for (i, rel) in MANAGED_FILES.iter().enumerate() {
+            let t = &w.targets[i];
+            if t.relative != *rel {
+                return Err("旧格式兼容见证目标顺序无效，已保留现场".into());
+            }
+            let change = self.journal.changes.iter().find(|c| c.relative == *rel);
+            match change {
+                Some(c) => {
+                    if !t.changed
+                        || t.old_hash != c.old_hash
+                        || t.new_hash.as_deref() != Some(c.new_hash.as_str())
+                    {
+                        return Err(format!("旧格式兼容见证与事务变更不一致：{rel}"));
+                    }
+                }
+                None => {
+                    if t.changed {
+                        return Err(format!("旧格式兼容见证包含记录外变更：{rel}"));
+                    }
+                }
+            }
+        }
+        self.walk_legacy_witness(&self.staging, "", cont)?;
+        for (i, rel) in MANAGED_FILES.iter().enumerate() {
+            let t = &w.targets[i];
+            let target = self.dest.join(rel);
+            let actual = evidence(&target)?;
+            let undo_ev = evidence(&self.staging.join("undo").join(rel))?;
+            let backup = w.files.get(&format!("old/{rel}")).cloned();
+            let cleanup_or_terminal =
+                self.journal.rolled_back || self.journal.committed || self.cleaning();
+            let ok = match t.state {
+                LegacyTargetState::Unchanged => undo_ev.is_none() && actual == t.adopted,
+                LegacyTargetState::Original => {
+                    t.adopted.is_some() && undo_ev.is_none() && actual == t.adopted
+                }
+                LegacyTargetState::AppliedNew => {
+                    let adopted = t
+                        .adopted
+                        .as_ref()
+                        .ok_or_else(|| format!("旧格式见证缺少已应用目标证据：{rel}"))?;
+                    if undo_ev.as_ref().is_some_and(|u| u != adopted) {
+                        return Err(format!("旧格式撤销槽位出现外部对象：undo/{rel}"));
+                    }
+                    if actual.as_ref() == Some(adopted) && undo_ev.is_none() {
+                        true
+                    } else if actual.is_none() && undo_ev.as_ref() == Some(adopted) {
+                        true
+                    } else if t.old_hash.is_some()
+                        && backup.as_ref().is_some_and(|b| actual.as_ref() == Some(b))
+                    {
+                        true
+                    } else {
+                        t.old_hash.is_none()
+                            && actual.is_none()
+                            && undo_ev.is_none()
+                            && cleanup_or_terminal
+                    }
+                }
+                LegacyTargetState::Absent => {
+                    let mut ok = actual.is_none() && undo_ev.is_none();
+                    if t.old_hash.is_some() {
+                        if let Some(b) = &backup {
+                            if actual.as_ref() == Some(b) && undo_ev.is_none() {
+                                ok = true;
+                            }
+                        }
+                    }
+                    ok
+                }
+            };
+            if !ok {
+                return Err(format!("旧格式目标与兼容见证状态冲突：{rel}，已保留现场"));
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_legacy_witness(
+        &self,
+        base: &Path,
+        rel_prefix: &str,
+        cont: &LegacyContinuity,
+    ) -> Result<(), String> {
+        let w = &cont.witness;
+        check_path(base)?;
+        for entry in fs::read_dir(base).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            check_path(&path)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "旧格式事务文件名无效")?;
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            if ty.is_file() {
+                if rel == "journal.json" {
+                    if evidence(&path)? != Some(cont.journal_ev.clone()) {
+                        return Err("旧格式事务记录与兼容见证状态不符，已保留现场".into());
+                    }
+                } else if rel == LEGACY_WITNESS_FILE {
+                    if evidence(&path)? != Some(cont.witness_ev.clone()) {
+                        return Err("旧格式兼容见证文件身份已变化，已保留现场".into());
+                    }
+                } else if let Some(expected) = w.files.get(&rel) {
+                    let ev = evidence(&path)?.ok_or("旧格式事务对象已消失")?;
+                    if &ev != expected {
+                        return Err(format!(
+                            "旧格式对象身份或内容与兼容见证不符，已保留：{rel}"
+                        ));
+                    }
+                    if !self.skip_acl && (rel.starts_with("old/") || rel == "entries.json") {
+                        super::super::acl::verify_recovery_acl(&path)?;
+                    }
+                } else if let Some(rel_t) = rel.strip_prefix("undo/") {
+                    let idx = MANAGED_FILES
+                        .iter()
+                        .position(|r| *r == rel_t)
+                        .ok_or_else(|| format!("旧格式撤销槽位名称无效：{rel}"))?;
+                    let t = &w.targets[idx];
+                    if !(t.changed && t.state == LegacyTargetState::AppliedNew) {
+                        return Err(format!("旧格式发现未授权的撤销对象，已保留：{rel}"));
+                    }
+                    let adopted = t
+                        .adopted
+                        .as_ref()
+                        .ok_or_else(|| format!("旧格式撤销对象缺少见证证据：{rel}"))?;
+                    if evidence(&path)?.as_ref() != Some(adopted) {
+                        return Err(format!("旧格式撤销对象与见证不符，已保留：{rel}"));
+                    }
+                    if !w.dirs.contains_key("undo")
+                        || (rel_t.starts_with("licenses/") && !w.dirs.contains_key("undo/licenses"))
+                    {
+                        return Err(format!("旧格式撤销目录缺少见证授权：{rel}"));
+                    }
+                } else {
+                    return Err(format!("旧格式兼容恢复发现未授权对象，已保留：{rel}"));
+                }
+            } else if ty.is_dir() {
+                let Some(expected) = w.dirs.get(&rel) else {
+                    return Err(format!("旧格式兼容恢复发现未授权目录，已保留：{rel}"));
+                };
+                if path_id(&path)? != Some(expected.clone()) {
+                    return Err(format!("旧格式事务目录身份与见证不符，已保留：{rel}"));
+                }
+                self.walk_legacy_witness(&path, &rel, cont)?;
+            } else {
+                return Err(format!("旧格式兼容恢复发现未知类型对象，已保留：{rel}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_legacy_member(
+        &self,
+        folder: &str,
+        rel: &str,
+        key: &str,
+        ev: &FileEvidence,
+    ) -> Result<(), String> {
+        let j = &self.journal;
+        if folder == "new" {
+            let expected = j
+                .manifest
+                .iter()
+                .find(|m| m.relative == rel)
+                .map(|m| m.hash.as_str())
+                .or_else(|| {
+                    j.changes
+                        .iter()
+                        .find(|c| c.relative == rel)
+                        .map(|c| c.new_hash.as_str())
+                });
+            if expected != Some(ev.hash.as_str()) {
+                return Err(format!("旧格式事务暂存文件无法核验：{key}，已保留"));
+            }
+        } else {
+            if !j
+                .changes
+                .iter()
+                .any(|c| c.relative == rel && c.old_hash.as_deref() == Some(ev.hash.as_str()))
+            {
+                return Err(format!("旧格式事务备份文件无法核验：{key}，已保留"));
+            }
+            if !self.skip_acl {
+                super::super::acl::verify_recovery_acl(&self.staging.join(key))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_legacy_folder(
+        &self,
+        folder_path: &Path,
+        folder: &str,
+        files: &mut BTreeMap<String, FileEvidence>,
+        dirs: &mut BTreeMap<String, ObjectId>,
+    ) -> Result<(), String> {
+        for entry in fs::read_dir(folder_path).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            check_path(&path)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "旧格式事务文件名无效")?;
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            if name == "licenses" && ty.is_dir() {
+                let id = path_id(&path)?.ok_or("旧格式事务目录已消失")?;
+                if dirs.insert(format!("{folder}/licenses"), id).is_some() {
+                    return Err(format!("旧格式事务目录重复：{folder}/licenses"));
+                }
+                for child in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                    let child = child.map_err(|e| e.to_string())?;
+                    let cpath = child.path();
+                    check_path(&cpath)?;
+                    let cname = child
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| "旧格式事务文件名无效")?;
+                    let rel = format!("licenses/{cname}");
+                    if !MANAGED_FILES.contains(&rel.as_str())
+                        || !child.file_type().map_err(|e| e.to_string())?.is_file()
+                    {
+                        return Err(format!(
+                            "旧格式事务目录含未授权对象：{folder}/{rel}，已保留"
+                        ));
+                    }
+                    let key = format!("{folder}/{rel}");
+                    let ev = evidence(&cpath)?.ok_or("旧格式事务文件已消失")?;
+                    self.validate_legacy_member(folder, &rel, &key, &ev)?;
+                    if files.insert(key.clone(), ev).is_some() {
+                        return Err(format!("旧格式事务对象重复：{key}"));
+                    }
+                }
+                continue;
+            }
+            if !ty.is_file() || !MANAGED_FILES.contains(&name.as_str()) {
+                return Err(format!(
+                    "旧格式事务目录含未授权对象：{folder}/{name}，已保留"
+                ));
+            }
+            let key = format!("{folder}/{name}");
+            let ev = evidence(&path)?.ok_or("旧格式事务文件已消失")?;
+            self.validate_legacy_member(folder, &name, &key, &ev)?;
+            if files.insert(key.clone(), ev).is_some() {
+                return Err(format!("旧格式事务对象重复：{key}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_legacy_initial(
+        &self,
+    ) -> Result<
+        (
+            BTreeMap<String, FileEvidence>,
+            BTreeMap<String, ObjectId>,
+            Option<LegacyEntries>,
+        ),
+        String,
+    > {
+        let j = &self.journal;
+        let mut files = BTreeMap::new();
+        let mut dirs = BTreeMap::new();
+        let primary = self.staging.join("journal.json");
+        let pev = evidence(&primary)?.ok_or("旧事务缺少 journal.json")?;
         if !self.skip_acl {
             super::super::acl::verify_recovery_acl(&primary)?;
         }
-        let parsed: Journal = serde_json::from_slice(&fs::read(&primary).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("旧事务记录损坏：{e}"))?;
-        if &parsed != j {
+        files.insert("journal.json".into(), pev);
+        let mut entries_snapshot = None;
+        for entry in fs::read_dir(&self.staging).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            check_path(&path)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "事务文件名无效")?;
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            match name.as_str() {
+                "journal.json" => {
+                    if !ty.is_file() {
+                        return Err("旧事务记录类型无效".into());
+                    }
+                }
+                "entries.json" => {
+                    if !ty.is_file()
+                        || !(j.entries_started || j.files_started || j.entries_hash.is_some())
+                    {
+                        return Err("旧格式事务不含入口快照证据，拒绝认领 entries.json".into());
+                    }
+                    let ev = evidence(&path)?.ok_or("旧格式入口快照已消失")?;
+                    if j.entries_hash.as_ref().is_some_and(|h| h != &ev.hash) {
+                        return Err("旧格式入口快照内容与记录不符，已保留".into());
+                    }
+                    if !self.skip_acl {
+                        super::super::acl::verify_recovery_acl(&path)?;
+                    }
+                    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                    if super::super::driver::sha256_hex(&bytes) != ev.hash
+                        || bytes.len() as u64 != ev.len
+                    {
+                        return Err("旧格式入口快照证据不稳定，已保留".into());
+                    }
+                    files.insert("entries.json".into(), ev.clone());
+                    entries_snapshot = Some(LegacyEntries {
+                        evidence: ev,
+                        bytes,
+                    });
+                }
+                "new" | "old" => {
+                    if name == "old" && !(j.files_started || j.format == 0) {
+                        return Err("旧格式事务含未授权目录：old".into());
+                    }
+                    if !ty.is_dir() {
+                        return Err(format!("旧格式事务目录类型冲突：{name}"));
+                    }
+                    let id = path_id(&path)?.ok_or("旧格式事务目录已消失")?;
+                    dirs.insert(name.clone(), id);
+                    self.collect_legacy_folder(&path, &name, &mut files, &mut dirs)?;
+                }
+                _ => {
+                    return Err(format!("旧格式事务含未授权对象，已保留：{name}"));
+                }
+            }
+        }
+        Ok((files, dirs, entries_snapshot))
+    }
+
+    /// Create the immutable legacy compatibility witness before ANY mutation
+    /// (persist / rollback / cleanup). Reuses an already-validated witness.
+    pub(super) fn ensure_legacy_witness(&mut self, prepare_rollback: bool) -> Result<(), String> {
+        if self.residue || self.journal.format >= 3 {
+            return Ok(());
+        }
+        if self.legacy.is_some() {
+            self.verify_recovery()?;
+            return Ok(());
+        }
+        let wpath = self.staging.join(LEGACY_WITNESS_FILE);
+        if path_id(&wpath)?.is_some() {
+            return Err("存在未绑定的旧格式兼容见证记录，已保留现场".into());
+        }
+        self.verify_staging_tree()?;
+        let primary = self.staging.join("journal.json");
+        let primary_ev = evidence(&primary)?.ok_or("旧事务缺少 journal.json")?;
+        let parsed: Journal = serde_json::from_slice(
+            &fs::read(&primary).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("旧事务记录损坏：{e}"))?;
+        if &parsed != &self.journal {
             return Err("旧事务记录内容与内存状态不符".into());
         }
-        files.insert("journal.json".into(), (primary_ev.id, primary_ev.hash));
-
-        let entries_path = self.staging.join("entries.json");
-        if let Some(ev) = evidence(&entries_path)? {
-            if !(j.entries_started || j.files_started || j.entries_hash.is_some()) {
-                return Err("旧格式事务不含入口快照证据，拒绝认领或删除 entries.json".into());
-            }
-            if !self.skip_acl {
-                super::super::acl::verify_recovery_acl(&entries_path)?;
-            }
-            files.insert("entries.json".into(), (ev.id, ev.hash));
-        }
-
-        let allowed_folders: &[&str] = if j.files_started || j.format == 0 {
-            &["new", "old"]
-        } else {
-            &["new"]
-        };
-        for folder in allowed_folders {
-            let fdir = self.staging.join(folder);
-            if let Some(id) = path_id(&fdir)? {
-                if !fs::symlink_metadata(&fdir)
-                    .map_err(|e| e.to_string())?
-                    .is_dir()
-                {
-                    return Err(format!("旧格式事务目录类型冲突：{folder}"));
-                }
-                dirs.insert((*folder).into(), id);
-                let ldir = fdir.join("licenses");
-                if let Some(lid) = path_id(&ldir)? {
-                    if !fs::symlink_metadata(&ldir)
-                        .map_err(|e| e.to_string())?
-                        .is_dir()
-                    {
-                        return Err(format!("旧格式事务子目录类型冲突：{folder}/licenses"));
+        let staging_id = path_id(&self.staging)?.ok_or("旧事务目录已消失")?;
+        let root_id = path_id(&self.dest)?.ok_or("安装根目录已消失")?;
+        let (files, mut dirs, entries) = self.collect_legacy_initial()?;
+        let mut targets = Vec::with_capacity(MANAGED_FILES.len());
+        for rel in MANAGED_FILES {
+            let change = self.journal.changes.iter().find(|c| c.relative == *rel);
+            let adopted = evidence(&self.dest.join(rel))?;
+            let target = if let Some(change) = change {
+                let old_hash = change.old_hash.clone();
+                let new_hash = Some(change.new_hash.clone());
+                let state = match &adopted {
+                    None => LegacyTargetState::Absent,
+                    Some(ev) => {
+                        if old_hash.as_deref() == Some(ev.hash.as_str()) {
+                            LegacyTargetState::Original
+                        } else if ev.hash == change.new_hash {
+                            LegacyTargetState::AppliedNew
+                        } else {
+                            return Err(format!(
+                                "旧格式目标内容无法证明归属：{rel}，已保留现场"
+                            ));
+                        }
                     }
-                    dirs.insert(format!("{folder}/licenses"), lid);
-                }
-            }
-            for rel in MANAGED_FILES {
-                let key = format!("{folder}/{rel}");
-                let path = self.staging.join(&key);
-                let Some(ev) = evidence(&path)? else {
-                    continue;
                 };
-                match *folder {
-                    "new" => {
-                        let expected = j
-                            .manifest
-                            .iter()
-                            .find(|m| m.relative == *rel)
-                            .map(|m| m.hash.as_str())
-                            .or_else(|| {
-                                j.changes
-                                    .iter()
-                                    .find(|c| c.relative == *rel)
-                                    .map(|c| c.new_hash.as_str())
-                            });
-                        if expected != Some(ev.hash.as_str()) {
-                            return Err(format!("旧格式事务暂存文件无法核验：{key}，已保留"));
-                        }
-                    }
-                    "old" => {
-                        if !j
-                            .changes
-                            .iter()
-                            .any(|c| c.relative == *rel && c.old_hash.as_deref() == Some(ev.hash.as_str()))
-                        {
-                            return Err(format!("旧格式事务备份文件无法核验：{key}，已保留"));
-                        }
-                        if !self.skip_acl {
-                            super::super::acl::verify_recovery_acl(&path)?;
-                        }
-                    }
-                    _ => unreachable!(),
+                LegacyTarget {
+                    relative: (*rel).into(),
+                    changed: true,
+                    old_hash,
+                    new_hash,
+                    adopted: adopted.clone(),
+                    state,
                 }
-                files.insert(key, (ev.id, ev.hash));
+            } else {
+                LegacyTarget {
+                    relative: (*rel).into(),
+                    changed: false,
+                    old_hash: None,
+                    new_hash: None,
+                    adopted: adopted.clone(),
+                    state: LegacyTargetState::Unchanged,
+                }
+            };
+            targets.push(target);
+        }
+        let any_applied = prepare_rollback
+            && targets
+                .iter()
+                .any(|t| t.changed && t.state == LegacyTargetState::AppliedNew);
+        let any_licenses = prepare_rollback
+            && targets.iter().any(|t| {
+                t.changed
+                    && t.state == LegacyTargetState::AppliedNew
+                    && t.relative.starts_with("licenses/")
+            });
+        let mut created: Vec<(PathBuf, ObjectId)> = Vec::new();
+        let skip_acl = self.skip_acl;
+        let build = (|| -> Result<(FileEvidence, LegacyWitness), String> {
+            if any_applied {
+                for (key, needed) in [("undo", true), ("undo/licenses", any_licenses)] {
+                    if !needed {
+                        continue;
+                    }
+                    let path = self.staging.join(key);
+                    check_path(&path)?;
+                    if path.exists() {
+                        return Err(format!(
+                            "旧格式回滚目录已存在，无法证明归属，已保留现场：{key}"
+                        ));
+                    }
+                    if skip_acl {
+                        fs::create_dir(&path).map_err(|e| e.to_string())?;
+                    } else {
+                        super::super::acl::create_new_secure_dir(
+                            &path,
+                            super::super::acl::recovery_sddl(),
+                        )?;
+                        super::super::acl::verify_recovery_acl(&path)?;
+                    }
+                    let id = path_id(&path)?.ok_or("新建旧格式回滚目录已消失")?;
+                    dirs.insert(key.to_string(), id.clone());
+                    created.push((path, id));
+                }
+            }
+            let witness = LegacyWitness {
+                format: 1,
+                transaction_id: self.journal.transaction_id.clone(),
+                install_dir: self.dest.clone(),
+                staging_id: staging_id.clone(),
+                root_id: root_id.clone(),
+                journal_id: primary_ev.id.clone(),
+                journal: primary_ev.clone(),
+                files: files.clone(),
+                dirs: dirs.clone(),
+                entries: entries.clone(),
+                targets: targets.clone(),
+            };
+            let bytes = serde_json::to_vec_pretty(&witness).map_err(|e| e.to_string())?;
+            let mut file = new_recovery_file(&wpath, skip_acl)?;
+            let wid = object_id(&file)?;
+            if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                drop(file);
+                let _ = delete_verified(&wpath, Some(&wid), None, false);
+                return Err(format!("旧格式兼容见证写入失败：{error}"));
+            }
+            drop(file);
+            if !skip_acl {
+                if let Err(error) = super::super::acl::verify_recovery_acl(&wpath) {
+                    let _ = delete_verified(&wpath, Some(&wid), None, false);
+                    return Err(error);
+                }
+            }
+            let ev = evidence(&wpath)?.ok_or("旧格式兼容见证写入后消失")?;
+            if ev.id != wid
+                || ev.len != bytes.len() as u64
+                || ev.hash != super::super::driver::sha256_hex(&bytes)
+            {
+                let _ = delete_verified(&wpath, Some(&wid), None, false);
+                return Err("旧格式兼容见证发布后核验失败，已保留现场".into());
+            }
+            Ok((ev, witness))
+        })();
+        match build {
+            Ok((ev, witness)) => {
+                self.legacy = Some(LegacyContinuity {
+                    witness,
+                    witness_ev: ev,
+                    journal_ev: primary_ev,
+                });
+                #[cfg(test)]
+                test_phase("legacy-witness-created");
+                Ok(())
+            }
+            Err(error) => {
+                for (path, id) in created.into_iter().rev() {
+                    let _ = delete_verified(&path, Some(&id), None, true);
+                }
+                Err(error)
             }
         }
-        let inv = LegacyInventory {
-            files,
-            dirs,
-            staging_id,
-            root_id,
+    }
+
+    /// Publish a legacy journal without ever replacing an existing object in
+    /// place. The witness binds the original journal identity and hash; a
+    /// foreign/changed primary stops the publish before deletion.
+    pub(super) fn persist_legacy(&mut self) -> Result<(), String> {
+        let prepare_rollback = !self.journal.committed && !self.journal.rolled_back;
+        self.ensure_legacy_witness(prepare_rollback)?;
+        self.verify_recovery()?;
+        let (wev, origin, cur_ev) = {
+            let cont = self.legacy.as_ref().ok_or("缺少旧格式兼容见证")?;
+            (
+                cont.witness_ev.clone(),
+                cont.witness.journal.id.clone(),
+                cont.journal_ev.clone(),
+            )
         };
-        // Ensure zero unexpected items currently exist anywhere under staging.
+        self.journal.legacy_witness = Some(wev);
+        self.journal.legacy_origin_journal = Some(origin);
+        let bytes = serde_json::to_vec_pretty(&self.journal).map_err(|e| e.to_string())?;
+        let next = self.staging.join("journal.next");
+        let primary = self.staging.join("journal.json");
+        check_path(&next)?;
+        if path_id(&next)?.is_some() {
+            return Err("旧格式日志临时文件已存在，拒绝覆盖，已保留现场".into());
+        }
+        let mut file = new_recovery_file(&next, self.skip_acl)?;
+        let next_id = object_id(&file)?;
+        #[cfg(test)]
+        test_phase("primary-created");
+        if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            return Err(format!("旧格式日志写入失败，已保留现场：{error}"));
+        }
+        drop(file);
+        if !self.skip_acl {
+            super::super::acl::verify_recovery_acl(&next)?;
+        }
+        let next_ev = evidence(&next)?.ok_or("旧格式日志临时文件写入后消失")?;
+        if next_ev.id != next_id
+            || next_ev.len != bytes.len() as u64
+            || next_ev.hash != super::super::driver::sha256_hex(&bytes)
+        {
+            return Err("旧格式日志临时文件核验失败，已保留现场".into());
+        }
+        let disk_ev = evidence(&primary)?.ok_or("旧格式主日志缺失，已保留现场")?;
+        if disk_ev != cur_ev {
+            return Err("旧格式主日志在发布期间被替换或修改，已保留现场".into());
+        }
+        delete_verified_strict(
+            &primary,
+            Some(&cur_ev.id),
+            Some(&cur_ev.hash),
+            false,
+            true,
+        )?;
+        #[cfg(test)]
+        test_phase("legacy-primary-removed");
+        move_unoccupied(&next, &primary)
+            .map_err(|e| format!("旧格式日志发布失败，已保留现场：{e}"))?;
+        let published = evidence(&primary)?.ok_or("旧格式主日志发布后消失")?;
+        if published != next_ev {
+            return Err("旧格式日志发布后核验失败，已保留现场".into());
+        }
+        self.legacy.as_mut().unwrap().journal_ev = published;
+        #[cfg(test)]
+        test_phase("legacy-persist-published");
+        self.verify_recovery()?;
+        Ok(())
+    }
+
+    pub(super) fn legacy_inventory_from_witness(
+        &self,
+        cont: &LegacyContinuity,
+    ) -> Result<LegacyInventory, String> {
+        let w = &cont.witness;
+        let mut files = BTreeMap::new();
+        for (key, ev) in &w.files {
+            files.insert(key.clone(), (ev.id.clone(), ev.hash.clone()));
+        }
+        files.insert(
+            "journal.json".into(),
+            (cont.journal_ev.id.clone(), cont.journal_ev.hash.clone()),
+        );
+        files.insert(
+            LEGACY_WITNESS_FILE.into(),
+            (cont.witness_ev.id.clone(), cont.witness_ev.hash.clone()),
+        );
+        for t in &w.targets {
+            if t.changed && t.state == LegacyTargetState::AppliedNew {
+                let undo = self.staging.join("undo").join(&t.relative);
+                if let Some(ev) = evidence(&undo)? {
+                    let adopted = t
+                        .adopted
+                        .as_ref()
+                        .ok_or_else(|| format!("旧格式撤销对象缺少见证：{}", t.relative))?;
+                    if &ev != adopted {
+                        return Err(format!("旧格式撤销对象与见证不符：undo/{}", t.relative));
+                    }
+                    files.insert(format!("undo/{}", t.relative), (ev.id, ev.hash));
+                }
+            }
+        }
+        Ok(LegacyInventory {
+            files,
+            dirs: w.dirs.clone(),
+            staging_id: w.staging_id.clone(),
+            root_id: w.root_id.clone(),
+        })
+    }
+
+    pub(super) fn build_legacy_inventory(&self) -> Result<LegacyInventory, String> {
+        let cont = self
+            .legacy
+            .as_ref()
+            .ok_or("缺少旧格式兼容见证，拒绝建立清理清单")?;
+        let inv = self.legacy_inventory_from_witness(cont)?;
         self.verify_legacy_remaining(&inv, &BTreeSet::new(), &BTreeSet::new())?;
         Ok(inv)
+    }
+
+    fn verify_legacy_undo_dir(&self, rel: &str, w: &LegacyWitness) -> Result<(), String> {
+        let keys: &[&str] = if rel.starts_with("licenses/") {
+            &["undo", "undo/licenses"]
+        } else {
+            &["undo"]
+        };
+        for key in keys {
+            let expected = w
+                .dirs
+                .get(*key)
+                .ok_or_else(|| format!("缺少兼容见证授权的回滚目录：{key}"))?;
+            let path = self.staging.join(key);
+            if path_id(&path)?.as_ref() != Some(expected) {
+                return Err(format!("回滚目录身份与兼容见证不符：{key}"));
+            }
+            if !fs::symlink_metadata(&path)
+                .map_err(|e| e.to_string())?
+                .is_dir()
+            {
+                return Err(format!("回滚目录类型冲突：{key}"));
+            }
+            if !self.skip_acl {
+                super::super::acl::verify_recovery_acl(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Legacy rollback from the immutable witness: preflight ALL items before
+    /// any move, then move target -> undo/<rel> (unoccupied) and old/<rel> ->
+    /// target (unoccupied). Never uses REPLACE_EXISTING or restore.tmp.
+    pub(super) fn rollback_legacy_files(&mut self) -> Result<(), String> {
+        self.ensure_legacy_witness(true)?;
+        self.verify_recovery()?;
+        let cont = self.legacy.clone().ok_or("缺少旧格式兼容见证")?;
+        let w = &cont.witness;
+        enum LegacyAction {
+            MoveTargetThenBackup(FileEvidence, Option<FileEvidence>),
+            MoveBackup(FileEvidence),
+        }
+        let mut actions: Vec<(usize, LegacyAction)> = Vec::new();
+        for (i, rel) in MANAGED_FILES.iter().enumerate().rev() {
+            let t = &w.targets[i];
+            if !t.changed {
+                continue;
+            }
+            let target = self.dest.join(rel);
+            let undo = self.staging.join("undo").join(rel);
+            let backup_key = format!("old/{rel}");
+            let backup_ev = w.files.get(&backup_key).cloned();
+            let actual = evidence(&target)?;
+            let undo_ev = evidence(&undo)?;
+            match t.state {
+                LegacyTargetState::Original => continue,
+                LegacyTargetState::Unchanged => continue,
+                LegacyTargetState::AppliedNew => {
+                    let adopted = t
+                        .adopted
+                        .clone()
+                        .ok_or_else(|| format!("旧格式目标缺少见证证据：{rel}"))?;
+                    if let (Some(old_hash), Some(backup)) = (&t.old_hash, &backup_ev) {
+                        if actual.as_ref() == Some(backup) && &backup.hash == old_hash {
+                            continue;
+                        }
+                    }
+                    if t.old_hash.is_none() && actual.is_none() {
+                        continue;
+                    }
+                    if t.old_hash.is_some() {
+                        let backup = backup_ev
+                            .clone()
+                            .ok_or_else(|| format!("缺少可核验的旧副本：old/{rel}"))?;
+                        if t.old_hash.as_deref() != Some(backup.hash.as_str()) {
+                            return Err(format!("旧副本摘要与事务记录不符：old/{rel}"));
+                        }
+                        let backup_path = self.staging.join(&backup_key);
+                        let disk_backup = evidence(&backup_path)?
+                            .ok_or_else(|| format!("缺少可核验的旧副本：old/{rel}"))?;
+                        if disk_backup != backup {
+                            return Err(format!("旧副本身份或内容已变化：old/{rel}"));
+                        }
+                        if actual.as_ref() == Some(&adopted) && undo_ev.is_none() {
+                            if path_id(&undo)?.is_some() {
+                                return Err(format!("目标槽位已被占用，拒绝覆盖：undo/{rel}"));
+                            }
+                            self.verify_legacy_undo_dir(rel, w)?;
+                            probe_movable(&target)?;
+                            probe_movable(&backup_path)?;
+                            actions.push((
+                                i,
+                                LegacyAction::MoveTargetThenBackup(
+                                    adopted.clone(),
+                                    Some(backup),
+                                ),
+                            ));
+                        } else if actual.is_none() && undo_ev.as_ref() == Some(&adopted) {
+                            if path_id(&target)?.is_some() {
+                                return Err(format!("恢复目标槽位已被占用：{rel}"));
+                            }
+                            probe_movable(&backup_path)?;
+                            actions.push((i, LegacyAction::MoveBackup(backup)));
+                        } else {
+                            return Err(format!("逆向恢复状态冲突：{rel}，已保留全部现场"));
+                        }
+                    } else {
+                        if actual.as_ref() != Some(&adopted) || undo_ev.is_some() {
+                            return Err(format!("逆向恢复状态冲突：{rel}，已保留全部现场"));
+                        }
+                        if path_id(&undo)?.is_some() {
+                            return Err(format!("目标槽位已被占用，拒绝覆盖：undo/{rel}"));
+                        }
+                        self.verify_legacy_undo_dir(rel, w)?;
+                        probe_movable(&target)?;
+                        actions.push((i, LegacyAction::MoveTargetThenBackup(adopted, None)));
+                    }
+                }
+                LegacyTargetState::Absent => {
+                    if let (Some(old_hash), Some(backup)) = (&t.old_hash, &backup_ev) {
+                        if &backup.hash != old_hash {
+                            return Err(format!("旧副本摘要与事务记录不符：old/{rel}"));
+                        }
+                        let backup_path = self.staging.join(&backup_key);
+                        let disk_backup = evidence(&backup_path)?
+                            .ok_or_else(|| format!("缺少可核验的旧副本：old/{rel}"))?;
+                        if disk_backup != *backup {
+                            return Err(format!("旧副本身份或内容已变化：old/{rel}"));
+                        }
+                        if actual.is_none() && undo_ev.is_none() {
+                            if path_id(&target)?.is_some() {
+                                return Err(format!("恢复目标槽位已被占用：{rel}"));
+                            }
+                            probe_movable(&backup_path)?;
+                            actions.push((i, LegacyAction::MoveBackup(backup.clone())));
+                        } else if actual.as_ref() == Some(backup) && undo_ev.is_none() {
+                            continue;
+                        } else {
+                            return Err(format!("逆向恢复状态冲突：{rel}，已保留全部现场"));
+                        }
+                    } else if t.old_hash.is_none() && actual.is_none() && undo_ev.is_none() {
+                        continue;
+                    } else {
+                        return Err(format!("逆向恢复状态冲突：{rel}，已保留全部现场"));
+                    }
+                }
+            }
+        }
+        for (i, action) in actions {
+            let rel = MANAGED_FILES[i];
+            let target = self.dest.join(rel);
+            let undo = self.staging.join("undo").join(rel);
+            let backup_path = self.staging.join("old").join(rel);
+            match action {
+                LegacyAction::MoveTargetThenBackup(expected, backup) => {
+                    #[cfg(test)]
+                    test_phase(&format!("rollback-before-move-{rel}"));
+                    self.verify_legacy_undo_dir(rel, w)?;
+                    let actual = evidence(&target)?
+                        .ok_or_else(|| format!("恢复前目标已消失：{rel}"))?;
+                    if actual != expected || evidence(&undo)?.is_some() {
+                        return Err(format!("恢复前目标或撤销槽位已改变：{rel}，已保留现场"));
+                    }
+                    move_unoccupied(&target, &undo)
+                        .map_err(|e| format!("保全待恢复目标 {rel}：{e}"))?;
+                    if evidence(&undo)?.as_ref() != Some(&expected) {
+                        return Err(format!("恢复换出对象核验失败：{rel}，已保留现场"));
+                    }
+                    #[cfg(test)]
+                    test_phase(&format!("rollback-target-displaced-{rel}"));
+                    if let Some(backup) = backup {
+                        let bev = evidence(&backup_path)?
+                            .ok_or_else(|| format!("恢复前旧副本已消失：old/{rel}"))?;
+                        if bev != backup {
+                            return Err(format!("旧副本在恢复前发生变化：old/{rel}"));
+                        }
+                        if path_id(&target)?.is_some() {
+                            return Err(format!("恢复目标槽位出现未知对象：{rel}"));
+                        }
+                        move_unoccupied(&backup_path, &target)
+                            .map_err(|e| format!("恢复 {rel} 失败：{e}"))?;
+                        if evidence(&target)?.as_ref() != Some(&backup) {
+                            return Err(format!("恢复后目标核验失败：{rel}"));
+                        }
+                    }
+                }
+                LegacyAction::MoveBackup(backup) => {
+                    #[cfg(test)]
+                    test_phase(&format!("rollback-before-move-{rel}"));
+                    let bev = evidence(&backup_path)?
+                        .ok_or_else(|| format!("恢复前旧副本已消失：old/{rel}"))?;
+                    if bev != backup {
+                        return Err(format!("旧副本在恢复前发生变化：old/{rel}"));
+                    }
+                    if path_id(&target)?.is_some() {
+                        return Err(format!("恢复目标槽位出现未知对象：{rel}"));
+                    }
+                    move_unoccupied(&backup_path, &target)
+                        .map_err(|e| format!("恢复 {rel} 失败：{e}"))?;
+                    if evidence(&target)?.as_ref() != Some(&backup) {
+                        return Err(format!("恢复后目标核验失败：{rel}"));
+                    }
+                }
+            }
+            #[cfg(test)]
+            test_phase(&format!("rollback-after-{rel}"));
+        }
+        for (i, rel) in MANAGED_FILES.iter().enumerate() {
+            let t = &w.targets[i];
+            if !t.changed {
+                continue;
+            }
+            let actual = evidence(&self.dest.join(rel))?;
+            match (&t.old_hash, &actual) {
+                (Some(old_hash), Some(ev)) if &ev.hash == old_hash => {}
+                (None, None) => {}
+                _ => return Err(format!("恢复后前态不一致：{rel}")),
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn verify_legacy_remaining(
@@ -1147,14 +2155,17 @@ impl Transaction {
                 };
                 let ty = entry.file_type().map_err(|e| e.to_string())?;
                 if ty.is_file() {
-                    let Some((expected_id, _)) = inv.files.get(&rel) else {
+                    let Some((expected_id, expected_hash)) = inv.files.get(&rel) else {
                         return Err(format!("旧格式清理发现未授权对象，已保留：{rel}"));
                     };
                     if consumed_files.contains(&rel) {
                         return Err(format!("已消费旧格式位置出现新对象，已保留：{rel}"));
                     }
-                    if path_id(&path)?.as_ref() != Some(expected_id) {
-                        return Err(format!("旧格式对象身份在清理期间被替换，已保留：{rel}"));
+                    let ev = evidence(&path)?.ok_or("旧格式清理对象已消失")?;
+                    if &ev.id != expected_id || &ev.hash != expected_hash {
+                        return Err(format!(
+                            "旧格式对象身份或内容在清理期间被替换，已保留：{rel}"
+                        ));
                     }
                 } else if ty.is_dir() {
                     let Some(expected_id) = inv.dirs.get(&rel) else {

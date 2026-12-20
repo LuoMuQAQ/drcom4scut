@@ -1,7 +1,7 @@
 //! Same-volume file transaction. Unverified legacy backups are never adopted.
 
 mod lifecycle;
-use lifecycle::RollbackPlan;
+use lifecycle::{RollbackPlan, LEGACY_WITNESS_FILE};
 pub(in crate::install) use lifecycle::{
     EntryExpectation, EntryGuards, EntryObserver, EntryStatePhase, RollbackItemState,
 };
@@ -100,6 +100,12 @@ struct Journal {
     entry_state_hash: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     entry_seq: u64,
+    /// Legacy (<3) compatibility continuity: evidence of legacy-state.json and
+    /// the identity of the original journal this witness was bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_witness: Option<FileEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_origin_journal: Option<ObjectId>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -258,6 +264,15 @@ pub struct Transaction {
     skip_acl: bool,
     residue: bool,
     commit_uncertain: bool,
+    /// Protection handles for the current entry-action evidence
+    /// (journal.json/checkpoint.json/entry-state.json). Held continuously
+    /// between publication and the next action; released only for our own
+    /// verified state transition or terminal cleanup.
+    step_pins: Vec<std::fs::File>,
+    /// Immutable legacy compatibility witness and current journal evidence.
+    legacy: Option<lifecycle::LegacyContinuity>,
+    /// Digest of the last durably published progress pair (format >= 3).
+    progress_hash: Option<String>,
 }
 
 fn check_path(path: &Path) -> Result<(), String> {
@@ -448,10 +463,15 @@ impl Transaction {
                 entry_state_id: None,
                 entry_state_hash: None,
                 entry_seq: 0,
+                legacy_witness: None,
+                legacy_origin_journal: None,
             },
             skip_acl,
             residue: false,
             commit_uncertain: false,
+            step_pins: Vec::new(),
+            legacy: None,
+            progress_hash: None,
         };
         if let Err(error) = tx.persist() {
             return Err(format!("初始化事务失败：{error}；准备材料已保留供重试"));
@@ -465,8 +485,12 @@ impl Transaction {
     }
 
     fn persist(&mut self) -> Result<(), String> {
+        self.step_pins.clear();
         if self.journal.format >= 3 && path_id(&self.staging)? != self.journal.staging_id {
             return Err("事务目录对象已变化，已保留现场".into());
+        }
+        if self.journal.format < 3 && !self.residue {
+            return self.persist_legacy();
         }
         let next = self.staging.join("journal.next");
         check_path(&next)?;
@@ -499,6 +523,11 @@ impl Transaction {
         } else {
             None
         };
+        if let Some(expected) = &self.progress_hash {
+            if old_hash.as_ref() != Some(expected) {
+                return Err("事务日志内容在交接窗口被修改，已保留现场".into());
+            }
+        }
         let mut journal_file = new_recovery_file(&next, self.skip_acl)?;
         #[cfg(test)]
         test_phase("primary-created");
@@ -587,6 +616,9 @@ impl Transaction {
         } else {
             replace_file(&next, &primary).map_err(|e| e.to_string())?;
         }
+        if self.journal.format >= 3 {
+            self.progress_hash = Some(super::driver::sha256_hex(&bytes));
+        }
         #[cfg(test)]
         if self
             .staging
@@ -673,6 +705,87 @@ impl Transaction {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("无法核验事务记录：{error}")),
         };
+        if !journal_exists && path_id(&staging.join("journal.next"))?.is_some() {
+            return Err("旧格式日志发布未完成（仅剩 journal.next），已保留现场".into());
+        }
+        if (prefix == CLEANING_COMMITTED || prefix == CLEANING_ROLLED_BACK) && !journal_exists {
+            let wpath = staging.join(LEGACY_WITNESS_FILE);
+            if let Some(wev) = evidence(&wpath)? {
+                if !skip_acl {
+                    super::acl::verify_recovery_acl(&wpath)?;
+                }
+                let wbytes = std::fs::read(&wpath).map_err(|e| e.to_string())?;
+                let witness: lifecycle::LegacyWitness =
+                    serde_json::from_slice(&wbytes).map_err(|e| format!("旧格式兼容见证损坏：{e}"))?;
+                if witness.format != 1
+                    || witness.transaction_id != id
+                    || identity::normalize_for_compare(dest)
+                        != identity::normalize_for_compare(&witness.install_dir)
+                    || path_id(&staging)? != Some(witness.staging_id.clone())
+                    || path_id(dest)? != Some(witness.root_id.clone())
+                {
+                    return Err("旧格式兼容见证与清理目录不匹配，已保留现场".into());
+                }
+                if super::driver::sha256_hex(&wbytes) != wev.hash
+                    || wbytes.len() as u64 != wev.len
+                    || wev.id != path_id(&wpath)?.ok_or("旧格式兼容见证已消失")?
+                {
+                    return Err("旧格式兼容见证证据不一致，已保留现场".into());
+                }
+                check_tree(&staging, &[LEGACY_WITNESS_FILE])?;
+                return Ok(Some(Self {
+                    dest: dest.to_path_buf(),
+                    staging,
+                    skip_acl,
+                    residue: true,
+                    commit_uncertain: false,
+                    step_pins: Vec::new(),
+                    progress_hash: None,
+                    legacy: Some(lifecycle::LegacyContinuity {
+                        witness: witness.clone(),
+                        witness_ev: wev,
+                        journal_ev: witness.journal,
+                    }),
+                    journal: Journal {
+                        format: 2,
+                        transaction_id: id.into(),
+                        install_dir: dest.to_path_buf(),
+                        version: super::APP_VERSION.into(),
+                        previous: None,
+                        next: None,
+                        data_sid: None,
+                        entries_started: witness.entries.is_some(),
+                        root_created: false,
+                        root_before_dacl: None,
+                        changes: Vec::new(),
+                        created_dirs: Vec::new(),
+                        committed: prefix == CLEANING_COMMITTED,
+                        rolled_back: prefix == CLEANING_ROLLED_BACK,
+                        entries_completed: false,
+                        files_started: true,
+                        manifest: Vec::new(),
+                        before: Vec::new(),
+                        owned: BTreeMap::new(),
+                        directory_ids: BTreeMap::new(),
+                        entries_hash: None,
+                        entries_restored: false,
+                        root_id: Some(witness.root_id),
+                        licenses_before: None,
+                        upgrade_dacl: None,
+                        old_dacls: Vec::new(),
+                        staging_id: Some(witness.staging_id),
+                        seal_id: None,
+                        terminal_entries: None,
+                        target_acls: BTreeMap::new(),
+                        entry_state_id: None,
+                        entry_state_hash: None,
+                        entry_seq: 0,
+                        legacy_witness: None,
+                        legacy_origin_journal: None,
+                    },
+                }));
+            }
+        }
         // An unpublished directory has never touched application files. An
         // empty cleanup directory has already lost its last recovery record.
         // Both require a trusted private directory and a strict content check.
@@ -684,6 +797,9 @@ impl Transaction {
                 skip_acl,
                 residue: true,
                 commit_uncertain: false,
+                step_pins: Vec::new(),
+                legacy: None,
+                progress_hash: None,
                 journal: Journal {
                     format: 2,
                     transaction_id: id.into(),
@@ -718,6 +834,8 @@ impl Transaction {
                     entry_state_id: None,
                     entry_state_hash: None,
                     entry_seq: 0,
+                    legacy_witness: None,
+                    legacy_origin_journal: None,
                 },
             }));
         }
@@ -793,6 +911,9 @@ impl Transaction {
                 skip_acl,
                 residue: true,
                 commit_uncertain: false,
+                step_pins: Vec::new(),
+                legacy: None,
+                progress_hash: None,
             }));
         }
         let next = journal.next.as_ref().ok_or("事务缺少预期安装身份")?;
@@ -895,14 +1016,26 @@ impl Transaction {
         {
             return Err("新装事务包含未知旧文件，无法安全恢复".into());
         }
-        let tx = Self {
+        let mut tx = Self {
             dest: dest.to_path_buf(),
             staging,
             journal,
             skip_acl,
             residue: prefix == PREPARING,
             commit_uncertain: false,
+            step_pins: Vec::new(),
+            legacy: None,
+            progress_hash: None,
         };
+        if tx.journal.format >= 3 && !tx.residue {
+            let cp = tx.staging.join("checkpoint.json");
+            if let Ok(bytes) = std::fs::read(&cp) {
+                tx.progress_hash = Some(super::driver::sha256_hex(&bytes));
+            }
+        }
+        if tx.journal.format < 3 {
+            tx.attach_legacy_continuity()?;
+        }
         if tx.residue {
             if tx.journal.entries_started
                 || tx.journal.files_started
@@ -1026,11 +1159,15 @@ impl Transaction {
         self.persist()?;
         #[cfg(test)]
         test_phase("entry-intent");
-        let progress = self.pin_progress_pair()?;
+        self.verify_recovery()?;
+        // Hold the complete current action evidence continuously: progress
+        // pair + entry-state.json. The pins survive every test/observation
+        // window and are only handed off inside update_entry_state.
+        self.step_pins = self.pin_entry_evidence()?;
         self.verify_recovery()?;
         #[cfg(test)]
         test_phase("entry-before-write");
-        Ok(EntryGuards { material, progress })
+        Ok(EntryGuards { material, progress: Vec::new() })
     }
 
     pub(super) fn complete_entries(&mut self, entries: &dyn EntryObserver) -> Result<(), String> {
@@ -1063,7 +1200,19 @@ impl Transaction {
             if self.modern() {
                 self.verify_owned_if_present(&path)?;
             }
-            std::fs::read(path).map_err(|e| e.to_string())?
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            if !self.modern() {
+                if let Some(cont) = &self.legacy {
+                    if let Some(entries) = &cont.witness.entries {
+                        if super::driver::sha256_hex(&bytes) != entries.evidence.hash
+                            || bytes.len() as u64 != entries.evidence.len
+                        {
+                            return Err("旧格式入口快照与兼容见证不符，已保留现场".into());
+                        }
+                    }
+                }
+            }
+            bytes
         } else if self.modern() && self.cleaning() && (j.committed || j.rolled_back) {
             // During terminal cleanup entries.json is consumed before the
             // progress pair. Recheck the terminal copy against the frozen hash.
@@ -1071,6 +1220,26 @@ impl Transaction {
                 return Ok(None);
             };
             bytes.clone()
+        } else if !self.modern()
+            && self.cleaning()
+            && (j.committed || j.rolled_back)
+            && self.legacy.is_some()
+        {
+            // Legacy cleanup keeps the immutable witness snapshot as the
+            // terminal entry credential after entries.json itself is consumed.
+            let Some(entries) = self
+                .legacy
+                .as_ref()
+                .and_then(|cont| cont.witness.entries.as_ref())
+            else {
+                return Ok(None);
+            };
+            if super::driver::sha256_hex(&entries.bytes) != entries.evidence.hash
+                || entries.bytes.len() as u64 != entries.evidence.len
+            {
+                return Err("旧格式兼容见证中的入口快照证据不一致".into());
+            }
+            entries.bytes.clone()
         } else {
             return Ok(None);
         };
@@ -1474,6 +1643,7 @@ impl Transaction {
     /// Restore only bytes that still match this transaction's recorded change.
     /// A failed rollback leaves the journal and all old copies for recovery.
     pub(super) fn rollback(&mut self, entries: &dyn EntryObserver) -> Result<(), String> {
+        self.step_pins.clear();
         if self.journal.committed {
             return Err("事务已提交，不能回滚".into());
         }
@@ -1482,6 +1652,9 @@ impl Transaction {
         }
         if self.residue || self.journal.rolled_back {
             return self.cleanup(entries);
+        }
+        if self.journal.format < 3 {
+            self.ensure_legacy_witness(true)?;
         }
         self.rollback_files()?;
         if let Some(sddl) = &self.journal.root_before_dacl {
@@ -1507,7 +1680,7 @@ impl Transaction {
         self.cleanup(entries)
     }
 
-    pub(super) fn rollback_files(&self) -> Result<(), String> {
+    pub(super) fn rollback_files(&mut self) -> Result<(), String> {
         if self.journal.committed {
             return Err("事务已提交，不能回滚".into());
         }
@@ -1520,85 +1693,7 @@ impl Transaction {
             let _dir_pins = self.pin_rollback_dirs(&plan)?;
             self.rollback_frozen_files(&plan)?;
         } else {
-            for change in self.journal.changes.iter().rev() {
-                if !MANAGED_FILES.contains(&change.relative.as_str()) {
-                    return Err("事务路径无效".into());
-                }
-                let target = self.dest.join(&change.relative);
-                let actual = hash_file(&target)?;
-                if actual == change.old_hash {
-                    continue;
-                }
-                if actual.is_some() && actual.as_ref() != Some(&change.new_hash) {
-                    return Err(format!("目标已经改变，无法安全恢复：{}", target.display()));
-                }
-                if let Some(expected) = &change.old_hash {
-                    let backup = self.staging.join("old").join(&change.relative);
-                    if !self.skip_acl {
-                        super::acl::verify_recovery_acl(&backup)?;
-                    }
-                    if hash_file(&backup)?.as_ref() != Some(expected) {
-                        return Err("恢复副本无法核验".into());
-                    }
-                    let restore = self.staging.join("restore.tmp");
-                    let tmp_id = durable_write(
-                        &restore,
-                        &std::fs::read(&backup).map_err(|e| e.to_string())?,
-                        self.skip_acl,
-                    )?;
-                    let result = (|| -> Result<(), String> {
-                        if !self.skip_acl {
-                            super::acl::apply_install_tree(&restore)?;
-                        }
-                        if path_id(&restore)?.as_ref() != Some(&tmp_id)
-                            || hash_file(&restore)?.as_ref() != Some(expected)
-                            || hash_file(&target)? != actual
-                        {
-                            return Err(format!("恢复目标或副本已经改变：{}", target.display()));
-                        }
-                        if actual.is_some() {
-                            let moved = self.staging.join("new").join(&change.relative);
-                            if moved.exists() || !moved.parent().is_some_and(Path::is_dir) {
-                                return Err(format!(
-                                    "旧格式事务缺少可安全换出目标的位置：{}",
-                                    change.relative
-                                ));
-                            }
-                            move_unoccupied(&target, &moved)
-                                .map_err(|e| format!("旧格式恢复换出失败：{e}"))?;
-                            if hash_file(&moved)? != actual {
-                                let _ = move_unoccupied(&moved, &target);
-                                return Err(format!("旧格式恢复目标已变化：{}", change.relative));
-                            }
-                        }
-                        move_unoccupied(&restore, &target)
-                            .map_err(|e| format!("恢复 {} 失败：{e}", target.display()))
-                    })();
-                    if let Err(err) = result {
-                        // Only remove the restore.tmp whose exclusive creation succeeded above.
-                        let _ = delete_verified_strict(
-                            &restore,
-                            Some(&tmp_id),
-                            Some(expected),
-                            false,
-                            false,
-                        );
-                        return Err(err);
-                    }
-                } else {
-                    if hash_file(&target)? != actual {
-                        return Err(format!("恢复目标已经改变：{}", target.display()));
-                    }
-                    let moved = self.staging.join("new").join(&change.relative);
-                    move_unoccupied(&target, &moved).map_err(|e| e.to_string())?;
-                    if hash_file(&moved)? != actual {
-                        let _ = move_unoccupied(&moved, &target);
-                        return Err(format!("旧格式恢复目标已变化：{}", change.relative));
-                    }
-                }
-                #[cfg(test)]
-                test_phase(&format!("rollback-after-{}", change.relative));
-            }
+            self.rollback_legacy_files()?;
         }
         for relative in self.journal.created_dirs.iter().rev() {
             let path = self.dest.join(relative);
@@ -1759,6 +1854,22 @@ impl Transaction {
     pub fn verify_recovery(&self) -> Result<(), String> {
         if self.residue {
             return Ok(());
+        }
+        if self.journal.format < 3 {
+            if let Some(cont) = &self.legacy {
+                self.verify_legacy_continuity(cont)?;
+                if !self.journal.rolled_back && !self.journal.committed {
+                    for relative in &self.journal.created_dirs {
+                        if self.dest.join(relative).exists() {
+                            return Err(format!(
+                                "旧格式事务无法核验新建目录归属：{}",
+                                relative.display()
+                            ));
+                        }
+                    }
+                }
+                return Ok(());
+            }
         }
         self.verify_staging_tree()?;
         if self.journal.format < 3 {
@@ -1953,6 +2064,11 @@ impl Transaction {
     /// Path whitelist and object ownership are independent: a failed exclusive
     /// create never grants permission to consume an existing object.
     fn verify_staging_tree(&self) -> Result<(), String> {
+        if self.journal.format < 3 {
+            if let Some(cont) = &self.legacy {
+                return self.verify_legacy_continuity(cont);
+            }
+        }
         let mut allowed = vec!["journal.json".to_string()];
         let folders = if self.journal.format >= 3 {
             if self.journal.format == 4 {
@@ -2137,6 +2253,7 @@ impl Transaction {
     }
 
     pub(super) fn cleanup(&mut self, entries: &dyn EntryObserver) -> Result<(), String> {
+        self.step_pins.clear();
         if !self.cleanup_only() {
             return Err("事务尚未提交或恢复".into());
         }
@@ -2147,6 +2264,37 @@ impl Transaction {
                 .is_some_and(|s| s.to_string_lossy().starts_with(PREPARING))
             {
                 return self.discard_preparation();
+            }
+            if self.journal.format < 3 {
+                if let Some(cont) = &self.legacy {
+                    check_tree(&self.staging, &[LEGACY_WITNESS_FILE])?;
+                    let wpath = self.staging.join(LEGACY_WITNESS_FILE);
+                    let ev = evidence(&wpath)?.ok_or("旧格式兼容见证已缺失，已保留现场")?;
+                    if ev != cont.witness_ev {
+                        return Err("旧格式兼容见证证据变化，已保留现场".into());
+                    }
+                    if !self.skip_acl {
+                        super::acl::verify_recovery_acl(&wpath)?;
+                    }
+                    entries.verify(self, EntryExpectation::Terminal)?;
+                    #[cfg(test)]
+                    test_phase("cleanup-before-witness-removed");
+                    delete_verified_strict(
+                        &wpath,
+                        Some(&cont.witness_ev.id),
+                        Some(&cont.witness_ev.hash),
+                        false,
+                        true,
+                    )?;
+                    check_tree(&self.staging, &[])?;
+                    return delete_verified_strict(
+                        &self.staging,
+                        Some(&cont.witness.staging_id),
+                        None,
+                        true,
+                        true,
+                    );
+                }
             }
             check_tree(&self.staging, &["journal.json"])?;
             if self.journal.format == 0 {
@@ -2181,11 +2329,11 @@ impl Transaction {
         let guards = self.protect_targets()?;
         let link_pins = entries.pin_links(self)?;
         if self.journal.format < 3 {
-            // R4-D: Authenticate exact pre-existing legacy inventory ONCE, then
-            // never consume anything absent from it or appearing later.
-            let inv = self.build_legacy_inventory()?;
+            self.ensure_legacy_witness(false)?;
             self.verify_recovery()?;
             entries.verify(self, EntryExpectation::Terminal)?;
+            let cont = self.legacy.clone().ok_or("缺少旧格式兼容见证")?;
+            let inv = self.legacy_inventory_from_witness(&cont)?;
             let prefix = if self.journal.committed {
                 CLEANING_COMMITTED
             } else {
@@ -2204,35 +2352,29 @@ impl Transaction {
             let mut consumed_files = std::collections::BTreeSet::new();
             let mut consumed_dirs = std::collections::BTreeSet::new();
             self.verify_legacy_remaining(&inv, &consumed_files, &consumed_dirs)?;
-            self.verify_recovery()?;
             entries.verify(self, EntryExpectation::Terminal)?;
             for folder in ["new", "old", "swap", "undo"] {
                 self.verify_legacy_remaining(&inv, &consumed_files, &consumed_dirs)?;
                 entries.verify(self, EntryExpectation::Terminal)?;
                 for rel in MANAGED_FILES {
                     let key = format!("{folder}/{rel}");
-                    if let Some((id, hash)) = inv.files.get(&key) {
+                    if inv.files.contains_key(&key) {
                         self.verify_legacy_remaining(&inv, &consumed_files, &consumed_dirs)?;
-                        delete_verified_strict(
-                            &self.staging.join(&key),
-                            Some(id),
-                            Some(hash),
-                            false,
-                            true,
-                        )?;
+                        let path = self.staging.join(&key);
+                        if path_id(&path)?.is_some() {
+                            let (id, hash) = inv.files.get(&key).ok_or("旧格式清理清单缺失")?;
+                            delete_verified_strict(&path, Some(id), Some(hash), false, true)?;
+                        }
                         consumed_files.insert(key);
                     }
                 }
                 for dir_key in [format!("{folder}/licenses"), folder.to_string()] {
                     if let Some(id) = inv.dirs.get(&dir_key) {
                         self.verify_legacy_remaining(&inv, &consumed_files, &consumed_dirs)?;
-                        delete_verified_strict(
-                            &self.staging.join(&dir_key),
-                            Some(id),
-                            None,
-                            true,
-                            true,
-                        )?;
+                        let path = self.staging.join(&dir_key);
+                        if path_id(&path)?.is_some() {
+                            delete_verified_strict(&path, Some(id), None, true, true)?;
+                        }
                         consumed_dirs.insert(dir_key);
                     }
                 }
@@ -2241,16 +2383,14 @@ impl Transaction {
                     test_phase("cleanup-after-old");
                 }
             }
-            if let Some((id, hash)) = inv.files.get("entries.json") {
+            if inv.files.contains_key("entries.json") {
                 self.verify_legacy_remaining(&inv, &consumed_files, &consumed_dirs)?;
                 entries.verify(self, EntryExpectation::Terminal)?;
-                delete_verified_strict(
-                    &self.staging.join("entries.json"),
-                    Some(id),
-                    Some(hash),
-                    false,
-                    true,
-                )?;
+                let path = self.staging.join("entries.json");
+                if path_id(&path)?.is_some() {
+                    let (id, hash) = inv.files.get("entries.json").ok_or("旧格式入口快照缺失")?;
+                    delete_verified_strict(&path, Some(id), Some(hash), false, true)?;
+                }
                 consumed_files.insert("entries.json".into());
                 #[cfg(test)]
                 test_phase("cleanup-entries-removed");
@@ -2274,6 +2414,20 @@ impl Transaction {
             #[cfg(test)]
             test_phase("cleanup-last-log");
             self.verify_legacy_remaining(&inv, &consumed_files, &consumed_dirs)?;
+            let (wid, whash) = inv
+                .files
+                .get(LEGACY_WITNESS_FILE)
+                .ok_or("旧格式清理缺少兼容见证记录")?;
+            delete_verified_strict(
+                &self.staging.join(LEGACY_WITNESS_FILE),
+                Some(wid),
+                Some(whash),
+                false,
+                true,
+            )?;
+            consumed_files.insert(LEGACY_WITNESS_FILE.into());
+            self.verify_legacy_remaining(&inv, &consumed_files, &consumed_dirs)?;
+            entries.verify(self, EntryExpectation::Terminal)?;
             delete_verified_strict(&self.staging, Some(&inv.staging_id), None, true, true)?;
             drop(link_pins);
             drop(guards);
@@ -2565,7 +2719,12 @@ pub fn remove_empty_owned_dirs(dest: &Path, dirs: &[String]) {
 pub(super) mod tests {
     pub(in crate::install) mod round4;
     pub(in crate::install) mod round5;
+    pub(in crate::install) mod round6;
     use super::*;
+
+    pub(in crate::install) fn object_id_of(path: &Path) -> Result<Option<(u32, u64)>, String> {
+        Ok(path_id(path)?.map(|o| (o.volume, o.index)))
+    }
 
     pub(in crate::install) fn tmp() -> PathBuf {
         let path = std::env::temp_dir().join(format!("tidelink-tx-{}", identity::new_install_id()));
@@ -2865,8 +3024,15 @@ pub(super) mod tests {
                 if format == 0 {
                     tx.journal.manifest.clear();
                 }
-                tx.persist().unwrap();
+                // Round-6 legacy persist binds a compatibility witness before
+                // mutation and refuses unexplained inventory; these white-box
+                // fixtures write the historical on-disk record directly.
                 let journal_path = tx.staging.join("journal.json");
+                std::fs::write(
+                    &journal_path,
+                    serde_json::to_vec_pretty(&tx.journal).unwrap(),
+                )
+                .unwrap();
                 let mut record: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
                 for field in [
@@ -2941,7 +3107,11 @@ pub(super) mod tests {
             if format == 0 {
                 tx.journal.manifest.clear();
             }
-            tx.persist().unwrap();
+            std::fs::write(
+                tx.staging.join("journal.json"),
+                serde_json::to_vec_pretty(&tx.journal).unwrap(),
+            )
+            .unwrap();
             move_unoccupied(&from, &dest.join(rel)).unwrap();
             let result =
                 Transaction::load_pending(&dest, true).and_then(|tx| tx.unwrap().rollback(&EmptyTestObserver));
@@ -3490,7 +3660,15 @@ pub(super) mod tests {
         // Construct the actual legacy format; a format-0 record alongside a
         // format-3 checkpoint is deliberately a conflict.
         std::fs::remove_file(tx.staging.join("checkpoint.json")).unwrap();
-        tx.persist().unwrap();
+        // Synthetic format-0 fixture: write the canonical minimal primary
+        // record directly as the historical writer did. A format-0 empty
+        // residue has no compatibility witness; persist() is the modern
+        // path and is not used to fabricate legacy format-0 trees.
+        std::fs::write(
+            tx.staging.join("journal.json"),
+            serde_json::to_vec_pretty(&tx.journal).unwrap(),
+        )
+        .unwrap();
         std::fs::write(tx.staging.join("journal.next"), b"partial second record").unwrap();
         let unknown = tx.staging.join("sentinel.txt");
         std::fs::write(&unknown, b"keep").unwrap();

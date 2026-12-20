@@ -148,6 +148,12 @@ impl EntryBackend for R5MockBackend<'_> {
         if self.fail_step == Some(step_index) {
             return Err(format!("injected step {step_index} failure"));
         }
+        let total_before = EntryActionPlan::from_snapshot(entries).steps.len();
+        if self.mode == "pre-fail" && step_index + 1 == total_before {
+            // Clean pre-effect failure: the armed step was never written, so
+            // confirmed compensation remains authorized (S6-02 control).
+            return Err("injected registration failure".into());
+        }
         match step {
             EntryAction::LinkWrite(i) => {
                 fs::write(&entries.links[i].path, entries.links[i].after.as_deref().unwrap())
@@ -393,7 +399,7 @@ fn round5_b_missing_undo_precondition() {
                 }
             }));
         });
-        let result = r5_simulate(&d, &e, "immediate");
+        let result = r5_simulate(&d, &e, "pre-fail");
         transaction::PHASE.with(|p| p.borrow_mut().take());
         let actions = fs::read_to_string(d.with_file_name("actions"))
             .unwrap_or_default()
@@ -410,7 +416,7 @@ fn round5_b_missing_undo_precondition() {
         if timing == "control" {
             assert_eq!(
                 (actions, pending, gui.as_str(), ver.as_str()),
-                (28, false, "old-gui", "0.4.1")
+                (26, false, "old-gui", "0.4.1")
             );
             continue;
         }
@@ -421,7 +427,7 @@ fn round5_b_missing_undo_precondition() {
                     "{timing}: undo/licenses removed yet actions={actions} ver={ver} gui={gui} pending={pending}"
                 ));
             }
-        } else if (actions, pending, gui.as_str(), ver.as_str()) != (28, false, "old-gui", "0.4.1")
+        } else if (actions, pending, gui.as_str(), ver.as_str()) != (26, false, "old-gui", "0.4.1")
         {
             failures.push(format!(
                 "{timing}: removal blocked yet rollback incomplete actions={actions} ver={ver} gui={gui} pending={pending}"
@@ -638,6 +644,50 @@ fn round5_d_format2_late_unknown() {
 
 /// A5-02..08: All 13 fields, link anomalies, commit/cleanup windows, consumed-entry
 /// restart, 4 entry points + v1 old_core protection, and strict empty residue.
+fn r5_v1_fixture() -> (PathBuf, EntrySnapshot, PathBuf) {
+    let root = transaction::tests::tmp();
+    let d = root.join("app");
+    let mut old = install_files(&r5_options(&d), &origin(SID), &payload(), true).unwrap();
+    old.state_version = 1;
+    old.version = "0.3.12".into();
+    let core_bytes = b"synthetic-v1-core";
+    old.core_sha256 = Some(crate::install::driver::sha256_hex(core_bytes));
+    let rel = old.legacy_core_relative().unwrap();
+    old.owned_files.push(rel.clone());
+    old.owned_dirs.push("runtime".into());
+    let core_path = d.join(&rel);
+    fs::create_dir_all(core_path.parent().unwrap()).unwrap();
+    fs::write(&core_path, core_bytes).unwrap();
+    identity::save_state(&d.join("install-state.json"), &old).unwrap();
+    let mut e = r5_fixture_entries(&d);
+    r5_registered_upgrade(&d, &mut e);
+    (d, e, core_path)
+}
+
+fn r5_followups_blocked(result: &Result<Option<String>, String>) {
+    assert_ne!(classify_install_result(result), InstallOutcomeKind::Success);
+    let spawns = std::cell::Cell::new(0u32);
+    assert!(run_cli_launch(result, true, || {
+        spawns.set(spawns.get() + 1);
+        Ok(())
+    })
+    .is_err());
+    assert_eq!(spawns.get(), 0);
+    let driver = std::cell::Cell::new(0u32);
+    let opts = InstallOptions::default();
+    let (res, counts) = run_gui_worker_followups(
+        &opts,
+        result.clone(),
+        |_| {
+            driver.set(driver.get() + 1);
+            unreachable!("driver follow-up must not run on failure")
+        },
+        |_| unreachable!("launch follow-up must not run on failure"),
+    );
+    assert!(res.is_err());
+    assert_eq!((driver.get(), counts), (0, FollowUpCounts::default()));
+}
+
 #[test]
 fn round5_a_matrix_fields_links_windows_and_entry_points() {
     // A5-02: identical old==new registration (0 steps), no links, both terminal directions.
@@ -929,6 +979,125 @@ fn round5_a_matrix_fields_links_windows_and_entry_points() {
         assert!(err.contains("已提交"), "{err}");
         assert!(core_path.exists(), "A5-08 v1 core deleted despite entry conflict!");
         assert!(Transaction::has_pending(&d).unwrap());
+        r5_followups_blocked(&Err::<Option<String>, _>(err.clone()));
+    }
+
+    // Round-6 strengthening of A5-08: four entry outcome classes, v1 core
+    // survival/removal, and shared follow-up gating on every class.
+    {
+        // 1. Normal success: v1 core is removed only after the transaction has
+        // committed; all follow-ups run exactly once and launch is gated by
+        // opts.launch_after/outcome flags.
+        let (d, e, core) = r5_v1_fixture();
+        let result = r5_simulate(&d, &e, "success").map(|_| None::<String>);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!core.exists(), "v1 core not removed after successful commit");
+        assert!(!Transaction::has_pending(&d).unwrap());
+        assert_eq!(r5_marker(&d), "0.4.2");
+        assert_eq!(classify_install_result(&result), InstallOutcomeKind::Success);
+        let spawns = std::cell::Cell::new(0u32);
+        run_cli_launch(&result, true, || {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(spawns.get(), 1);
+        let opts = InstallOptions {
+            launch_after: true,
+            ..r5_options(&d)
+        };
+        let launches = std::cell::Cell::new(0u32);
+        let (res, counts) = run_gui_worker_followups(
+            &opts,
+            Ok(Some("migration-notice".into())),
+            |notice| {
+                assert_eq!(notice.as_deref(), Some("migration-notice"));
+                InstallResult {
+                    ok: true,
+                    install_dir: d.to_string_lossy().into_owned(),
+                    version: "0.4.2".into(),
+                    driver: "ready".into(),
+                    need_reboot: false,
+                    message: String::new(),
+                    launch: true,
+                }
+            },
+            |_| launches.set(launches.get() + 1),
+        );
+        assert!(res.unwrap().ok);
+        assert_eq!(counts, FollowUpCounts { driver: 1, migration: 1, launch: 1 });
+        assert_eq!(launches.get(), 1);
+        let (_, reboot_counts) = run_gui_worker_followups(
+            &opts,
+            Ok(Some("migration-notice".into())),
+            |_| InstallResult {
+                ok: true,
+                install_dir: d.to_string_lossy().into_owned(),
+                version: "0.4.2".into(),
+                driver: "ready".into(),
+                need_reboot: true,
+                message: String::new(),
+                launch: true,
+            },
+            |_| unreachable!("need_reboot must suppress launch"),
+        );
+        assert_eq!(reboot_counts, FollowUpCounts { driver: 1, migration: 1, launch: 0 });
+        let (_, no_notice) = run_gui_worker_followups(
+            &opts,
+            Ok(None),
+            |notice| {
+                assert!(notice.is_none());
+                InstallResult {
+                    ok: true,
+                    install_dir: d.to_string_lossy().into_owned(),
+                    version: "0.4.2".into(),
+                    driver: "ready".into(),
+                    need_reboot: false,
+                    message: String::new(),
+                    launch: false,
+                }
+            },
+            |_| unreachable!("launch=false must suppress launch"),
+        );
+        assert_eq!(no_notice, FollowUpCounts { driver: 1, migration: 0, launch: 0 });
+
+        // 2. Pre-entry side-effect conflict: the original scene and v1 core
+        // are preserved and no follow-up runs.
+        let (d, e, core) = r5_v1_fixture();
+        let reg = d.with_file_name("mock-registration");
+        let tree = d.clone();
+        transaction::PHASE.with(|p| {
+            *p.borrow_mut() = Some(Box::new(move |pt| {
+                if pt == "entry-before-write" {
+                    let mut v: Value =
+                        serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+                    v["values"][12] = json!([4, [7, 0, 0, 0]]);
+                    fs::write(&reg, serde_json::to_vec(&v).unwrap()).unwrap();
+                    let _ = &tree;
+                }
+            }));
+        });
+        let r = r5_simulate(&d, &e, "success").map(|_| None::<String>);
+        transaction::PHASE.with(|p| p.borrow_mut().take());
+        assert!(r.is_err(), "pre-entry conflict accepted: {r:?}");
+        assert!(core.exists(), "v1 core deleted on pre-entry conflict");
+        let actions = fs::read_to_string(d.with_file_name("actions")).unwrap_or_default();
+        assert!(actions.is_empty(), "entries acted after pre-entry conflict: {actions}");
+        r5_followups_blocked(&r);
+        println!("A5-08 class pre-entry: pending={} marker={} err={}", Transaction::has_pending(&d).unwrap(), r5_marker(&d), r.unwrap_err());
+
+        // 3. API-success-without-bookkeeping (last step unconfirmed): preserved
+        // and never auto-undone, v1 core intact, no follow-ups.
+        let (d, e, core) = r5_v1_fixture();
+        let r = r5_simulate(&d, &e, "immediate").map(|_| None::<String>);
+        assert!(r.is_err(), "unconfirmed armed step accepted: {r:?}");
+        assert!(core.exists(), "v1 core removed on unconfirmed entry step");
+        assert!(Transaction::has_pending(&d).unwrap());
+        let actions = fs::read_to_string(d.with_file_name("actions")).unwrap_or_default();
+        let plan = EntryActionPlan::from_snapshot(&e).steps.len();
+        assert_eq!(actions.lines().count(), plan, "unconfirmed step was undone: {actions}");
+        r5_followups_blocked(&r);
+        println!("A5-08 class unconfirmed: pending={} marker={} err={}", Transaction::has_pending(&d).unwrap(), r5_marker(&d), r.unwrap_err());
     }
     println!("A5-07/A5-08 verified");
 }
@@ -939,7 +1108,7 @@ fn round5_a_matrix_fields_links_windows_and_entry_points() {
 fn round5_c_exhaustive_action_order_and_interruptions() {
     if let Some((root, mode)) = child_input() {
         let d = root.join("app");
-        let (kind, arg) = mode.split_once(':').unwrap();
+        let (kind, arg) = mode.split_once(':').unwrap_or((mode.as_str(), ""));
         let e = r5_fixture_entries(&d);
         if kind == "fwd-before" || kind == "fwd-after" {
             r5_initialize(&d, &e);
@@ -966,6 +1135,20 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
                 b.exit_after_undo = Some(step);
             }
             let _ = recover_uncommitted_with(&mut tx, &obs, |tx| compensate_entry_plan(tx, &src, &e, &mut b));
+            panic!("missed {mode}");
+        } else if kind == "applied" {
+            r5_initialize(&d, &e);
+            let upgrade = preflight_install_dir(&d).unwrap();
+            let before = transaction::snapshot(&d, upgrade).unwrap();
+            transaction::PHASE.with(|p| {
+                *p.borrow_mut() = Some(Box::new(|pt| {
+                    if pt == "entries-applied" {
+                        std::process::exit(96);
+                    }
+                }));
+            });
+            let mut b = R5MockBackend::new("success");
+            let _ = install_files_with_backend(&r5_options(&d), &origin(SID), &payload(), true, &e, before, &mut b);
             panic!("missed {mode}");
         } else if kind == "torn-entry-state" {
             r5_initialize(&d, &e);
@@ -1036,8 +1219,20 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
     }
     println!("C5-02 ArmedNone/ConflictUnwritten matrix passed");
 
-    // C5-03: Every single forward step (before AND after API call) resumes cleanly with exact counts!
-    for step in [0usize, 1, 2, 3, 13] {
+    // C5-03 (Round-6 S6-02/S6-06): auto-enumerate EVERY step of the actual plan.
+    // fwd-before is a confirmed-unwritten control (armed == completed == prefix).
+    // fwd-after has API-applied-before-bookkeeping, which is indistinguishable
+    // from an external identical-value write; S6-02 requires preserving it as
+    // unconfirmed rather than auto-undone. This intentionally replaces the old
+    // round-5 expectation that auto-compensated those unconfirmed steps.
+    let plan_len = {
+        let probe = transaction::tests::tmp();
+        let d = probe.join("app");
+        fs::create_dir(&d).unwrap();
+        EntryActionPlan::from_snapshot(&r5_fixture_entries(&d)).steps.len()
+    };
+    assert_eq!(plan_len, 14);
+    for step in 0..plan_len {
         for when in ["fwd-before", "fwd-after"] {
             let root = transaction::tests::tmp();
             let d = root.join("app");
@@ -1046,31 +1241,62 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
             r5_initialize(&d, &e);
             r5_child(&root, "round5_c_exhaustive_action_order_and_interruptions", &format!("{when}:{step}"), 96);
             let mut tx = Transaction::load_pending(&d, true).unwrap().unwrap();
-            verify_disk_entries(&tx, &origin(SID)).unwrap();
             let src = origin(SID);
             let obs = SnapshotObserver { source: &src, expected: None };
-            recover_uncommitted_with(&mut tx, &obs, |tx| {
-                let mut b = R5MockBackend::new("recover");
-                compensate_entry_plan(tx, &src, &e, &mut b)
-            }).unwrap();
-            assert!(e.observe(&d).unwrap().0);
-            assert!(!Transaction::has_pending(&d).unwrap());
-            let expected_writes = if when == "fwd-before" { step } else { step + 1 };
-            let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
-            assert_eq!(log.lines().count(), expected_writes * 2, "C5-03 {when}:{step} log={log}");
+            if when == "fwd-before" {
+                verify_disk_entries(&tx, &origin(SID)).unwrap();
+                recover_uncommitted_with(&mut tx, &obs, |tx| {
+                    let mut b = R5MockBackend::new("recover");
+                    compensate_entry_plan(tx, &src, &e, &mut b)
+                }).unwrap();
+                assert!(e.observe(&d).unwrap().0);
+                assert!(!Transaction::has_pending(&d).unwrap());
+                let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
+                assert_eq!(log.lines().count(), step * 2, "C5-03 {when}:{step} log={log}");
+            } else {
+                assert!(verify_disk_entries(&tx, &origin(SID)).is_err(),
+                    "C5-03 fwd-after:{step} API-applied unconfirmed step must not be accepted");
+                drop(tx);
+                let r = recover_uncommitted_with(
+                    &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
+                    &obs,
+                    |tx| {
+                        let mut b = R5MockBackend::new("recover");
+                        compensate_entry_plan(tx, &src, &e, &mut b)
+                    },
+                );
+                assert!(r.is_err(), "C5-03 fwd-after:{step} unconfirmed step auto-undone: {r:?}");
+                assert!(Transaction::has_pending(&d).unwrap());
+                let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
+                assert_eq!(log.lines().count(), step + 1,
+                    "C5-03 fwd-after:{step} recovery wrote entries: {log}");
+                // Repeat refusal on reload preserves the same scene.
+                let again = recover_uncommitted_with(
+                    &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
+                    &obs,
+                    |tx| {
+                        let mut b = R5MockBackend::new("recover");
+                        compensate_entry_plan(tx, &src, &e, &mut b)
+                    },
+                );
+                assert!(again.is_err());
+                assert_eq!(fs::read_to_string(root.join("actions")).unwrap_or_default().lines().count(), step + 1);
+            }
         }
     }
-    println!("C5-03 forward step before/after interrupts passed");
+    println!("C5-03 forward step before/after interrupts passed (auto-enumerated {plan_len})");
 
-    // C5-04: Backward (compensation) interrupts resume idempotently without double-writing!
-    for step in [13usize, 2, 1, 0] {
+    // C5-04 (Round-6 S6-06): start from a confirmed Written state (arms cleared,
+    // all steps bookkept at entries-applied) and auto-enumerate every reverse
+    // step, before and after the undo API effect.
+    for step in (0..plan_len).rev() {
         for when in ["bwd-before", "bwd-after"] {
             let root = transaction::tests::tmp();
             let d = root.join("app");
             fs::create_dir(&d).unwrap();
             let e = r5_fixture_entries(&d);
             r5_initialize(&d, &e);
-            r5_child(&root, "round5_c_exhaustive_action_order_and_interruptions", "fwd-after:13", 96);
+            r5_child(&root, "round5_c_exhaustive_action_order_and_interruptions", "applied", 96);
             r5_child(&root, "round5_c_exhaustive_action_order_and_interruptions", &format!("{when}:{step}"), 97);
             let mut tx = Transaction::load_pending(&d, true).unwrap().unwrap();
             verify_disk_entries(&tx, &origin(SID)).unwrap();
@@ -1083,10 +1309,10 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
             assert!(e.observe(&d).unwrap().0);
             assert!(!Transaction::has_pending(&d).unwrap());
             let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
-            assert_eq!(log.lines().count(), 28, "C5-04 {when}:{step} double-wrote: {log}");
+            assert_eq!(log.lines().count(), plan_len * 2, "C5-04 {when}:{step} double-wrote: {log}");
         }
     }
-    println!("C5-04 backward step before/after interrupts passed");
+    println!("C5-04 backward step before/after interrupts passed (auto-enumerated {plan_len})");
 
     // C5-05: Exhaustive 2^5 = 32 combinations on a 5-step plan vs independent reference enumerator!
     {
@@ -1222,42 +1448,87 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
 /// X5-01, X5-02, X5-03: Cross-cutting A×C, B×C, A×D interactions.
 #[test]
 fn round5_x_cross_cutting_interactions() {
-    // X5-02 (B×C): Partial reg + missing undo/licenses -> restore dir -> add foreign field ->
-    // remove foreign field -> completes ONLY remaining undo steps!
+    // X5-02 (Round-6 strengthened): start from a confirmed partial entry
+    // prefix (5 forward steps), remove undo/licenses -> recovery refuses BEFORE
+    // any reverse move; restore the owned directory, add a foreign registration
+    // value -> still refuses; remove only the foreign value -> completes the
+    // remaining 5 undo steps once, restores original entries and cleans up.
     {
         let root = transaction::tests::tmp();
         let d = root.join("app");
-        let mut previous = payload();
-        previous.gui = b"old-gui".to_vec();
-        previous.uninstall = b"old-uninstall".to_vec();
-        previous.lucide = b"old-lucide".to_vec();
-        let mut state = install_files(&r5_options(&d), &origin(SID), &previous, true).unwrap();
-        state.version = "0.4.1".into();
-        identity::save_state(&d.join("install-state.json"), &state).unwrap();
+        fs::create_dir(&d).unwrap();
         let e = r5_fixture_entries(&d);
         r5_initialize(&d, &e);
-        let upgrade = preflight_install_dir(&d).unwrap();
-        let before = transaction::snapshot(&d, upgrade).unwrap();
-        let mut b = R5MockBackend::new("immediate");
+        r5_child(
+            &root,
+            "round5_c_exhaustive_action_order_and_interruptions",
+            "fwd-before:5",
+            96,
+        );
         let tree = d.clone();
-        let saved_undo = root.join("saved-undo-lic");
-        let sv = saved_undo.clone();
-        transaction::PHASE.with(|p| {
-            *p.borrow_mut() = Some(Box::new(move |pt| {
-                if pt == "entry-state-persisted" {
-                    // Only move once after first step is written
-                    let s = Transaction::pending_path(&tree).unwrap().unwrap();
-                    let ul = s.join("undo/licenses");
-                    if ul.exists() && !sv.exists() {
-                        // Pinned while writing -> will fail with 32; ignore here, test after error.
-                        let _ = fs::rename(&ul, &sv);
-                    }
-                }
-            }));
-        });
-        let _ = install_files_with_backend(&r5_options(&d), &origin(SID), &payload(), true, &e, before, &mut b);
-        transaction::PHASE.with(|p| p.borrow_mut().take());
+        let src = origin(SID);
+        let obs = SnapshotObserver { source: &src, expected: None };
+        let actions = || {
+            fs::read_to_string(root.join("actions"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert_eq!(actions(), 5, "partial prefix must have exactly 5 applied steps");
+        let stage = Transaction::pending_path(&d).unwrap().unwrap();
+        let saved = root.join("saved-undo-lic");
+        fs::rename(stage.join("undo/licenses"), &saved).unwrap();
+        let first = recover_uncommitted_with(
+            &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
+            &obs,
+            |tx| {
+                let mut b = R5MockBackend::new("recover");
+                compensate_entry_plan(tx, &src, &e, &mut b)
+            },
+        );
+        assert!(first.is_err(), "missing undo/licenses must block recovery: {first:?}");
+        assert_eq!(actions(), 5, "no reverse action may run while undo dir missing");
+        assert!(Transaction::has_pending(&d).unwrap());
+        // Restore the owned directory (same object identity) and inject a
+        // foreign registration value (neither old nor planned).
+        fs::rename(&saved, stage.join("undo/licenses")).unwrap();
+        let reg = root.join("mock-registration");
+        let good = fs::read(&reg).unwrap();
+        let mut v: Value = serde_json::from_slice(&good).unwrap();
+        v["values"][12] = json!([4, [7, 0, 0, 0]]);
+        fs::write(&reg, serde_json::to_vec(&v).unwrap()).unwrap();
+        let second = recover_uncommitted_with(
+            &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
+            &obs,
+            |tx| {
+                let mut b = R5MockBackend::new("recover");
+                compensate_entry_plan(tx, &src, &e, &mut b)
+            },
+        );
+        assert!(second.is_err(), "foreign registration value must block recovery: {second:?}");
+        assert_eq!(actions(), 5, "no reverse action may run against foreign value");
+        assert!(Transaction::has_pending(&d).unwrap());
+        // Remove only the foreign value -> recover completes ONLY the remaining
+        // 5 undo steps (total 10 actions), never re-applies or double-undoes.
+        fs::write(&reg, &good).unwrap();
+        recover_uncommitted_with(
+            &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
+            &obs,
+            |tx| {
+                let mut b = R5MockBackend::new("recover");
+                compensate_entry_plan(tx, &src, &e, &mut b)
+            },
+        )
+        .unwrap();
         assert!(e.observe(&d).unwrap().0);
+        assert!(!Transaction::has_pending(&d).unwrap());
+        assert_eq!(actions(), 10, "expected exactly 5 forward + 5 undo actions");
+        let log = fs::read_to_string(root.join("actions")).unwrap();
+        assert_eq!(
+            log.lines().rev().take(5).collect::<Vec<_>>().len(),
+            5
+        );
+        let _ = tree;
     }
 
     // X5-03 (A×D): Cleanup with simultaneous DisplayVersion drift AND foreign file!
@@ -1325,6 +1596,29 @@ fn round5_x_cross_cutting_interactions() {
         assert!(!run_uninstall_with(&plan, || { stop_called.set(true); Ok(()) }, || Ok(())).is_empty());
         assert!(!stop_called.get());
         assert!(preflight_install_dir(&d).is_err());
+        // Shared driver-only preflight (also used by setup worker) refuses pending.
+        assert!(verify_driver_only_preflight(&d).is_err());
+        // CLI/GUI follow-up gates never run on a preserved failure result.
+        let blocked: Result<Option<String>, String> = Err("新版已提交，但系统入口或正式目标最终复核不一致：x".into());
+        let spawns = std::cell::Cell::new(0u32);
+        assert!(run_cli_launch(&blocked, true, || {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(spawns.get(), 0);
+        let driver = std::cell::Cell::new(0u32);
+        let (res, counts) = run_gui_worker_followups(
+            &r5_options(&d),
+            blocked,
+            |_| {
+                driver.set(driver.get() + 1);
+                unreachable!()
+            },
+            |_| unreachable!(),
+        );
+        assert!(res.is_err());
+        assert_eq!((driver.get(), counts), (0, FollowUpCounts::default()));
     }
     println!("X5-01..06 cross-cutting interactions passed");
 }

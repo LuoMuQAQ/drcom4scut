@@ -111,6 +111,11 @@ impl EntryBackend for MockBackend<'_> {
         entries: &EntrySnapshot,
     ) -> Result<(), String> {
         let _ = self.exit_at_intent;
+        let total_before = EntryActionPlan::from_snapshot(entries).steps.len();
+        if self.mode == "pre-fail" && step_index + 1 == total_before {
+            // Clean pre-effect failure for normal rollback/repair control.
+            return Err("injected registration failure".into());
+        }
         match step {
             EntryAction::LinkWrite(i) => {
                 fs::write(&entries.links[i].path, entries.links[i].after.as_deref().unwrap())
@@ -243,10 +248,21 @@ fn round4_stateful_entries() {
         let dir = root.join("app");
         if mode == "again" {
             let mut tx = Transaction::load_pending(&dir, true).unwrap().unwrap();
-            verify_disk_entries(&tx, &origin(SID)).unwrap();
             let e = tx.recovery_entries::<EntrySnapshot>().unwrap().unwrap();
+            let before = fs::read_to_string(root.join("actions")).unwrap_or_default();
+            assert!(
+                verify_disk_entries(&tx, &origin(SID)).is_err(),
+                "S6-02: API-applied unbookkept last step must stay unconfirmed across processes"
+            );
             let mut b = MockBackend { dir: &dir, mode: "again", exit_at_intent: false };
-            compensate_entry_plan(&mut tx, &origin(SID), &e, &mut b).unwrap();
+            let refused = compensate_entry_plan(&mut tx, &origin(SID), &e, &mut b);
+            assert!(
+                refused.is_err(),
+                "S6-02: cross-process compensation must refuse unconfirmed last step: {refused:?}"
+            );
+            assert!(Transaction::has_pending(&dir).unwrap());
+            assert_eq!(fs::read_to_string(root.join("actions")).unwrap_or_default(), before);
+            println!("J03 again repeated refusal actions={}", before.lines().count());
             std::process::exit(97);
         }
         let e = fixture_entries(&dir);
@@ -271,9 +287,21 @@ fn round4_stateful_entries() {
         let e = fixture_entries(&d);
         if mode == "immediate" {
             initialize(&d, &e);
-            assert!(simulate(&d, &e, mode)
-                .unwrap_err()
-                .contains("injected registration failure"));
+            let err = simulate(&d, &e, mode).unwrap_err();
+            assert!(err.contains("injected registration failure"), "{err}");
+            assert!(err.contains("入口步骤处于未确认状态"), "{err}");
+            let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
+            assert_eq!(log.lines().count(), 14, "S6-02 immediate unconfirmed was undone: {log}");
+            assert!(Transaction::has_pending(&d).unwrap());
+            assert_eq!(e.observe(&d).unwrap(), (false, true));
+            assert!(d.join(GUI_EXE_NAME).exists());
+            for _ in 0..2 {
+                let again = Transaction::load_pending(&d, true).unwrap().unwrap();
+                assert!(verify_disk_entries(&again, &origin(SID)).is_err());
+                assert_eq!(fs::read_to_string(root.join("actions")).unwrap_or_default(), log);
+            }
+            println!("E05 immediate preserved unconfirmed actions=14");
+            continue;
         } else {
             child(
                 &root,
@@ -312,6 +340,43 @@ fn round4_stateful_entries() {
                 );
                 continue;
             }
+            if matches!(mode, "create" | "delete" | "partial" | "written" | "again") {
+                // S6-02: child exited after the OS entry write but before the
+                // matching bookkeeping record. The next planned prefix is
+                // indistinguishable from an external equal-value write, so
+                // automatic compensation is forbidden and the scene is kept.
+                let expected = match mode {
+                    "create" => 1,
+                    "delete" => 2,
+                    "partial" => 3,
+                    _ => 14,
+                };
+                let prior_text = String::from_utf8(prior.clone()).unwrap();
+                assert_eq!(prior_text.lines().count(), expected, "{mode}: prior actions");
+                for _ in 0..2 {
+                    let mut again = Transaction::load_pending(&d, true).unwrap().unwrap();
+                    assert!(
+                        verify_disk_entries(&again, &origin(SID)).is_err(),
+                        "S6-02 {mode}: unconfirmed action accepted on reload"
+                    );
+                    let src = origin(SID);
+                    let obs = SnapshotObserver { source: &src, expected: None };
+                    let refused = recover_uncommitted_with(&mut again, &obs, |tx| {
+                        let disk = tx.recovery_entries::<EntrySnapshot>()?.unwrap();
+                        let mut b = MockBackend { dir: &d, mode: "recover", exit_at_intent: false };
+                        compensate_entry_plan(tx, &src, &disk, &mut b)
+                    });
+                    assert!(
+                        refused.is_err(),
+                        "S6-02 {mode}: reload auto-compensated unconfirmed entry action"
+                    );
+                }
+                assert_eq!(fs::read(&actions).unwrap(), prior);
+                assert!(Transaction::has_pending(&d).unwrap());
+                assert!(d.join(GUI_EXE_NAME).exists(), "S6-02 {mode}: committed files vanished");
+                println!("J03 {mode} preserved actions={expected} (S6-02 unconfirmed)");
+                continue;
+            }
             verify_disk_entries(&tx, &origin(SID)).unwrap();
             let src = origin(SID);
             let obs = SnapshotObserver { source: &src, expected: None };
@@ -345,11 +410,28 @@ fn round4_stateful_entries() {
             count * 2
         );
         println!("E05 {mode} actions={actions:?}");
-        if mode == "again" {
-            let state = simulate(&d, &e, "success").unwrap();
-            let repair = install_files(&options(&d), &origin(SID), &payload(), true).unwrap();
-            assert_eq!(state.install_id, repair.install_id);
-        }
+    }
+    // Equivalent/stronger normal recovery + repair control after the S6-02
+    // expectation update: clean pre-effect failure before the last step keeps
+    // 13 confirmed forward actions, rolls back 13 in reverse, and repairs id.
+    {
+        let root = transaction::tests::tmp();
+        let d = root.join("app");
+        fs::create_dir(&d).unwrap();
+        let e = fixture_entries(&d);
+        initialize(&d, &e);
+        let refused = simulate(&d, &e, "pre-fail");
+        let msg = refused.unwrap_err();
+        assert!(msg.contains("injected registration failure"), "{msg}");
+        let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
+        assert_eq!(log.lines().count(), 26, "pre-fail clean rollback control: {log}");
+        assert!(e.observe(&d).unwrap().0);
+        assert!(!Transaction::has_pending(&d).unwrap());
+        assert!(!d.join(GUI_EXE_NAME).exists());
+        let state = simulate(&d, &e, "success").unwrap();
+        let repair = install_files(&options(&d), &origin(SID), &payload(), true).unwrap();
+        assert_eq!(state.install_id, repair.install_id);
+        println!("E05 pre-fail clean rollback control actions=26 repair_id_ok");
     }
 }
 
@@ -456,9 +538,19 @@ fn round4_consumed_entry_restart() {
             }))
         });
         let result = simulate(&dir, &e, &mode);
+        if mode == "immediate" {
+            let err = result.unwrap_err();
+            assert!(err.contains("injected registration failure"), "{err}");
+            assert!(err.contains("入口步骤处于未确认状态"), "{err}");
+            assert!(Transaction::has_pending(&dir).unwrap());
+            let actions = fs::read_to_string(root.join("actions")).unwrap_or_default();
+            assert_eq!(actions.lines().count(), 14, "unconfirmed immediate must not undo: {actions}");
+            println!("E05 immediate preserved unconfirmed actions=14");
+            std::process::exit(99);
+        }
         panic!("missed cleanup-before-last: {result:?}");
     }
-    for mode in ["success", "immediate"] {
+    for mode in ["success", "pre-fail"] {
         let root = transaction::tests::tmp();
         let dir = root.join("app");
         fs::create_dir(&dir).unwrap();
@@ -487,5 +579,28 @@ fn round4_consumed_entry_restart() {
         assert_eq!(dir.join(GUI_EXE_NAME).exists(), mode == "success");
         assert!(!Transaction::has_pending(&dir).unwrap());
         println!("E05 {mode} checkpoint-only restart, foreign blocked, no repeat writes");
+    }
+    // S6-02 expected update: post-write API error on the last step is
+    // unconfirmed (prefix 14 while armed/completed 13) and must be preserved,
+    // not auto-undone or cleaned. Verify across a fresh child process.
+    {
+        let root = transaction::tests::tmp();
+        let dir = root.join("app");
+        fs::create_dir(&dir).unwrap();
+        child(&root, "round4_consumed_entry_restart", "immediate", 99);
+        let actions = fs::read_to_string(root.join("actions")).unwrap_or_default();
+        assert_eq!(actions.lines().count(), 14, "unconfirmed immediate was undone");
+        assert!(Transaction::has_pending(&dir).unwrap());
+        let tx = Transaction::load_pending(&dir, true).unwrap().unwrap();
+        assert!(!tx.committed());
+        assert!(verify_disk_entries(&tx, &origin(SID)).is_err());
+        assert!(dir.join(GUI_EXE_NAME).exists());
+        assert!(dir.with_file_name("new.lnk").exists());
+        for _ in 0..2 {
+            let again = Transaction::load_pending(&dir, true).unwrap().unwrap();
+            assert!(verify_disk_entries(&again, &origin(SID)).is_err());
+            assert_eq!(fs::read_to_string(root.join("actions")).unwrap_or_default(), actions);
+        }
+        println!("E05 immediate preserved unconfirmed actions=14 reloads_refused=2");
     }
 }

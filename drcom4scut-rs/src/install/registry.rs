@@ -732,6 +732,16 @@ pub fn registered_install_dir() -> Result<Option<PathBuf>, String> {
 
 pub fn verify_registration(dir: &Path) -> Result<(), String> {
     let snapshot = RegistrationSnapshot::capture(dir)?;
+    verify_registration_snapshot(&snapshot, dir)
+}
+
+/// Verify the fixed uninstall registration fields against an observed snapshot.
+/// The production path captures the snapshot from HKLM; tests inject the
+/// synthetic snapshot without touching the real registry.
+pub(crate) fn verify_registration_snapshot(
+    snapshot: &RegistrationSnapshot,
+    dir: &Path,
+) -> Result<(), String> {
     for (name, expected) in [
         ("DisplayName", APP_DISPLAY_NAME.to_string()),
         ("DisplayVersion", APP_VERSION.to_string()),

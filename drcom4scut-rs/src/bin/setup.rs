@@ -142,46 +142,50 @@ fn worker_main(dir: PathBuf, nonce: String) -> i32 {
         if origin::cancel_requested(&dir) {
             return Err("安装已取消。".into());
         }
-        let mut migration_notice = None;
-        if driver_only {
-            drcom4scut_gui::install::transaction::Transaction::reject_pending(&opts.install_dir)?;
-            let state = identity::load_state(&opts.install_dir.join("install-state.json"))?;
-            if !identity::state_matches_dir(&state, &opts.install_dir)
-                || state.version != env!("CARGO_PKG_VERSION") || state.state_version != identity::STATE_VERSION {
-                return Err("安装位置已改变，请重新运行安装器。".into());
-            }
-            drcom4scut_gui::install::registry::verify_registration(&opts.install_dir)?;
+        let install_result = if driver_only {
+            flow::verify_driver_only_preflight(&opts.install_dir)?;
+            Ok(None)
         } else {
             progress(&dir, 8, "正在准备安装文件…");
             let payload = flow::default_payload()?;
-            migration_notice = flow::install_package(
+            flow::install_package(
                 &opts,
                 &source,
                 &payload,
                 &mut |percent, message| progress(&dir, percent, message),
                 &|| origin::cancel_requested(&dir),
-            )?;
-        }
-        Ok(driver_flow::installed_result(
-            &driver::RealDriverHost,
+            )
+        };
+        // S6-01: driver/migration/launch follow-ups run only through the shared
+        // gate and only after a fully verified committed install result.
+        let (outcome, _counts) = flow::run_gui_worker_followups(
             &opts,
-            migration_notice,
-            || {
-                // Keep the full driver executable path within MAX_PATH even
-                // when the install root is 200 UTF-16 units. Exclusive create
-                // still protects against a (120-bit) random-name collision.
-                let id = identity::new_install_id().replace('-', "");
-                let cache = opts.install_dir.join(format!(".npcap-setup-{}", &id[..30]));
-                acl::create_new_secure_dir(&cache, acl::recovery_sddl())?;
-                if let Err(error) = acl::verify_recovery_acl(&cache) {
-                    let _ = std::fs::remove_dir(&cache);
-                    return Err(error);
-                }
-                Ok(cache)
+            install_result,
+            |migration_notice| {
+                driver_flow::installed_result(
+                    &driver::RealDriverHost,
+                    &opts,
+                    migration_notice,
+                    || {
+                        // Keep the full driver executable path within MAX_PATH even
+                        // when the install root is 200 UTF-16 units. Exclusive create
+                        // still protects against a (120-bit) random-name collision.
+                        let id = identity::new_install_id().replace('-', "");
+                        let cache = opts.install_dir.join(format!(".npcap-setup-{}", &id[..30]));
+                        acl::create_new_secure_dir(&cache, acl::recovery_sddl())?;
+                        if let Err(error) = acl::verify_recovery_acl(&cache) {
+                            let _ = std::fs::remove_dir(&cache);
+                            return Err(error);
+                        }
+                        Ok(cache)
+                    },
+                    &mut |p| progress(&dir, p.percent, &p.message),
+                    &|| origin::cancel_requested(&dir),
+                )
             },
-            &mut |p| progress(&dir, p.percent, &p.message),
-            &|| origin::cancel_requested(&dir),
-        ))
+            |_| {},
+        );
+        outcome
     };
     let result = action().unwrap_or_else(|message| InstallResult {
         ok: false,

@@ -632,13 +632,19 @@ fn verify_entry_prefix_authorized(
         }
         transaction::EntryStatePhase::Writing => {
             let valid = if let Some(armed) = es.armed_step {
-                armed == es.completed_steps && (prefix == armed || prefix == armed + 1)
+                // S6-02: `armed_step` records intent only. If the next planned
+                // value already appears (prefix == armed + 1), this process's
+                // API success without bookkeeping is indistinguishable from an
+                // external write of the same legal value. Confirmed prior steps
+                // remain recoverable (prefix == armed); the unconfirmed step is
+                // preserved and never auto-undone.
+                armed == es.completed_steps && prefix == armed
             } else {
                 prefix == es.completed_steps
             };
             if !valid {
                 return Err(
-                    "入口实际状态超出已记录的正向写入授权范围，禁止自动补偿".into(),
+                    "入口步骤处于未确认状态（已武装的步骤结果不明，无法区分本事务写入与外部相同合法值），禁止自动撤销并保留现场".into(),
                 );
             }
             Ok(prefix)
@@ -701,6 +707,14 @@ fn execute_entry_plan(
             return Err(msg);
         }
         tx.arm_entry_step(idx, idx)?;
+        // S6-03: while the freshly published action evidence is pinned,
+        // revalidate full rollback capability and undo-slot ownership right
+        // before any real entry side effect.
+        tx.verify_step_preconditions(
+            transaction::EntryStatePhase::Writing,
+            Some(idx),
+            None,
+        )?;
         backend.apply_step(idx, *step, &tx.dest, entries)?;
         let (reg_after, links_after) = backend.read_state(&tx.dest, entries)?;
         if plan.classify_prefix(entries, &reg_after, &links_after)? != idx + 1 {
@@ -758,6 +772,11 @@ fn compensate_entry_plan(
             return Err(format!("入口补偿步骤 {idx} 前现场发生变化，已停止恢复"));
         }
         tx.arm_undo_step(idx)?;
+        tx.verify_step_preconditions(
+            transaction::EntryStatePhase::Compensating,
+            None,
+            Some(idx),
+        )?;
         backend.undo_step(idx, plan.steps[idx], &tx.dest, entries)?;
         let (after_reg, after_links) = backend.read_state(&tx.dest, entries)?;
         if plan.classify_prefix(entries, &after_reg, &after_links)? != idx {
@@ -1032,6 +1051,11 @@ fn install_files_frozen_inner(
         }
         tx.rollback(observer)
             .map_err(|rollback| format!("{e}；回滚失败：{rollback}"))?;
+        observer
+            .verify(&tx, transaction::EntryExpectation::Terminal)
+            .map_err(|verify| {
+                format!("{e}；已回滚，但系统入口最终复核不一致（已保留现场）：{verify}")
+            })?;
         return Err(e);
     }
     if let Some(entries) = entries {
@@ -1059,6 +1083,15 @@ fn install_files_frozen_inner(
     }
     tx.cleanup(observer)
         .map_err(|e| format!("新版已提交，事务清理受阻（请勿回滚或重复安装）：{e}"))?;
+    #[cfg(test)]
+    transaction::test_phase("final-entry-check");
+    // S6-01 final success boundary: before returning full success, re-observe
+    // managed registration, shortcuts and required formal targets using the
+    // still-trusted in-memory frozen entry snapshot.
+    observer
+        .verify(&tx, transaction::EntryExpectation::Updated)
+        .and_then(|_| verify_committed_formal_targets(dir, Some(&state), payload))
+        .map_err(committed_final_error)?;
     Ok(state)
 }
 
@@ -1439,7 +1472,11 @@ fn recover_uncommitted_with(
     } else {
         drop(dir_pins);
     }
-    tx.rollback(observer)
+    tx.rollback(observer)?;
+    observer
+        .verify(tx, transaction::EntryExpectation::Terminal)
+        .map_err(|e| format!("已回滚，但最终系统入口复核不一致（已保留现场）：{e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1521,6 +1558,187 @@ fn verify_disk_entries_with(
     Ok(())
 }
 
+fn verify_final_registration(dir: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let snapshot = tests::mock_registration(dir)?;
+        registry::verify_registration_snapshot(&snapshot, dir)
+    }
+    #[cfg(not(test))]
+    {
+        registry::verify_registration(dir)
+    }
+}
+
+fn committed_final_error(error: String) -> String {
+    format!(
+        "新版已提交，但系统入口或正式目标最终复核不一致（请勿回滚或重复安装，请保留材料并核查）：{error}"
+    )
+}
+
+fn verify_committed_formal_targets(
+    dir: &Path,
+    expected_state: Option<&InstallState>,
+    payload: &Payload,
+) -> Result<(), String> {
+    let marker = dir.join("install-state.json");
+    validate::reject_reparse_in_chain(&marker).map_err(|e| e.message())?;
+    let disk = identity::load_state(&marker)?;
+    if disk.state_version != identity::STATE_VERSION
+        || disk.version != super::APP_VERSION
+        || !identity::state_matches_dir(&disk, dir)
+    {
+        return Err("已提交安装身份不匹配".into());
+    }
+    if let Some(expected) = expected_state {
+        if disk != *expected {
+            return Err("install-state.json 与本次提交身份不一致".into());
+        }
+    }
+    for (rel, expected) in payload.files() {
+        let path = dir.join(rel);
+        validate::reject_reparse_in_chain(&path).map_err(|e| e.message())?;
+        let actual = std::fs::read(&path).map_err(|e| format!("无法读取正式文件 {rel}：{e}"))?;
+        if actual != expected {
+            return Err(format!("正式文件内容不一致：{rel}"));
+        }
+    }
+    Ok(())
+}
+
+/// Final observation boundary after terminal cleanup: verify managed
+/// registration, frozen entry witness (when available) and formal targets.
+fn final_committed_disk_check(
+    tx: &Transaction,
+    source: &Origin,
+    dir: &Path,
+    payload: &Payload,
+    expected_state: Option<&InstallState>,
+) -> Result<(), String> {
+    verify_disk_entries(tx, source)?;
+    verify_final_registration(dir)?;
+    verify_committed_formal_targets(dir, expected_state, payload)
+}
+
+fn cleanup_rolled_back(tx: &mut Transaction, source: &Origin) -> Result<(), String> {
+    let observer = SnapshotObserver {
+        source,
+        expected: None,
+    };
+    tx.cleanup(&observer)
+        .map_err(|e| format!("上一次安装事务已回滚，清理受阻（请保留材料）：{e}"))?;
+    #[cfg(test)]
+    transaction::test_phase("rolledback-final-entry-check");
+    observer
+        .verify(tx, transaction::EntryExpectation::Terminal)
+        .map_err(|e| format!("已回滚，但最终系统入口复核不一致（已保留现场）：{e}"))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOutcomeKind {
+    /// Full verified success (`Ok` only after final entry/target re-observation).
+    Success,
+    /// Not committed: normal failure, rolled-back cleanup, or preserved failure scene.
+    NotCommitted,
+    /// Committed but terminal cleanup is blocked and materials are kept.
+    CommittedCleanupBlocked,
+    /// Committed and cleaned up (or records consumed), but the final entry/target
+    /// observation is inconsistent or unreadable; no pending material is fabricated.
+    CommittedFinalEntryUnconfirmed,
+    /// Commit decision cannot be confirmed; materials are preserved for inspection.
+    CommitUncertain,
+}
+
+/// Classify the externally visible result. Only `Ok` is a full verified
+/// success; every Err with a committed-attention message must skip driver,
+/// migration and launch follow-ups.
+pub fn classify_install_result(result: &Result<Option<String>, String>) -> InstallOutcomeKind {
+    match result {
+        Ok(_) => InstallOutcomeKind::Success,
+        Err(message) => classify_install_message(message),
+    }
+}
+
+pub fn classify_install_message(message: &str) -> InstallOutcomeKind {
+    if message.starts_with("新版已提交，但系统入口")
+        || message.starts_with("新版已提交，但最终系统入口")
+        || message.starts_with("已回滚，但最终系统入口")
+    {
+        InstallOutcomeKind::CommittedFinalEntryUnconfirmed
+    } else if message.starts_with("最终提交状态需重新核验") {
+        InstallOutcomeKind::CommitUncertain
+    } else if message.starts_with("新版已提交") || message.starts_with("上一次安装已提交") {
+        InstallOutcomeKind::CommittedCleanupBlocked
+    } else {
+        InstallOutcomeKind::NotCommitted
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FollowUpCounts {
+    pub driver: u32,
+    pub migration: u32,
+    pub launch: u32,
+}
+
+/// Shared GUI-worker follow-up gate. Only a fully verified `Ok` install result
+/// may invoke driver detection, deliver a migration notice or enable launch.
+pub fn run_gui_worker_followups<D, L>(
+    opts: &InstallOptions,
+    result: Result<Option<String>, String>,
+    mut driver: D,
+    mut launch: L,
+) -> (Result<InstallResult, String>, FollowUpCounts)
+where
+    D: FnMut(Option<String>) -> InstallResult,
+    L: FnMut(&InstallResult),
+{
+    let mut counts = FollowUpCounts::default();
+    let notice = match result {
+        Ok(notice) => notice,
+        Err(error) => return (Err(error), counts),
+    };
+    if notice.is_some() {
+        counts.migration += 1;
+    }
+    let outcome = driver(notice);
+    counts.driver += 1;
+    if outcome.ok && outcome.launch && !outcome.need_reboot && opts.launch_after {
+        launch(&outcome);
+        counts.launch += 1;
+    }
+    (Ok(outcome), counts)
+}
+
+/// CLI follow-up gate for the optional background client launch.
+pub fn run_cli_launch(
+    result: &Result<Option<String>, String>,
+    launch_requested: bool,
+    spawn: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Err(error) = result {
+        return Err(error.clone());
+    }
+    if launch_requested {
+        spawn()?;
+    }
+    Ok(())
+}
+
+/// Shared driver-only preflight used by the elevated GUI worker.
+pub fn verify_driver_only_preflight(install_dir: &Path) -> Result<(), String> {
+    transaction::Transaction::reject_pending(install_dir)?;
+    let state = identity::load_state(&install_dir.join("install-state.json"))?;
+    if !identity::state_matches_dir(&state, install_dir)
+        || state.version != super::APP_VERSION
+        || state.state_version != identity::STATE_VERSION
+    {
+        return Err("安装位置已改变，请重新运行安装器。".into());
+    }
+    verify_final_registration(install_dir)
+}
+
 fn cleanup_committed(
     tx: &mut Transaction,
     opts: &InstallOptions,
@@ -1530,37 +1748,46 @@ fn cleanup_committed(
     if tx.committed_record_consumed() {
         // The last journal was removed only after full verification. An empty
         // committed cleanup directory cannot fabricate a full entry snapshot.
-        registry::verify_registration(&opts.install_dir)?;
         let marker = opts.install_dir.join("install-state.json");
         validate::reject_reparse_in_chain(&marker).map_err(|e| e.message())?;
-        let state = identity::load_state(&marker)?;
-        if state.state_version != identity::STATE_VERSION
-            || state.version != super::APP_VERSION
-            || !identity::state_matches_dir(&state, &opts.install_dir)
+        let expected_state = identity::load_state(&marker)?;
+        if expected_state.state_version != identity::STATE_VERSION
+            || expected_state.version != super::APP_VERSION
+            || !identity::state_matches_dir(&expected_state, &opts.install_dir)
         {
             return Err("已提交安装身份不匹配，保留清理记录".into());
         }
-        for (rel, expected) in payload.files() {
-            let path = opts.install_dir.join(rel);
-            validate::reject_reparse_in_chain(&path).map_err(|e| e.message())?;
-            if std::fs::read(path).map_err(|e| format!("已提交载荷核验失败 {rel}：{e}"))?
-                != expected
-            {
-                return Err(format!("已提交载荷内容不匹配：{rel}，保留清理记录"));
-            }
-        }
-        return tx
-            .cleanup(&EmptyResidueObserver)
-            .map_err(|e| format!("新版已提交，空清理残留移除待重试：{e}"));
+        verify_final_registration(&opts.install_dir)?;
+        verify_committed_formal_targets(
+            &opts.install_dir,
+            Some(&expected_state),
+            payload,
+        )?;
+        tx.cleanup(&EmptyResidueObserver)
+            .map_err(|e| format!("新版已提交，空清理残留移除待重试：{e}"))?;
+        // Final observation boundary even when the last credential was
+        // already consumed: never fabricate pending material.
+        final_committed_disk_check(
+            tx,
+            source,
+            &opts.install_dir,
+            payload,
+            Some(&expected_state),
+        )
+        .map_err(committed_final_error)?;
+        return Ok(());
     }
     let observer = SnapshotObserver {
         source,
         expected: None,
     };
     verify_disk_entries(tx, source)?;
+    verify_final_registration(&opts.install_dir)?;
+    let marker = opts.install_dir.join("install-state.json");
+    let expected_state = identity::load_state(&marker)?;
     let _link_pins = observer.pin_links(tx)?;
     // Re-check all fields before touching a verified v1 legacy core.
-    registry::verify_registration(&opts.install_dir)?;
+    verify_final_registration(&opts.install_dir)?;
     if let Some(core) = tx
         .previous_state()
         .and_then(|old| old.verified_legacy_core(&opts.install_dir))
@@ -1574,7 +1801,19 @@ fn cleanup_committed(
     }
     drop(_link_pins);
     tx.cleanup(&observer)
-        .map_err(|e| format!("新版已提交，事务清理受阻（请勿回滚或重复安装）：{e}"))
+        .map_err(|e| format!("新版已提交，事务清理受阻（请勿回滚或重复安装）：{e}"))?;
+    #[cfg(test)]
+    transaction::test_phase("final-entry-check");
+    // S6-01: re-observe using the frozen/terminal entry witness and formal
+    // targets after the final cleanup log was consumed, before reporting success.
+    final_committed_disk_check(
+        tx,
+        source,
+        &opts.install_dir,
+        payload,
+        Some(&expected_state),
+    )
+    .map_err(committed_final_error)
 }
 
 /// Shared file/registration transaction for the GUI worker and terminal installer.
@@ -1604,11 +1843,7 @@ pub fn install_package(
         }
         verify_disk_entries(&tx, source)?;
         if tx.cleanup_only() {
-            let observer = SnapshotObserver {
-                source,
-                expected: None,
-            };
-            tx.cleanup(&observer)?;
+            cleanup_rolled_back(&mut tx, source)?;
             return Err("上一次安装事务已恢复，请重新打开安装器以确认目录和安装选项。".into());
         }
     } else {
@@ -1709,6 +1944,27 @@ pub fn install_package(
             "无事务记录的旧备份已保留：{}",
             old_backups.join("、")
         ));
+    }
+    // S6-01 final return boundary for GUI/CLI callers: re-observe with the
+    // still-trusted frozen entry snapshot and formal targets immediately
+    // before reporting success. A failure is reported as committed-attention
+    // and must not launch the client or run driver follow-ups.
+    let final_check = (|| -> Result<(), String> {
+        entries.validate_recovery(
+            &opts.install_dir,
+            source,
+            estimate(payload),
+            true,
+        )?;
+        let (_, new) = entries.observe(&opts.install_dir)?;
+        if !new {
+            return Err("系统入口不再是完整新态".into());
+        }
+        verify_final_registration(&opts.install_dir)?;
+        verify_committed_formal_targets(&opts.install_dir, None, payload)
+    })();
+    if let Err(error) = final_check {
+        return Err(committed_final_error(error));
     }
     Ok((!notices.is_empty()).then(|| notices.join("\n")))
 }
@@ -2028,6 +2284,7 @@ pub fn remove_empty_install_dir(dir: &Path) -> bool {
 mod tests {
     mod round4;
     mod round5;
+    mod round6;
     use super::*;
     use crate::install::origin::Origin;
 

@@ -140,19 +140,28 @@ fn install(options: &Options) -> Result<InstallResult, Failure> {
     require_driver(driver::detect_with(&driver::RealDriverHost)).map_err(failure)?;
     let payload = flow::default_payload().map_err(failure)?;
     let source = origin::capture_current_origin(&origin::new_nonce()).map_err(failure)?;
-    let migration_notice =
-        flow::install_package(&opts, &source, &payload, &mut |_, _| {}, &|| false)
-            .map_err(failure)?;
-    if options.launch {
-        std::process::Command::new(opts.install_dir.join(super::GUI_EXE_NAME))
+    let install_result =
+        flow::install_package(&opts, &source, &payload, &mut |_, _| {}, &|| false);
+    if let Err(error) = &install_result {
+        return Err(failure(error.clone()));
+    }
+    let launch_dir = opts.install_dir.clone();
+    // S6-01/S6-06: the background client launch is gated on a fully verified
+    // install result through the shared helper; a committed-attention Err never
+    // spawns the client.
+    flow::run_cli_launch(&install_result, options.launch, || {
+        std::process::Command::new(launch_dir.join(super::GUI_EXE_NAME))
             .arg(crate::platform::AUTOSTART_ARG)
-            .current_dir(&opts.install_dir)
+            .current_dir(&launch_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| failure(format!("客户端已安装，但后台启动失败：{e}")))?;
-    }
+            .map(|_| ())
+            .map_err(|e| format!("客户端已安装，但后台启动失败：{e}"))
+    })
+    .map_err(failure)?;
+    let migration_notice = install_result.unwrap_or(None);
     Ok(InstallResult {
         ok: true,
         install_dir: opts.install_dir.to_string_lossy().into_owned(),
