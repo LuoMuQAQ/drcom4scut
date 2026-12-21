@@ -250,6 +250,76 @@ impl RegistrationSnapshot {
         self.restore_at(HKEY_LOCAL_MACHINE, UNINSTALL_SUBKEY, dir)
     }
 
+    /// Recreate a previously detached uninstall key when a cross-directory
+    /// migration rolls back before committing the new location.
+    pub(super) fn restore_detached(&self, dir: &Path) -> Result<(), String> {
+        self.restore_detached_at(HKEY_LOCAL_MACHINE, UNINSTALL_SUBKEY, dir)
+    }
+
+    fn restore_detached_at(&self, root: HKEY, subkey: &str, dir: &Path) -> Result<(), String> {
+        self.validate_recovery()?;
+        if !self.existed {
+            return Ok(());
+        }
+        enforce_single_install(dir, read_location(root, subkey)?.as_deref())?;
+        let current = Self::read_at(root, subkey, dir, false)?;
+        if &current == self {
+            return Ok(());
+        }
+        if current.existed {
+            return self.restore_at(root, subkey, dir);
+        }
+        use windows::Win32::System::Registry::*;
+        let sub = wide(subkey);
+        let mut key = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR(sub.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("无法重建旧卸载登记（{}）", status.0));
+        }
+        let result = (|| {
+            for (name, value) in FIELDS.iter().zip(&self.values) {
+                let Some((kind, bytes)) = value else {
+                    continue;
+                };
+                let name_w = wide(name);
+                let status = unsafe {
+                    RegSetValueExW(
+                        key,
+                        PCWSTR(name_w.as_ptr()),
+                        None,
+                        REG_VALUE_TYPE(*kind),
+                        Some(bytes),
+                    )
+                };
+                if status != ERROR_SUCCESS {
+                    return Err(format!("重建旧卸载登记字段 {name} 失败（{}）", status.0));
+                }
+            }
+            Ok(())
+        })();
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        result?;
+        if Self::read_at(root, subkey, dir, false)? != *self {
+            return Err("重建旧卸载登记后核验不一致".into());
+        }
+        super::shortcuts::notify_shell();
+        Ok(())
+    }
+
     fn restore_at(&self, root: HKEY, subkey: &str, dir: &Path) -> Result<(), String> {
         self.validate_recovery()?;
         let current = Self::read_at(root, subkey, dir, false)?;
@@ -957,5 +1027,70 @@ mod tests {
                 ERROR_SUCCESS
             );
         }
+    }
+
+    #[test]
+    fn restore_detached_recreates_deleted_registration_and_respects_other_install() {
+        use windows::Win32::System::Registry::*;
+        let name = format!(
+            r"Software\TideLink-detached-test-{}",
+            super::super::identity::new_install_id()
+        );
+        let dir = Path::new(r"C:\Synthetic Legacy");
+        let other = Path::new(r"C:\Synthetic Other");
+        let sub = wide(&name);
+        let original = unsafe {
+            let mut key = HKEY::default();
+            assert_eq!(
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(sub.as_ptr()),
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+                    None,
+                    &mut key,
+                    None
+                ),
+                ERROR_SUCCESS
+            );
+            let location: Vec<u8> = install_location(dir)
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let display: Vec<u8> = "TideLink"
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            for (field, kind, data) in [
+                ("InstallLocation", REG_SZ, location.as_slice()),
+                ("DisplayName", REG_SZ, display.as_slice()),
+                ("NoModify", REG_DWORD, &1u32.to_le_bytes()[..]),
+            ] {
+                assert_eq!(
+                    RegSetValueExW(key, PCWSTR(wide(field).as_ptr()), None, kind, Some(data)),
+                    ERROR_SUCCESS
+                );
+            }
+            let _ = RegCloseKey(key);
+            RegistrationSnapshot::capture_at(HKEY_CURRENT_USER, &name, dir).unwrap()
+        };
+        delete_if_ours(HKEY_CURRENT_USER, &name, dir).unwrap();
+        assert!(read_location(HKEY_CURRENT_USER, &name).unwrap().is_none());
+        original
+            .restore_detached_at(HKEY_CURRENT_USER, &name, dir)
+            .unwrap();
+        assert_eq!(
+            RegistrationSnapshot::capture_at(HKEY_CURRENT_USER, &name, dir).unwrap(),
+            original
+        );
+        // Refuses to overwrite a key already belonging to another directory.
+        assert!(original
+            .restore_detached_at(HKEY_CURRENT_USER, &name, other)
+            .is_err());
+        delete_if_ours(HKEY_CURRENT_USER, &name, dir).unwrap();
     }
 }

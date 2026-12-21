@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
-use log::{error, info};
+use log::{error, info, warn};
 use std::{future::Future, pin::Pin};
 use trust_dns_resolver::config::{
     LookupIpStrategy, NameServerConfig, Protocol, ResolverConfig, ResolverOpts,
@@ -204,24 +204,66 @@ impl RuntimeProvider for DnsRuntime {
     }
 }
 
-pub(crate) fn resolve_dns(
-    settings: &Settings,
+fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn pick_resolved_ip(
+    ips: impl IntoIterator<Item = IpAddr>,
+    require_ipv4: bool,
+    reject_fake_ip: bool,
+) -> Option<IpAddr> {
+    ips.into_iter().find(|ip| {
+        (!require_ipv4 || ip.is_ipv4()) && (!reject_fake_ip || !is_fake_ip(*ip))
+    })
+}
+
+fn resolve_with_policy(
     binding: Option<TransportBinding>,
+    cancelled: impl Fn() -> bool,
+    mut query: impl FnMut(Option<TransportBinding>, bool) -> Option<(IpAddr, SocketAddr)>,
+) -> Option<(IpAddr, SocketAddr)> {
+    if cancelled() {
+        return None;
+    }
+    if let Some(found) = query(binding, false) {
+        return Some(found);
+    }
+    // Windows TUN proxies (Clash / FlClash / Mihomo / sing-box / WireGuard)
+    // commonly install WFP rules blocking outbound port 53 on physical NICs.
+    // Keep Dr.COM UDP:61440 bound to the selected NIC, but fall back to
+    // unbound DNS (rejecting 198.18.0.0/15 FakeIP) when bound DNS fails.
+    if binding.is_some() && !cancelled() {
+        warn!(
+            "Interface-bound DNS failed on all servers (possible VPN/TUN DNS filter); falling back to unbound DNS lookup."
+        );
+        return query(None, true);
+    }
+    None
+}
+
+fn query_dns_servers(
+    runtime: &tokio::runtime::Runtime,
+    settings: &Settings,
+    query_binding: Option<TransportBinding>,
+    require_ipv4: bool,
+    reject_fake_ip: bool,
     ctx: &Context,
 ) -> Option<(IpAddr, SocketAddr)> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    info!("DNS resolving...");
-    let r = settings
+    settings
         .dns
         .iter()
         .filter_map(|address| {
             if ctx.cancelled() {
                 return None;
             }
-            if binding.is_some() && !address.is_ipv4() {
+            if require_ipv4 && !address.is_ipv4() {
                 return None;
             }
             let mut config = ResolverConfig::new();
@@ -230,45 +272,105 @@ pub(crate) fn resolve_dns(
                 protocol: Protocol::Udp,
                 tls_dns_name: None,
                 trust_negative_responses: false,
-                bind_addr: binding.map(|b| SocketAddr::new(b.source.into(), 0)),
+                bind_addr: query_binding.map(|b| SocketAddr::new(b.source.into(), 0)),
             });
-            info!("Use DNS: {}:{}", address.ip(), address.port());
+            info!(
+                "Use DNS: {}:{}{}",
+                address.ip(),
+                address.port(),
+                if query_binding.is_none() && reject_fake_ip {
+                    " (unbound fallback)"
+                } else {
+                    ""
+                }
+            );
             // Drive the resolver on this owner thread; dropping the runtime
             // cancels the DNS tasks, with no detached blocking resolver thread.
             let lookup = runtime.block_on(async {
                 let mut opts = ResolverOpts::default();
-                if binding.is_some() {
+                if require_ipv4 {
                     opts.ip_strategy = LookupIpStrategy::Ipv4Only;
                 }
+                let server_budget = if query_binding.is_some() {
+                    opts.timeout = Duration::from_millis(1200);
+                    opts.attempts = 1;
+                    Duration::from_millis(1200)
+                } else {
+                    opts.timeout = Duration::from_secs(3);
+                    opts.attempts = 2;
+                    Duration::from_secs(4)
+                };
                 let resolver = AsyncResolver::new(
                     config,
                     opts,
                     GenericConnector::new(DnsRuntime {
                         handle: TokioHandle::default(),
-                        binding,
+                        binding: query_binding,
                     }),
                 );
                 let query = resolver.lookup_ip(&settings.host);
                 tokio::pin!(query);
+                let deadline = Instant::now() + server_budget;
                 loop {
-                    if ctx.cancelled() {
+                    if ctx.cancelled() || Instant::now() >= deadline {
                         return None;
                     }
-                    if let Ok(result) =
-                        tokio::time::timeout(Duration::from_millis(200), &mut query).await
-                    {
+                    let step = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(200));
+                    if let Ok(result) = tokio::time::timeout(step, &mut query).await {
                         return result.ok();
                     }
                 }
             })?;
-            if let Some(ip) = lookup.iter().find(|ip| binding.is_none() || ip.is_ipv4()) {
+            if let Some(ip) = pick_resolved_ip(lookup.iter(), require_ipv4, reject_fake_ip) {
                 Some((ip, *address))
             } else {
-                error!("No addresses returned!");
+                error!("No usable addresses returned!");
                 None
             }
         })
-        .next();
+        .next()
+}
+
+pub(crate) fn resolve_dns(
+    settings: &Settings,
+    binding: Option<TransportBinding>,
+    ctx: &Context,
+) -> Option<(IpAddr, SocketAddr)> {
+    let require_ipv4 = binding.is_some();
+    if let Ok(literal) = settings.host.parse::<IpAddr>() {
+        if !require_ipv4 || literal.is_ipv4() {
+            let dns = settings
+                .dns
+                .iter()
+                .copied()
+                .find(|a| !require_ipv4 || a.is_ipv4())
+                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53));
+            info!("Resolve result:");
+            info!("IP: {} (literal)", literal);
+            return Some((literal, dns));
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    info!("DNS resolving...");
+    let r = resolve_with_policy(
+        binding,
+        || ctx.cancelled(),
+        |query_binding, reject_fake_ip| {
+            query_dns_servers(
+                &runtime,
+                settings,
+                query_binding,
+                require_ipv4,
+                reject_fake_ip,
+                ctx,
+            )
+        },
+    );
     info!("Resolve result:");
     if let Some(r1) = r {
         info!("IP: {}", &r1.0);
@@ -892,5 +994,84 @@ fn round4_dns_transport_contract() {
             |_| panic!()
         )
         .is_err()
+    );
+}
+
+#[test]
+fn bound_dns_falls_back_to_unbound_without_accepting_fake_ip() {
+    let binding = TransportBinding {
+        source: Ipv4Addr::new(125, 216, 249, 80),
+        index: 18,
+    };
+    let dns: SocketAddr = "202.38.193.33:53".parse().unwrap();
+    let real_ip: IpAddr = "202.38.210.131".parse().unwrap();
+
+    // 1. When bound DNS succeeds, unbound fallback is never called.
+    let mut calls = Vec::new();
+    let ok = resolve_with_policy(
+        Some(binding),
+        || false,
+        |b, reject_fake| {
+            calls.push((b, reject_fake));
+            Some((real_ip, dns))
+        },
+    );
+    assert_eq!(ok, Some((real_ip, dns)));
+    assert_eq!(calls, vec![(Some(binding), false)]);
+
+    // 2. When bound DNS fails (e.g. TUN/WFP blocks port 53 on physical NIC),
+    //    falls back to unbound DNS with FakeIP rejection enabled.
+    let mut calls = Vec::new();
+    let fallback = resolve_with_policy(
+        Some(binding),
+        || false,
+        |b, reject_fake| {
+            calls.push((b, reject_fake));
+            if b.is_some() {
+                None
+            } else {
+                Some((real_ip, dns))
+            }
+        },
+    );
+    assert_eq!(fallback, Some((real_ip, dns)));
+    assert_eq!(calls, vec![(Some(binding), false), (None, true)]);
+
+    // 3. Cancellation suppresses unbound fallback.
+    let cancelled = std::cell::Cell::new(false);
+    let mut calls = Vec::new();
+    let stopped = resolve_with_policy(
+        Some(binding),
+        || cancelled.get(),
+        |b, reject_fake| {
+            calls.push((b, reject_fake));
+            cancelled.set(true);
+            None
+        },
+    );
+    assert_eq!(stopped, None);
+    assert_eq!(calls, vec![(Some(binding), false)]);
+
+    // 4. FakeIP (198.18.0.0/15) is filtered out on unbound fallback while real IPs pass.
+    assert!(is_fake_ip("198.18.0.1".parse().unwrap()));
+    assert!(is_fake_ip("198.19.255.254".parse().unwrap()));
+    assert!(!is_fake_ip("198.17.255.254".parse().unwrap()));
+    assert!(!is_fake_ip("198.20.0.1".parse().unwrap()));
+    assert!(!is_fake_ip(real_ip));
+    assert_eq!(
+        pick_resolved_ip(
+            [
+                "198.18.0.42".parse().unwrap(),
+                "::1".parse().unwrap(),
+                real_ip,
+            ],
+            true,
+            true,
+        ),
+        Some(real_ip)
+    );
+    assert_eq!(
+        pick_resolved_ip(["198.18.0.42".parse().unwrap()], true, true),
+        None
     );
 }

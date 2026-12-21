@@ -189,18 +189,28 @@ pub(crate) unsafe fn create_state(
 
 unsafe fn init(hwnd: HWND) -> State {
     let mut options = InstallOptions::default();
-    if let Ok(pf) = knownfolder::program_files() {
-        options.install_dir = pf.join("drcom4scutGUI");
-    }
-    if let Ok(Some(existing)) = drcom4scut_gui::install::registry::registered_install_dir() {
-        options.install_dir = existing;
-    }
-    if let Ok(state) = drcom4scut_gui::install::identity::load_state(
-        &options.install_dir.join("install-state.json"),
-    ) {
-        if drcom4scut_gui::install::identity::state_matches_dir(&state, &options.install_dir) {
-            options.desktop_shortcut = state.desktop_shortcut;
-            options.start_menu_shortcut = state.start_menu_shortcut;
+    let default_dir = knownfolder::default_install_dir().unwrap_or_else(|_| options.install_dir.clone());
+    let registered = drcom4scut_gui::install::registry::registered_install_dir()
+        .ok()
+        .flatten();
+    options.install_dir = flow::resolve_initial_install_dir(registered.as_deref(), &default_dir);
+    let legacy_default = knownfolder::legacy_default_install_dir().ok();
+    for candidate in [
+        registered.as_deref(),
+        legacy_default.as_deref(),
+        Some(options.install_dir.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(state) =
+            drcom4scut_gui::install::identity::load_state(&candidate.join("install-state.json"))
+        {
+            if drcom4scut_gui::install::identity::state_matches_dir(&state, candidate) {
+                options.desktop_shortcut = state.desktop_shortcut;
+                options.start_menu_shortcut = state.start_menu_shortcut;
+                break;
+            }
         }
     }
     let (tx, detection) = mpsc::channel();

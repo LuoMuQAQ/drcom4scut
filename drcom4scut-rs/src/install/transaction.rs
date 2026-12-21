@@ -1608,6 +1608,7 @@ impl Transaction {
             // Reserve a private, no-overwrite destination for the actual
             // object removed from the install tree. Keep the separate copy.
             let displaced = self.staging.join("swap").join(rel);
+            let mut post_move_dacl: Option<String> = None;
             if old.is_some() {
                 self.ensure_private_parent(&displaced)?;
                 if !self.skip_acl {
@@ -1615,7 +1616,17 @@ impl Transaction {
                     let dacl = self.journal.old_dacls[index]
                         .as_deref()
                         .ok_or("原目标 DACL 缺失")?;
-                    super::acl::apply_sddl(&from, dacl)?;
+                    if super::acl::is_protected_dacl(dacl) {
+                        super::acl::apply_sddl(&from, dacl)?;
+                    } else {
+                        // Unprotected/inheriting DACLs (e.g. 0.4.1 licenses/* with
+                        // D:AI(A;ID;...)) must be applied after moving `from` into
+                        // its real target parent; applying while inside staging/new
+                        // recomputes inheritance from the SY+BA-only recovery parent
+                        // and strips BU read access. In transit `from` keeps the safe
+                        // protected install_tree_sddl() applied during stage_file().
+                        post_move_dacl = Some(dacl.to_string());
+                    }
                 }
             }
             #[cfg(test)]
@@ -1638,6 +1649,16 @@ impl Transaction {
                 self.verify_old_dacl(&displaced, index)?;
             }
             move_unoccupied(&from, &to).map_err(|e| format!("提交 {rel} 失败：{e}"))?;
+            if let Some(dacl) = post_move_dacl {
+                let expected_id = self
+                    .journal
+                    .owned
+                    .get(&format!("new/{rel}"))
+                    .ok_or_else(|| format!("缺少新版目标归属记录：{rel}"))?;
+                let _pin = pin_for_dacl_update(&to, expected_id)?;
+                super::acl::apply_sddl(&to, &dacl)?;
+                self.verify_old_dacl(&to, index)?;
+            }
             #[cfg(test)]
             test_phase(&format!("after-replace-{rel}"));
         }
@@ -2431,7 +2452,7 @@ impl Transaction {
                 .dest
                 .join(format!("{prefix}{}", self.journal.transaction_id));
             if self.staging != cleaning {
-                move_unoccupied(&self.staging, &cleaning)
+                move_unoccupied_cleanup(&self.staging, &cleaning)
                     .map_err(|e| format!("事务已结束，清理待重试：{e}"))?;
                 self.staging = cleaning;
                 #[cfg(test)]
@@ -2550,7 +2571,7 @@ impl Transaction {
             .dest
             .join(format!("{prefix}{}", self.journal.transaction_id));
         if self.staging != cleaning {
-            move_unoccupied(&self.staging, &cleaning)
+            move_unoccupied_cleanup(&self.staging, &cleaning)
                 .map_err(|e| format!("事务已结束，清理待重试：{e}"))?;
             self.staging = cleaning;
             #[cfg(test)]
@@ -2720,6 +2741,25 @@ fn delete_verified(
     delete_verified_strict(path, id, hash, directory, false)
 }
 
+const TRANSIENT_CLEANUP_BACKOFF_MS: &[u64] = &[25, 50, 100, 150, 200];
+
+/// Hold a target file against deletion or rename (`share_mode = READ|WRITE`,
+/// denying `DELETE`) while updating its DACL under its real parent directory.
+fn pin_for_dacl_update(path: &Path, expected: &ObjectId) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    check_path(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x02200000)
+        .open(path)
+        .map_err(|e| format!("无法锁定目标权限更新 {}：{e}", path.display()))?;
+    if &object_id(&file)? != expected || file.metadata().map_err(|e| e.to_string())?.is_dir() {
+        return Err(format!("设置权限前目标对象已变化：{}", path.display()));
+    }
+    Ok(file)
+}
+
 fn delete_verified_strict(
     path: &Path,
     id: Option<&ObjectId>,
@@ -2729,45 +2769,70 @@ fn delete_verified_strict(
 ) -> Result<(), String> {
     use std::io::Read;
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
     };
-    check_path(path)?;
-    let mut file = match std::fs::OpenOptions::new()
-        .access_mode(0x10000 | if directory { 0 } else { 0x80000000 })
-        .share_mode(1)
-        .custom_flags(0x02200000)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_present => return Ok(()),
-        Err(e) => return Err(format!("无法清理 {}：{e}", path.display())),
-    };
-    if id != Some(&object_id(&file)?)
-        || file.metadata().map_err(|e| e.to_string())?.is_dir() != directory
-    {
-        return Err(format!("清理对象归属已改变，已保留：{}", path.display()));
-    }
-    if let Some(expected) = hash {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if super::driver::sha256_hex(&bytes) != expected {
-            return Err(format!("清理对象内容已改变，已保留：{}", path.display()));
+    for attempt in 0..=TRANSIENT_CLEANUP_BACKOFF_MS.len() {
+        check_path(path)?;
+        let mut file = match std::fs::OpenOptions::new()
+            .access_mode(0x10000 | if directory { 0 } else { 0x80000000 })
+            .share_mode(1)
+            .custom_flags(0x02200000)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_present => return Ok(()),
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
+                    && attempt < TRANSIENT_CLEANUP_BACKOFF_MS.len() =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    TRANSIENT_CLEANUP_BACKOFF_MS[attempt],
+                ));
+                continue;
+            }
+            Err(e) => return Err(format!("无法清理 {}：{e}", path.display())),
+        };
+        if id != Some(&object_id(&file)?)
+            || file.metadata().map_err(|e| e.to_string())?.is_dir() != directory
+        {
+            return Err(format!("清理对象归属已改变，已保留：{}", path.display()));
+        }
+        if let Some(expected) = hash {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if super::driver::sha256_hex(&bytes) != expected {
+                return Err(format!("清理对象内容已改变，已保留：{}", path.display()));
+            }
+        }
+        let info = FILE_DISPOSITION_INFO {
+            DeleteFile: true.into(),
+        };
+        match unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                (&info as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if directory
+                    && e.code() == ERROR_DIR_NOT_EMPTY.to_hresult()
+                    && attempt < TRANSIENT_CLEANUP_BACKOFF_MS.len() =>
+            {
+                drop(file);
+                std::thread::sleep(std::time::Duration::from_millis(
+                    TRANSIENT_CLEANUP_BACKOFF_MS[attempt],
+                ));
+                continue;
+            }
+            Err(e) => return Err(format!("无法清理 {}：{e}", path.display())),
         }
     }
-    let info = FILE_DISPOSITION_INFO {
-        DeleteFile: true.into(),
-    };
-    unsafe {
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileDispositionInfo,
-            (&info as *const FILE_DISPOSITION_INFO).cast(),
-            std::mem::size_of_val(&info) as u32,
-        )
-    }
-    .map_err(|e| format!("无法清理 {}：{e}", path.display()))
+    unreachable!()
 }
 
 fn remove_dir(path: &Path) -> Result<(), String> {
@@ -2806,6 +2871,34 @@ fn move_unoccupied(from: &Path, to: &Path) -> windows::core::Result<()> {
             MOVEFILE_WRITE_THROUGH,
         )
     }
+}
+
+/// Rename a terminal staging directory to its cleaning name with bounded backoff
+/// only for transient sharing/access locks (on NTFS, an open handle on the
+/// directory returns `ERROR_SHARING_VIOLATION`, while an antivirus scan handle
+/// on a descendant PE file returns `ERROR_ACCESS_DENIED`). Never overwrites an
+/// occupied destination (`ERROR_ALREADY_EXISTS` fails immediately).
+fn move_unoccupied_cleanup(from: &Path, to: &Path) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    for attempt in 0..=TRANSIENT_CLEANUP_BACKOFF_MS.len() {
+        check_path(from)?;
+        check_path(to)?;
+        match move_unoccupied(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if (e.code() == ERROR_SHARING_VIOLATION.to_hresult()
+                    || e.code() == ERROR_ACCESS_DENIED.to_hresult())
+                    && attempt < TRANSIENT_CLEANUP_BACKOFF_MS.len() =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    TRANSIENT_CLEANUP_BACKOFF_MS[attempt],
+                ));
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    unreachable!()
 }
 
 pub fn remove_empty_owned_dirs(dest: &Path, dirs: &[String]) {
@@ -3975,5 +4068,251 @@ pub(super) mod tests {
         tx.cleanup(&EmptyTestObserver).unwrap();
         assert_eq!(std::fs::read(dest.join("data/personal")).unwrap(), b"keep");
         std::fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[test]
+    fn pin_for_dacl_update_restores_inherited_dacl_under_target_parent() {
+        use crate::install::acl;
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tmp();
+        let target_dir = root.join("licenses");
+        let private_dir = root.join("private_licenses");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::create_dir(&private_dir).unwrap();
+        acl::apply_install_tree(&target_dir).unwrap();
+        acl::apply_sddl(&private_dir, acl::data_container_sddl().as_str()).unwrap();
+
+        let target = target_dir.join("NOTICE.txt");
+        std::fs::write(&target, b"old-notice").unwrap();
+        let orig_dacl = acl::current_dacl(&target).unwrap();
+        assert!(
+            !acl::is_protected_dacl(&orig_dacl),
+            "file created inside OICI folder should inherit unprotected DACL: {orig_dacl}"
+        );
+        assert!(orig_dacl.contains(";;;BU"), "expected inherited BU ACE: {orig_dacl}");
+
+        let staged = private_dir.join("NOTICE.txt");
+        std::fs::write(&staged, b"new-notice").unwrap();
+        acl::apply_install_tree(&staged).unwrap();
+        let staged_id = path_id(&staged).unwrap().unwrap();
+        std::fs::remove_file(&target).unwrap();
+        move_unoccupied(&staged, &target).unwrap();
+
+        let guard = pin_for_dacl_update(&target, &staged_id).unwrap();
+        // While pinned, delete/rename must be denied.
+        let del_try = std::fs::OpenOptions::new()
+            .access_mode(0x10000)
+            .share_mode(7)
+            .open(&target);
+        assert!(del_try.is_err(), "pin_for_dacl_update must deny DELETE access");
+
+        // Applying inherited DACL under target_dir while pinned must succeed and match orig_dacl.
+        acl::apply_sddl(&target, &orig_dacl).unwrap();
+        assert_eq!(acl::current_dacl(&target).unwrap(), orig_dacl);
+        drop(guard);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn real_acl_upgrade_preserves_inherited_license_dacls_and_rollback_cleans_up() {
+        use crate::install::{acl, sid as install_sid};
+        if !install_sid::is_elevated() {
+            // Setting O:BA recovery owner requires an elevated process.
+            return;
+        }
+        let sid = "S-1-5-21-1-2-3-1001";
+        let setup_v041_tree = |dest: &Path| {
+            acl::apply_install_tree(dest).unwrap();
+            let lic = dest.join("licenses");
+            std::fs::create_dir(&lic).unwrap();
+            acl::apply_install_tree(&lic).unwrap();
+            for rel in ["drcom4scutGUI.exe", "uninstall.exe"] {
+                let p = dest.join(rel);
+                std::fs::write(&p, b"old-bin").unwrap();
+                acl::apply_install_tree(&p).unwrap();
+            }
+            for rel in [
+                "licenses/NOTICE.txt",
+                "licenses/GPL-3.0.txt",
+                "licenses/lucide-LICENSE",
+            ] {
+                // Created normally under licenses/ so they carry inherited D:AI(A;ID;...BU)
+                // exactly like real 0.4.1 installations.
+                std::fs::write(dest.join(rel), b"old-lic").unwrap();
+            }
+            let st_path = dest.join("install-state.json");
+            identity::save_state(&st_path, &identity::InstallState::new_for_test(dest, sid))
+                .unwrap();
+            acl::apply_install_tree(&st_path).unwrap();
+        };
+
+        // 1. Full real-ACL upgrade commit + cleanup.
+        {
+            let dest = tmp();
+            setup_v041_tree(&dest);
+            let orig_notice_dacl = acl::current_dacl(&dest.join("licenses/NOTICE.txt")).unwrap();
+            assert!(!acl::is_protected_dacl(&orig_notice_dacl));
+            assert!(orig_notice_dacl.contains(";;;BU"));
+            let orig_gui_dacl = acl::current_dacl(&dest.join("drcom4scutGUI.exe")).unwrap();
+            assert!(acl::is_protected_dacl(&orig_gui_dacl));
+
+            let before = snapshot(&dest, true).unwrap();
+            let prev = identity::load_state(&dest.join("install-state.json")).unwrap();
+            let mut next = prev.clone();
+            next.version = "0.4.2".into();
+            let mut tx = Transaction::begin_frozen(
+                &dest,
+                false,
+                Some(prev),
+                next.clone(),
+                sid,
+                true,
+                before,
+            )
+            .unwrap();
+            tx.save_entries(&Vec::<String>::new()).unwrap();
+            for rel in &MANAGED_FILES[..5] {
+                tx.stage_file(rel, b"new-042").unwrap();
+            }
+            tx.stage_file(
+                "install-state.json",
+                &serde_json::to_vec_pretty(&next).unwrap(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            tx.start_entries(0).unwrap();
+            tx.mark_entry_written(0).unwrap();
+            tx.complete_entries(&EmptyTestObserver).unwrap();
+            tx.finish(&EmptyTestObserver).unwrap();
+            tx.cleanup(&EmptyTestObserver).unwrap();
+
+            assert_eq!(std::fs::read(dest.join("licenses/NOTICE.txt")).unwrap(), b"new-042");
+            assert_eq!(
+                acl::current_dacl(&dest.join("licenses/NOTICE.txt")).unwrap(),
+                orig_notice_dacl
+            );
+            assert_eq!(
+                acl::current_dacl(&dest.join("drcom4scutGUI.exe")).unwrap(),
+                orig_gui_dacl
+            );
+            assert!(Transaction::pending_path(&dest).unwrap().is_none());
+            std::fs::remove_dir_all(dest).unwrap();
+        }
+
+        // 2. Full real-ACL upgrade rollback + cleanup.
+        {
+            let dest = tmp();
+            setup_v041_tree(&dest);
+            let orig_notice_dacl = acl::current_dacl(&dest.join("licenses/NOTICE.txt")).unwrap();
+            let before = snapshot(&dest, true).unwrap();
+            let prev = identity::load_state(&dest.join("install-state.json")).unwrap();
+            let mut next = prev.clone();
+            next.version = "0.4.2".into();
+            let mut tx = Transaction::begin_frozen(
+                &dest,
+                false,
+                Some(prev),
+                next.clone(),
+                sid,
+                true,
+                before,
+            )
+            .unwrap();
+            tx.save_entries(&Vec::<String>::new()).unwrap();
+            for rel in &MANAGED_FILES[..5] {
+                tx.stage_file(rel, b"new-042").unwrap();
+            }
+            tx.stage_file(
+                "install-state.json",
+                &serde_json::to_vec_pretty(&next).unwrap(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            tx.rollback(&EmptyTestObserver).unwrap();
+
+            assert_eq!(std::fs::read(dest.join("licenses/NOTICE.txt")).unwrap(), b"old-lic");
+            assert_eq!(
+                acl::current_dacl(&dest.join("licenses/NOTICE.txt")).unwrap(),
+                orig_notice_dacl
+            );
+            assert!(Transaction::pending_path(&dest).unwrap().is_none());
+            std::fs::remove_dir_all(dest).unwrap();
+        }
+    }
+
+    #[test]
+    fn cleanup_retries_transient_sharing_violation_and_rejects_permanent_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 1. Transient lock released after 80 ms must recover cleanly.
+        {
+            let dest = tmp();
+            std::fs::create_dir(dest.join("licenses")).unwrap();
+            for rel in &MANAGED_FILES[..5] {
+                std::fs::write(dest.join(rel), b"old").unwrap();
+            }
+            identity::save_state(
+                &dest.join("install-state.json"),
+                &identity::InstallState::new_for_test(&dest, "S-1-5-21-1-2-3-1001"),
+            )
+            .unwrap();
+            let mut tx = begin(&dest);
+            stage_all(&mut tx);
+            tx.commit().unwrap();
+            tx.start_entries(0).unwrap();
+            tx.mark_entry_written(0).unwrap();
+            tx.complete_entries(&EmptyTestObserver).unwrap();
+            tx.finish(&EmptyTestObserver).unwrap();
+
+            let locked_path = tx.staging.join("old/drcom4scutGUI.exe");
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&locked_path)
+                .unwrap();
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                drop(lock);
+            });
+            tx.cleanup(&EmptyTestObserver).unwrap();
+            releaser.join().unwrap();
+            assert!(Transaction::pending_path(&dest).unwrap().is_none());
+            std::fs::remove_dir_all(dest).unwrap();
+        }
+
+        // 2. Permanent lock must still fail and preserve staging directory.
+        {
+            let dest = tmp();
+            std::fs::create_dir(dest.join("licenses")).unwrap();
+            for rel in &MANAGED_FILES[..5] {
+                std::fs::write(dest.join(rel), b"old").unwrap();
+            }
+            identity::save_state(
+                &dest.join("install-state.json"),
+                &identity::InstallState::new_for_test(&dest, "S-1-5-21-1-2-3-1001"),
+            )
+            .unwrap();
+            let mut tx = begin(&dest);
+            stage_all(&mut tx);
+            tx.commit().unwrap();
+            tx.start_entries(0).unwrap();
+            tx.mark_entry_written(0).unwrap();
+            tx.complete_entries(&EmptyTestObserver).unwrap();
+            tx.finish(&EmptyTestObserver).unwrap();
+
+            let locked_path = tx.staging.join("old/drcom4scutGUI.exe");
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&locked_path)
+                .unwrap();
+            let err = tx.cleanup(&EmptyTestObserver).unwrap_err();
+            assert!(
+                err.contains("事务已结束，清理待重试"),
+                "expected sharing violation error, got: {err}"
+            );
+            drop(lock);
+            assert!(Transaction::pending_path(&dest).unwrap().is_some());
+            std::fs::remove_dir_all(dest).unwrap();
+        }
     }
 }

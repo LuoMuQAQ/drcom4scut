@@ -72,7 +72,11 @@ pub fn program_files_x86() -> Result<PathBuf, String> {
 }
 
 pub fn default_install_dir() -> Result<PathBuf, String> {
-    Ok(program_files()?.join("drcom4scutGUI"))
+    Ok(program_files()?.join(super::DEFAULT_INSTALL_DIR_NAME))
+}
+
+pub fn legacy_default_install_dir() -> Result<PathBuf, String> {
+    Ok(program_files()?.join(super::LEGACY_INSTALL_DIR_NAME))
 }
 
 pub fn public_desktop() -> Result<PathBuf, String> {
@@ -107,7 +111,13 @@ mod tests {
             assert_ne!(pf, x86, "Program Files 与 (x86) 必须不同");
         }
         let def = default_install_dir().unwrap();
-        assert_eq!(def.file_name().unwrap(), "drcom4scutGUI");
+        assert_eq!(def.file_name().unwrap(), crate::install::DEFAULT_INSTALL_DIR_NAME);
         assert_eq!(def.parent().unwrap(), pf.as_path());
+        let legacy = legacy_default_install_dir().unwrap();
+        assert_eq!(
+            legacy.file_name().unwrap(),
+            crate::install::LEGACY_INSTALL_DIR_NAME
+        );
+        assert_eq!(legacy.parent().unwrap(), pf.as_path());
     }
 }

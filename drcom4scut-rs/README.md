@@ -2,7 +2,7 @@
 
 **TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。当前正式版 **0.4.1** 的界面和下载文件仍使用旧名称。
 
-当前源码目标为 **0.4.2 候选版（未发布）**。保留原安装目录、`drcom4scutGUI.exe`、配置格式与自启标识。验收范围见 [第四轮本地验收报告](TIDELINK_0.4.2_ROUND4_REPORT.md)。
+当前源码目标为 **0.4.2 候选版（未发布）**。默认安装目录已切换为 64 位 Program Files 下的 `TideLink`（如检测到旧版安装在 `drcom4scutGUI` 目录，会自动迁移用户配置并清理旧目录），同时保留 `drcom4scutGUI.exe` 入口名、配置格式与自启标识。验收范围见 [第八轮本地验收报告](TIDELINK_0.4.2_ROUND8_REPORT.md)。
 
 本项目使用 Rust / Win32 编写，基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 独立维护，感谢原作者提供认证核心。
 

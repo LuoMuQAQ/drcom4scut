@@ -707,6 +707,7 @@ pub(crate) fn run_with_backend(
             break;
         }
         let mut delay = 1;
+        let max_device_wait = settings.reconnect.clamp(1, 3);
         loop {
             ctx.event(SessionStatus::Recovering);
             if ctx.wait(Duration::from_secs(delay)) {
@@ -717,7 +718,7 @@ pub(crate) fn run_with_backend(
                     current = Arc::new(device);
                     break;
                 }
-                Err(_) => delay = (delay * 2).min(settings.reconnect.max(1)),
+                Err(_) => delay = (delay * 2).min(max_device_wait),
             }
         }
     }
@@ -834,7 +835,7 @@ fn run_generation(
         ctx.fail();
     }
     while !ctx.cancelled() {
-        if ctx.wait(Duration::from_secs(10)) {
+        if ctx.wait(Duration::from_secs(3)) {
             break;
         }
         let waiting = ctx

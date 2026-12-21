@@ -70,10 +70,10 @@ fn select_directory(
     registered: Option<&Path>,
     default: PathBuf,
 ) -> PathBuf {
-    requested
-        .or(registered)
-        .map(Path::to_path_buf)
-        .unwrap_or(default)
+    match requested {
+        Some(path) => path.to_path_buf(),
+        None => flow::resolve_initial_install_dir(registered, &default),
+    }
 }
 
 fn require_driver(status: driver::DriverStatus) -> Result<(), String> {
@@ -109,9 +109,7 @@ fn install(options: &Options) -> Result<InstallResult, Failure> {
         message,
     })?;
     let registered = registry::registered_install_dir().map_err(failure)?;
-    let default = knownfolder::program_files()
-        .map_err(failure)?
-        .join("drcom4scutGUI");
+    let default = knownfolder::default_install_dir().map_err(failure)?;
     let mut opts = InstallOptions {
         install_dir: select_directory(
             options.install_dir.as_deref(),
@@ -121,7 +119,6 @@ fn install(options: &Options) -> Result<InstallResult, Failure> {
         launch_after: options.launch,
         ..Default::default()
     };
-    registry::enforce_single_install(&opts.install_dir, registered.as_deref()).map_err(failure)?;
     let system = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -131,11 +128,24 @@ fn install(options: &Options) -> Result<InstallResult, Failure> {
         knownfolder::program_files_x86().ok().as_deref(),
     )
     .map_err(|e| failure(e.message()))?;
-    if opts.install_dir.join("install-state.json").exists() {
-        let state =
-            identity::load_state(&opts.install_dir.join("install-state.json")).map_err(failure)?;
-        opts.desktop_shortcut = state.desktop_shortcut;
-        opts.start_menu_shortcut = state.start_menu_shortcut;
+    let legacy_default = knownfolder::legacy_default_install_dir().ok();
+    for candidate in [
+        Some(opts.install_dir.as_path()),
+        registered.as_deref(),
+        legacy_default.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.join("install-state.json").exists() {
+            let state = identity::load_state(&candidate.join("install-state.json"))
+                .map_err(failure)?;
+            if identity::state_matches_dir(&state, candidate) {
+                opts.desktop_shortcut = state.desktop_shortcut;
+                opts.start_menu_shortcut = state.start_menu_shortcut;
+                break;
+            }
+        }
     }
     require_driver(driver::detect_with(&driver::RealDriverHost)).map_err(failure)?;
     let payload = flow::default_payload().map_err(failure)?;
@@ -331,9 +341,19 @@ mod tests {
     #[test]
     fn upgrades_use_the_registered_directory_unless_an_explicit_path_is_given() {
         let old = Path::new(r"D:\Campus Client");
-        let default = PathBuf::from(r"C:\Program Files\drcom4scutGUI");
+        let default = PathBuf::from(r"C:\Program Files\TideLink");
         assert_eq!(select_directory(None, Some(old), default.clone()), old);
         assert_eq!(select_directory(None, None, default.clone()), default);
+        let legacy_default = Path::new(r"C:\Program Files\drcom4scutGUI\");
+        assert_eq!(
+            select_directory(None, Some(legacy_default), default.clone()),
+            default
+        );
+        let legacy_custom_parent = Path::new(r"D:\Apps\drcom4scutGUI");
+        assert_eq!(
+            select_directory(None, Some(legacy_custom_parent), default.clone()),
+            PathBuf::from(r"D:\Apps\TideLink")
+        );
         let explicit = Path::new(r"E:\Client");
         assert_eq!(
             select_directory(Some(explicit), Some(old), default),

@@ -152,10 +152,57 @@ pub(super) fn read_link_target_from_bytes(bytes: &[u8]) -> Result<PathBuf, Strin
     }
 }
 
+fn long_path_existing(path: &Path) -> Option<PathBuf> {
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide = os_wide(path);
+    let len = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), None) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let written = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+    if written == 0 || written as usize >= buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(
+        &buf[..written as usize],
+    )))
+}
+
+/// Expand Windows 8.3 short components (e.g. `RUNNER~1` -> `runneradmin`) on
+/// the longest existing ancestor without resolving reparse points.
+fn canonical_long_path(path: &Path) -> PathBuf {
+    if let Some(long) = long_path_existing(path) {
+        return long;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+        if let Some(mut long) = long_path_existing(cur) {
+            for part in tail.into_iter().rev() {
+                long.push(part);
+            }
+            return long;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn target_paths_match(actual: &Path, expected: &Path) -> bool {
+    let actual = canonical_long_path(actual);
+    let expected = canonical_long_path(expected);
+    super::identity::normalize_for_compare(&actual)
+        == super::identity::normalize_for_compare(&expected)
+}
+
 pub(super) fn matches_target_bytes(bytes: &[u8], expected: &Path) -> Result<bool, String> {
     let target = read_link_target_from_bytes(bytes)?;
-    Ok(super::identity::normalize_for_compare(&target)
-        == super::identity::normalize_for_compare(expected))
+    Ok(target_paths_match(&target, expected))
 }
 
 /// Write bytes atomically only when the current file matches expected_old
@@ -439,8 +486,7 @@ pub fn matches_target(path: &Path, expected: &Path) -> Result<bool, String> {
             .map_err(|e| e.to_string())?;
             let end = target.iter().position(|&c| c == 0).unwrap_or(target.len());
             let target = PathBuf::from(String::from_utf16_lossy(&target[..end]));
-            Ok(super::identity::normalize_for_compare(&target)
-                == super::identity::normalize_for_compare(expected))
+            Ok(target_paths_match(&target, expected))
         })();
         if initialized {
             CoUninitialize();
@@ -499,6 +545,46 @@ mod tests {
             !link.exists(),
             "stored target must work even after payload deletion"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_and_long_paths_match_for_existing_and_deleted_targets() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let dir = std::env::temp_dir().join(format!(
+            "drcom-long-shortcut-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_long = dir.join("drcom4scutGUI.exe");
+        std::fs::write(&target_long, b"mz").unwrap();
+        let wide_dir = os_wide(&dir);
+        let len = unsafe { GetShortPathNameW(PCWSTR(wide_dir.as_ptr()), None) };
+        let short_dir = if len > 0 {
+            let mut buf = vec![0u16; len as usize];
+            let written = unsafe { GetShortPathNameW(PCWSTR(wide_dir.as_ptr()), Some(&mut buf)) };
+            if written > 0 && (written as usize) < buf.len() {
+                PathBuf::from(String::from_utf16_lossy(&buf[..written as usize]))
+            } else {
+                dir.clone()
+            }
+        } else {
+            dir.clone()
+        };
+        let target_short = short_dir.join("drcom4scutGUI.exe");
+        let link = short_dir.join("TideLink.lnk");
+        create_shortcut(&link, &target_short, &short_dir, "").unwrap();
+        assert!(matches_target(&link, &target_short).unwrap());
+        assert!(matches_target(&link, &target_long).unwrap());
+        std::fs::remove_file(&target_long).unwrap();
+        assert!(matches_target(&link, &target_short).unwrap());
+        assert!(matches_target(&link, &target_long).unwrap());
+        remove_if_target(&link, &target_short).unwrap();
+        assert!(!link.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

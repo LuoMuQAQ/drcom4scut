@@ -134,11 +134,13 @@ fn worker_main(dir: PathBuf, nonce: String) -> i32 {
     let action = || -> Result<InstallResult, String> {
         let _guard = drcom4scut_gui::install::maintenance::acquire()?;
         let (opts, driver_only) = read_options(&dir)?;
-        let registered = drcom4scut_gui::install::registry::registered_install_dir()?;
-        drcom4scut_gui::install::registry::enforce_single_install(
-            &opts.install_dir,
-            registered.as_deref(),
-        )?;
+        if driver_only {
+            let registered = drcom4scut_gui::install::registry::registered_install_dir()?;
+            drcom4scut_gui::install::registry::enforce_single_install(
+                &opts.install_dir,
+                registered.as_deref(),
+            )?;
+        }
         if origin::cancel_requested(&dir) {
             return Err("安装已取消。".into());
         }

@@ -22,6 +22,8 @@ pub mod ui;
 pub mod validate;
 
 pub const APP_DISPLAY_NAME: &str = env!("TIDELINK_PRODUCT_NAME");
+pub const DEFAULT_INSTALL_DIR_NAME: &str = APP_DISPLAY_NAME;
+pub const LEGACY_INSTALL_DIR_NAME: &str = "drcom4scutGUI";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_VERSION_QUAD: &str = concat!(env!("CARGO_PKG_VERSION"), ".0");
 pub const GUI_EXE_NAME: &str = "drcom4scutGUI.exe";

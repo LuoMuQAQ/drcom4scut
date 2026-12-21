@@ -186,7 +186,16 @@ pub fn user_data_sddl(sid: &str) -> Result<String, String> {
     ))
 }
 
+/// Return true when an SDDL DACL is protected (`D:P...`), so its ACEs do not
+/// depend on parent-directory inheritance.
+pub fn is_protected_dacl(sddl: &str) -> bool {
+    sddl.split_once("D:")
+        .map(|(_, rest)| rest.split('(').next().unwrap_or(""))
+        .is_some_and(|flags| flags.contains('P'))
+}
+
 pub fn apply_sddl(path: &Path, sddl: &str) -> Result<(), String> {
+    super::validate::reject_reparse_in_chain(path).map_err(|e| e.message())?;
     let path_w = super::validate::win32_path(path);
     let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -208,10 +217,7 @@ pub fn apply_sddl(path: &Path, sddl: &str) -> Result<(), String> {
             &mut defaulted as *mut i32 as *mut _,
         )
         .map_err(|e| format!("读取 DACL 失败：{e}"))?;
-        let protection = if sddl
-            .split_once("D:")
-            .is_some_and(|(_, dacl)| dacl.starts_with('P'))
-        {
+        let protection = if is_protected_dacl(sddl) {
             PROTECTED_DACL_SECURITY_INFORMATION
         } else {
             windows::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION
@@ -376,5 +382,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         apply_install_tree(&dir).expect("当前用户应能在临时目录设置 ACL");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protected_dacl_detection_handles_inherited_and_protected_flags() {
+        assert!(is_protected_dacl(
+            "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)"
+        ));
+        assert!(is_protected_dacl("O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+        assert!(is_protected_dacl("D:P(A;;FA;;;SY)"));
+        assert!(!is_protected_dacl(
+            "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)"
+        ));
+        assert!(!is_protected_dacl("D:(A;;FA;;;SY)"));
     }
 }

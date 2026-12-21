@@ -29,7 +29,10 @@ pub struct InstallOptions {
 impl Default for InstallOptions {
     fn default() -> Self {
         Self {
-            install_dir: PathBuf::from(r"C:\Program Files\drcom4scutGUI"),
+            install_dir: PathBuf::from(format!(
+                r"C:\Program Files\{}",
+                super::DEFAULT_INSTALL_DIR_NAME
+            )),
             desktop_shortcut: true,
             start_menu_shortcut: true,
             launch_after: true,
@@ -37,6 +40,26 @@ impl Default for InstallOptions {
             oem_sha256: None,
         }
     }
+}
+
+/// Choose the default installation directory for GUI and CLI setup.
+/// Fresh installs default to `default_dir` (`Program Files\TideLink`).
+/// Existing installations still using the legacy `drcom4scutGUI` folder name
+/// default to a sibling `TideLink` directory so they migrate cleanly, while
+/// custom directory names stay in place unless explicitly changed.
+pub fn resolve_initial_install_dir(registered: Option<&Path>, default_dir: &Path) -> PathBuf {
+    let Some(existing) = registered else {
+        return default_dir.to_path_buf();
+    };
+    let clean = validate::logical_normalize(&existing.to_string_lossy())
+        .unwrap_or_else(|_| existing.to_path_buf());
+    if clean
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(super::LEGACY_INSTALL_DIR_NAME))
+    {
+        return clean.with_file_name(super::DEFAULT_INSTALL_DIR_NAME);
+    }
+    clean
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1089,6 +1112,7 @@ fn install_files_with(
     )
 }
 
+#[cfg(test)]
 fn install_files_with_backend(
     opts: &InstallOptions,
     origin: &Origin,
@@ -1098,6 +1122,20 @@ fn install_files_with_backend(
     before: transaction::InstallSnapshot,
     backend: &mut dyn EntryBackend,
 ) -> Result<InstallState, String> {
+    install_files_with_backend_inherited(opts, origin, payload, skip_acl, entries, before, backend, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_files_with_backend_inherited(
+    opts: &InstallOptions,
+    origin: &Origin,
+    payload: &Payload,
+    skip_acl: bool,
+    entries: &EntrySnapshot,
+    before: transaction::InstallSnapshot,
+    backend: &mut dyn EntryBackend,
+    inherited_identity: Option<(&str, &str)>,
+) -> Result<InstallState, String> {
     install_files_frozen_inner(
         opts,
         origin,
@@ -1106,6 +1144,7 @@ fn install_files_with_backend(
         Some(entries),
         before,
         Some(backend),
+        inherited_identity,
         || Ok(()),
         || Ok(()),
     )
@@ -1129,6 +1168,7 @@ fn install_files_frozen(
         entries,
         before,
         None,
+        None,
         apply_entries,
         restore_entries,
     )
@@ -1143,6 +1183,7 @@ fn install_files_frozen_inner(
     entries: Option<&EntrySnapshot>,
     before: transaction::InstallSnapshot,
     mut backend: Option<&mut dyn EntryBackend>,
+    inherited_identity: Option<(&str, &str)>,
     apply_entries: impl FnOnce() -> Result<(), String>,
     restore_entries: impl FnOnce() -> Result<(), String>,
 ) -> Result<InstallState, String> {
@@ -1174,6 +1215,9 @@ fn install_files_frozen_inner(
     if let Some(previous) = &previous {
         state.install_id.clone_from(&previous.install_id);
         state.origin_sid.clone_from(&previous.origin_sid);
+    } else if let Some((install_id, origin_sid)) = inherited_identity {
+        state.install_id = install_id.to_owned();
+        state.origin_sid = origin_sid.to_owned();
     }
     state.desktop_shortcut = opts.desktop_shortcut;
     state.start_menu_shortcut = opts.start_menu_shortcut;
@@ -1286,12 +1330,12 @@ fn install_files_frozen_inner(
         let rb_plan = tx
             .build_rollback_plan()
             .map_err(|rb| format!("{e}；回滚预检未通过，已保留现场：{rb}"))?;
-        let _dir_pins = tx
+        let dir_pins = tx
             .pin_rollback_dirs(&rb_plan)
             .map_err(|rb| format!("{e}；回滚保护未就绪，已保留现场：{rb}"))?;
         if let (Some(entries), Some(b)) = (entries, backend.as_deref_mut()) {
+            drop(dir_pins);
             if tx.entries_started() {
-                drop(_dir_pins);
                 compensate_entry_plan(&mut tx, origin, entries, b)
                     .map_err(|restore| format!("{e}；系统登记恢复失败：{restore}。已保留事务材料。"))?;
                 tx.mark_entries_restored(observer)?;
@@ -1322,7 +1366,7 @@ fn install_files_frozen_inner(
             if tx.entries_started() {
                 tx.mark_entries_restored(observer)?;
             }
-            drop(_dir_pins);
+            drop(dir_pins);
         }
         tx.rollback(observer)
             .map_err(|rollback| format!("{e}；回滚失败：{rollback}"))?;
@@ -2164,6 +2208,585 @@ fn cleanup_committed(
     .map_err(|error| committed_final_error_for(&opts.install_dir, error))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LegacySource {
+    dir: PathBuf,
+    from_registry: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DataMigrationSummary {
+    migrated_sids: Vec<String>,
+    copied_files: usize,
+    skipped_existing: usize,
+    has_unmanaged_entries: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LegacyCleanupReport {
+    removed_dir: bool,
+    preserved_extra_files: bool,
+    leftover: Vec<String>,
+    data_warning: Option<String>,
+}
+
+struct LegacyShortcutBackup {
+    path: PathBuf,
+    target: PathBuf,
+    bytes: Vec<u8>,
+}
+
+struct LegacyEntryBackup {
+    old_dir: PathBuf,
+    registration: Option<registry::RegistrationSnapshot>,
+    shortcuts: Vec<LegacyShortcutBackup>,
+}
+
+struct PreparedLegacyMigration {
+    source: LegacySource,
+    plan: Option<UninstallPlan>,
+    backup: LegacyEntryBackup,
+    had_autostart: bool,
+}
+
+const LEGACY_CLEANUP_RETRY_MS: &[u64] = &[5, 15, 30, 50, 75, 100, 125, 125];
+
+fn is_transient_legacy_lock(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 145))
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    for (idx, delay) in LEGACY_CLEANUP_RETRY_MS.iter().enumerate() {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_legacy_lock(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(*delay));
+                if idx + 1 == LEGACY_CLEANUP_RETRY_MS.len() {
+                    return std::fs::remove_file(path);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::remove_file(path)
+}
+
+fn remove_dir_retry(path: &Path) -> std::io::Result<()> {
+    for (idx, delay) in LEGACY_CLEANUP_RETRY_MS.iter().enumerate() {
+        match std::fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_legacy_lock(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(*delay));
+                if idx + 1 == LEGACY_CLEANUP_RETRY_MS.len() {
+                    return std::fs::remove_dir(path);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::remove_dir(path)
+}
+
+fn remove_tree_retry(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    validate::reject_reparse_tree(path)?;
+    for entry in std::fs::read_dir(path).map_err(|e| format!("无法遍历 {}：{e}", path.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let child = entry.path();
+        if validate::is_reparse_point(&child) {
+            return Err(format!("重解析点未删除：{}", child.display()));
+        }
+        let meta = std::fs::symlink_metadata(&child).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            remove_tree_retry(&child)?;
+        } else {
+            remove_file_retry(&child)
+                .map_err(|e| format!("无法删除 {}：{e}", child.display()))?;
+        }
+    }
+    remove_dir_retry(path).map_err(|e| format!("无法删除目录 {}：{e}", path.display()))
+}
+
+fn remove_empty_dir_retry(dir: &Path) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    leave_install_dir(dir);
+    if remove_dir_retry(dir).is_ok() || !dir.exists() {
+        return true;
+    }
+    leave_install_dir(dir);
+    remove_dir_retry(dir).is_ok() || !dir.exists()
+}
+
+fn detect_legacy_source(
+    target_dir: &Path,
+    registered: Option<&Path>,
+    legacy_default: Option<&Path>,
+) -> Option<LegacySource> {
+    let target_norm = identity::normalize_for_compare(target_dir);
+    if let Some(existing) = registered {
+        let clean = validate::logical_normalize(&existing.to_string_lossy())
+            .unwrap_or_else(|_| existing.to_path_buf());
+        if identity::normalize_for_compare(&clean) != target_norm {
+            return Some(LegacySource {
+                dir: clean,
+                from_registry: true,
+            });
+        }
+    }
+    if let Some(legacy) = legacy_default {
+        let clean = validate::logical_normalize(&legacy.to_string_lossy())
+            .unwrap_or_else(|_| legacy.to_path_buf());
+        if identity::normalize_for_compare(&clean) != target_norm
+            && clean.exists()
+            && validate::is_our_install(&clean)
+        {
+            return Some(LegacySource {
+                dir: clean,
+                from_registry: false,
+            });
+        }
+    }
+    None
+}
+
+fn preflight_legacy_source(
+    target_dir: &Path,
+    legacy: &LegacySource,
+) -> Result<Option<UninstallPlan>, String> {
+    if validate::is_under(target_dir, &legacy.dir) || validate::is_under(&legacy.dir, target_dir) {
+        return Err("新安装目录不能与旧安装目录重叠或嵌套，请选择其他目录。".into());
+    }
+    if legacy.from_registry && validate::is_our_install(target_dir) {
+        return Err(
+            "目标目录已存在未登记的本产品安装，无法直接从旧目录迁移，请先核查。".into(),
+        );
+    }
+    validate::reject_reparse_in_chain(&legacy.dir).map_err(|e| e.message())?;
+    if !legacy.dir.exists() {
+        return Ok(None);
+    }
+    if !legacy.dir.is_dir() {
+        return Err(format!(
+            "旧安装路径不是目录，无法自动清理：{}",
+            legacy.dir.display()
+        ));
+    }
+    Transaction::reject_pending(&legacy.dir)?;
+    let empty = std::fs::read_dir(&legacy.dir)
+        .map_err(|e| format!("无法检查旧安装目录 {}：{e}", legacy.dir.display()))?
+        .next()
+        .is_none();
+    if empty {
+        return Ok(None);
+    }
+    let plan = plan_uninstall(&legacy.dir.join(UNINSTALL_EXE_NAME)).map_err(|e| {
+        format!(
+            "旧安装目录 {} 无法通过身份核验，已停止自动清理：{e}",
+            legacy.dir.display()
+        )
+    })?;
+    preflight_owned(&plan)?;
+    Ok(Some(plan))
+}
+
+fn all_legacy_shortcut_paths(old_dir: &Path, source: &Origin) -> Vec<(PathBuf, PathBuf)> {
+    let mut links = all_shortcut_paths(
+        old_dir,
+        knownfolder::origin_desktop(source).ok(),
+        knownfolder::origin_programs(source).ok(),
+    );
+    links.extend(all_shortcut_paths(
+        old_dir,
+        knownfolder::user_desktop().ok(),
+        knownfolder::user_programs().ok(),
+    ));
+    links.sort_by_key(|(path, _)| identity::normalize_for_compare(path));
+    links.dedup_by(|a, b| {
+        identity::normalize_for_compare(&a.0) == identity::normalize_for_compare(&b.0)
+    });
+    links
+}
+
+fn preflight_migration_shortcuts(
+    opts: &InstallOptions,
+    source: &Origin,
+    old_dir: &Path,
+) -> Result<(), String> {
+    let create = shortcut_creations(
+        opts,
+        knownfolder::origin_desktop(source),
+        knownfolder::origin_programs(source),
+    )?;
+    for (path, new_target) in create {
+        validate::reject_reparse_in_chain(&path).map_err(|e| e.message())?;
+        use std::os::windows::ffi::OsStrExt;
+        let temporary = path.with_file_name(".tidelink-00000000-0000-0000-0000-000000000000.lnk");
+        if [path.as_path(), temporary.as_path(), new_target.as_path()]
+            .iter()
+            .any(|p| p.as_os_str().encode_wide().count() >= 260)
+        {
+            return Err(format!(
+                "快捷方式路径超出 Windows Shell 支持预算：{}",
+                path.display()
+            ));
+        }
+        if path.exists() {
+            let matches_new = shortcuts::matches_target(&path, &new_target)?;
+            let matches_old = new_target
+                .file_name()
+                .map(|file| old_dir.join(file))
+                .map(|old_target| shortcuts::matches_target(&path, &old_target))
+                .transpose()?
+                .unwrap_or(false);
+            if !matches_new && !matches_old {
+                return Err(format!("快捷方式名称已被占用：{}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl LegacyEntryBackup {
+    fn capture(old_dir: &Path, from_registry: bool, source: &Origin) -> Result<Self, String> {
+        let registration = if from_registry {
+            let snap = registry::RegistrationSnapshot::capture(old_dir)?;
+            snap.existed().then_some(snap)
+        } else {
+            None
+        };
+        let mut shortcuts = Vec::new();
+        for (path, target) in all_legacy_shortcut_paths(old_dir, source) {
+            validate::reject_reparse_in_chain(&path).map_err(|e| e.message())?;
+            if path.exists() && shortcuts::matches_target(&path, &target)? {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("无法备份旧快捷方式 {}：{e}", path.display()))?;
+                shortcuts.push(LegacyShortcutBackup {
+                    path,
+                    target,
+                    bytes,
+                });
+            }
+        }
+        Ok(Self {
+            old_dir: old_dir.to_path_buf(),
+            registration,
+            shortcuts,
+        })
+    }
+
+    fn detach(&self) -> Result<(), String> {
+        let mut removed: Vec<usize> = Vec::new();
+        for (idx, item) in self.shortcuts.iter().enumerate() {
+            if let Err(err) = shortcuts::remove_if_target(&item.path, &item.target) {
+                for prev in removed.into_iter().rev() {
+                    let s = &self.shortcuts[prev];
+                    if let Some(parent) = s.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = shortcuts::restore_bytes(&s.path, &s.target, &s.bytes);
+                }
+                return Err(format!("清理旧版快捷方式失败：{err}"));
+            }
+            removed.push(idx);
+        }
+        if self.registration.is_some() {
+            if let Err(err) = registry::delete_uninstall_key_if_ours(&self.old_dir) {
+                for prev in removed.into_iter().rev() {
+                    let s = &self.shortcuts[prev];
+                    if let Some(parent) = s.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = shortcuts::restore_bytes(&s.path, &s.target, &s.bytes);
+                }
+                return Err(format!("清理旧版卸载登记失败：{err}"));
+            }
+        }
+        if !removed.is_empty() || self.registration.is_some() {
+            shortcuts::notify_shell();
+        }
+        Ok(())
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Some(reg) = &self.registration {
+            if let Err(e) = reg.restore_detached(&self.old_dir) {
+                errors.push(e);
+            }
+        }
+        for item in &self.shortcuts {
+            if let Some(parent) = item.path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    errors.push(format!("恢复旧快捷方式目录失败：{e}"));
+                    continue;
+                }
+            }
+            if let Err(e) = shortcuts::restore_bytes(&item.path, &item.target, &item.bytes) {
+                errors.push(format!("恢复旧快捷方式 {} 失败：{e}", item.path.display()));
+            }
+        }
+        shortcuts::notify_shell();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
+    }
+}
+
+fn copy_file_verified(src: &Path, dst: &Path) -> Result<bool, String> {
+    use std::io::Write;
+    validate::reject_reparse_in_chain(src).map_err(|e| e.message())?;
+    validate::reject_reparse_in_chain(dst).map_err(|e| e.message())?;
+    if dst.exists() {
+        return Ok(false);
+    }
+    let bytes =
+        std::fs::read(src).map_err(|e| format!("无法读取旧数据文件 {}：{e}", src.display()))?;
+    let expected_hash = super::driver::sha256_hex(&bytes);
+    let temp = dst.with_file_name(format!(".tidelink-migrate-{}", new_install_id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|e| format!("无法创建迁移临时文件 {}：{e}", temp.display()))?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("写入迁移数据失败：{e}"))?;
+        drop(file);
+        std::fs::rename(&temp, dst)
+            .map_err(|e| format!("提交迁移文件 {} 失败：{e}", dst.display()))?;
+        let read_back =
+            std::fs::read(dst).map_err(|e| format!("核验迁移文件 {} 失败：{e}", dst.display()))?;
+        if super::driver::sha256_hex(&read_back) != expected_hash {
+            let _ = std::fs::remove_file(dst);
+            return Err(format!("迁移文件哈希核验不一致：{}", dst.display()));
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_res?;
+    Ok(true)
+}
+
+fn copy_tree_verified(
+    src_dir: &Path,
+    dst_dir: &Path,
+    summary: &mut DataMigrationSummary,
+) -> Result<(), String> {
+    validate::reject_reparse_in_chain(src_dir).map_err(|e| e.message())?;
+    validate::reject_reparse_in_chain(dst_dir).map_err(|e| e.message())?;
+    for entry in std::fs::read_dir(src_dir)
+        .map_err(|e| format!("无法读取旧数据目录 {}：{e}", src_dir.display()))?
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        if validate::is_reparse_point(&src_path) {
+            return Err(format!("旧数据包含重解析点，已拒绝：{}", src_path.display()));
+        }
+        let meta = std::fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
+        let dst_path = dst_dir.join(entry.file_name());
+        if meta.is_dir() {
+            validate::reject_reparse_in_chain(&dst_path).map_err(|e| e.message())?;
+            if !dst_path.exists() {
+                std::fs::create_dir(&dst_path)
+                    .map_err(|e| format!("无法创建数据目录 {}：{e}", dst_path.display()))?;
+            } else if !dst_path.is_dir() {
+                return Err(format!("目标数据路径类型冲突：{}", dst_path.display()));
+            }
+            copy_tree_verified(&src_path, &dst_path, summary)?;
+        } else if meta.is_file() {
+            if copy_file_verified(&src_path, &dst_path)? {
+                summary.copied_files += 1;
+            } else {
+                summary.skipped_existing += 1;
+            }
+        } else {
+            summary.has_unmanaged_entries = true;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_legacy_install_data(
+    old_dir: &Path,
+    new_dir: &Path,
+    skip_acl: bool,
+) -> Result<DataMigrationSummary, String> {
+    let old_data = old_dir.join("data");
+    validate::reject_reparse_tree(&old_data)?;
+    if !old_data.exists() {
+        return Ok(DataMigrationSummary::default());
+    }
+    if !old_data.is_dir() {
+        return Err("旧版 data 路径不是目录，已保留旧版数据。".into());
+    }
+    let container_acl = acl::data_container_sddl();
+    let new_data = new_dir.join("data");
+    let new_users = new_data.join("users");
+    for path in [&new_data, &new_users] {
+        validate::reject_reparse_in_chain(path).map_err(|e| e.message())?;
+        if !path.exists() {
+            if skip_acl {
+                std::fs::create_dir(path)
+                    .map_err(|e| format!("无法创建数据目录 {}：{e}", path.display()))?;
+            } else {
+                acl::create_new_secure_dir(path, &container_acl)?;
+            }
+        } else if !path.is_dir() {
+            return Err(format!("目标数据路径类型冲突：{}", path.display()));
+        }
+    }
+    let mut summary = DataMigrationSummary::default();
+    for entry in std::fs::read_dir(&old_data)
+        .map_err(|e| format!("无法读取旧版数据目录 {}：{e}", old_data.display()))?
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_name().eq_ignore_ascii_case("users") {
+            summary.has_unmanaged_entries = true;
+        }
+    }
+    let old_users = old_data.join("users");
+    if old_users.exists() {
+        if !old_users.is_dir() {
+            return Err("旧版 data\\users 路径不是目录，已保留旧版数据。".into());
+        }
+        for entry in std::fs::read_dir(&old_users)
+            .map_err(|e| format!("无法读取旧版用户目录 {}：{e}", old_users.display()))?
+        {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let src_user = entry.path();
+            if validate::is_reparse_point(&src_user) {
+                return Err(format!("旧用户目录为重解析点，已拒绝：{}", src_user.display()));
+            }
+            let meta = std::fs::symlink_metadata(&src_user).map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !meta.is_dir() || !super::sid::is_plausible_sid(&name) {
+                summary.has_unmanaged_entries = true;
+                continue;
+            }
+            let dst_user = new_users.join(&name);
+            validate::reject_reparse_in_chain(&dst_user).map_err(|e| e.message())?;
+            if !dst_user.exists() {
+                if skip_acl {
+                    std::fs::create_dir(&dst_user)
+                        .map_err(|e| format!("无法创建用户目录 {}：{e}", dst_user.display()))?;
+                } else {
+                    acl::create_new_secure_dir(&dst_user, &acl::user_data_sddl(&name)?)?;
+                }
+            } else if !dst_user.is_dir() {
+                return Err(format!("目标用户目录路径类型冲突：{}", dst_user.display()));
+            }
+            copy_tree_verified(&src_user, &dst_user, &mut summary)?;
+            summary.migrated_sids.push(name);
+        }
+    }
+    Ok(summary)
+}
+
+fn cleanup_legacy_install_dir(
+    old_dir: &Path,
+    old_plan: Option<&UninstallPlan>,
+    data_migration: Result<&DataMigrationSummary, &str>,
+    source: &Origin,
+) -> LegacyCleanupReport {
+    let mut report = LegacyCleanupReport::default();
+    if let Err(err) = data_migration {
+        report.data_warning = Some(format!(
+            "旧版用户配置迁移未完成，已保留旧目录数据（{}）：{err}",
+            old_dir.join("data").display()
+        ));
+    }
+    if let Some(plan) = old_plan {
+        if let Err(e) = Transaction::reject_pending(old_dir).and_then(|_| preflight_owned(plan)) {
+            report.leftover.push(e);
+            return report;
+        }
+        let remove_owned = |path: PathBuf, leftover: &mut Vec<String>| {
+            if validate::is_reparse_point(&path) {
+                push_reparse(leftover, &path);
+                return;
+            }
+            if path.exists() {
+                if let Err(e) = remove_file_retry(&path) {
+                    leftover.push(format!("{}（{e}）", path.display()));
+                }
+            }
+        };
+        remove_owned(old_dir.join(GUI_EXE_NAME), &mut report.leftover);
+        if let Some(core) = plan.state.verified_legacy_core(old_dir) {
+            remove_owned(core.clone(), &mut report.leftover);
+            if let Some(parent) = core.parent() {
+                let _ = remove_dir_retry(parent);
+            }
+            let _ = remove_dir_retry(&old_dir.join("runtime"));
+        } else if let Some(rel) = plan.state.legacy_core_relative() {
+            let path = old_dir.join(rel);
+            if path.exists() {
+                report
+                    .leftover
+                    .push(format!("旧核心文件哈希不符，未删除：{}", path.display()));
+            }
+        }
+        for file in [
+            "licenses/NOTICE.txt",
+            "licenses/GPL-3.0.txt",
+            "licenses/lucide-LICENSE",
+        ] {
+            remove_owned(old_dir.join(file), &mut report.leftover);
+        }
+        let _ = remove_dir_retry(&old_dir.join("licenses"));
+        if let Ok(summary) = data_migration {
+            for sid in &summary.migrated_sids {
+                if let Err(e) = remove_tree_retry(&old_dir.join("data").join("users").join(sid)) {
+                    report.leftover.push(e);
+                }
+            }
+            let _ = remove_dir_retry(&old_dir.join("data").join("users"));
+            let _ = remove_dir_retry(&old_dir.join("data"));
+            if summary.has_unmanaged_entries && old_dir.join("data").exists() {
+                report.preserved_extra_files = true;
+            }
+        }
+        if report.leftover.is_empty() && report.data_warning.is_none() {
+            remove_owned(old_dir.join(UNINSTALL_EXE_NAME), &mut report.leftover);
+            remove_owned(old_dir.join("install-state.json"), &mut report.leftover);
+        }
+    }
+    for programs in [
+        knownfolder::common_programs().ok(),
+        knownfolder::origin_programs(source).ok(),
+        knownfolder::user_programs().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let directory = shortcuts::start_menu_dir(&programs);
+        if directory.is_dir() && validate::reject_reparse_in_chain(&directory).is_ok() {
+            let _ = remove_dir_retry(&directory);
+        }
+    }
+    if old_dir.exists() {
+        if remove_empty_dir_retry(old_dir) {
+            report.removed_dir = true;
+        } else if report.leftover.is_empty() && report.data_warning.is_none() {
+            report.preserved_extra_files = true;
+        }
+    } else {
+        report.removed_dir = true;
+    }
+    report
+}
+
 /// Shared file/registration transaction for the GUI worker and terminal installer.
 /// Callers hold the maintenance lock and validate the selected directory first.
 pub fn install_package(
@@ -2180,6 +2803,7 @@ pub fn install_package(
     // No live client needs to be stopped to discard a preparation or to
     // remove already-consumed recovery copies. The caller holds maintenance.
     let mut frozen = None;
+    let mut legacy_migration: Option<PreparedLegacyMigration> = None;
     if let Some(mut tx) = Transaction::load_pending(&opts.install_dir, false)? {
         if tx.committed() {
             cleanup_committed(&mut tx, opts, source, payload)?;
@@ -2195,10 +2819,36 @@ pub fn install_package(
             return Err("上一次安装事务已恢复，请重新打开安装器以确认目录和安装选项。".into());
         }
     } else {
-        let upgrade = preflight_install_dir(&opts.install_dir)?;
-        let before = transaction::snapshot(&opts.install_dir, upgrade)?;
-        verify_upgrade_payload(&opts.install_dir)?;
-        frozen = Some((before, EntrySnapshot::capture(opts, source)?));
+        let registered = registry::registered_install_dir()?;
+        let legacy_default = knownfolder::legacy_default_install_dir().ok();
+        if let Some(legacy_src) = detect_legacy_source(
+            &opts.install_dir,
+            registered.as_deref(),
+            legacy_default.as_deref(),
+        ) {
+            let plan = preflight_legacy_source(&opts.install_dir, &legacy_src)?;
+            let upgrade = preflight_install_dir(&opts.install_dir)?;
+            let before = transaction::snapshot(&opts.install_dir, upgrade)?;
+            if !legacy_src.from_registry {
+                verify_upgrade_payload(&opts.install_dir)?;
+            }
+            preflight_migration_shortcuts(opts, source, &legacy_src.dir)?;
+            let backup =
+                LegacyEntryBackup::capture(&legacy_src.dir, legacy_src.from_registry, source)?;
+            let had_autostart = scheduled_task_targets_us(&legacy_src.dir);
+            legacy_migration = Some(PreparedLegacyMigration {
+                source: legacy_src,
+                plan,
+                backup,
+                had_autostart,
+            });
+            frozen = Some((before, None));
+        } else {
+            let upgrade = preflight_install_dir(&opts.install_dir)?;
+            let before = transaction::snapshot(&opts.install_dir, upgrade)?;
+            verify_upgrade_payload(&opts.install_dir)?;
+            frozen = Some((before, Some(EntrySnapshot::capture(opts, source)?)));
+        }
     }
     report(10, "正在等待客户端下线并退出…");
     let _client = reserve_for_install(
@@ -2207,6 +2857,15 @@ pub fn install_package(
         std::time::Duration::from_secs(8),
         cancelled,
     )?;
+    if let Some(mig) = &legacy_migration {
+        if mig.plan.is_some() {
+            process::wait_owned(
+                &mig.source.dir,
+                std::time::Instant::now() + std::time::Duration::from_secs(8),
+                false,
+            )?;
+        }
+    }
     if cancelled() {
         return Err("安装已取消。".into());
     }
@@ -2237,25 +2896,63 @@ pub fn install_package(
         .ok()
         .and_then(|s| s.legacy_core_relative())
         .map(|rel| opts.install_dir.join(rel));
-    report(25, "正在安装 TideLink…");
-    let (before, mut entries) = frozen.ok_or("事务状态已变化，请重新确认")?;
-    if serde_json::to_vec(&entries).map_err(|e| e.to_string())?
-        != serde_json::to_vec(&EntrySnapshot::capture(opts, source)?).map_err(|e| e.to_string())?
-    {
-        return Err("系统入口在预检后发生变化，请重新确认".into());
+    let (before, pre_entries) = frozen.ok_or("事务状态已变化，请重新确认")?;
+    let mut detached_legacy = false;
+    if let Some(mig) = &mut legacy_migration {
+        // Re-verify the legacy directory after the client exits and before detaching entries.
+        mig.plan = preflight_legacy_source(&opts.install_dir, &mig.source)?;
+        report(20, "正在迁移旧版安装入口…");
+        mig.backup.detach()?;
+        detached_legacy = true;
     }
-    entries.freeze(&opts.install_dir, payload, &source.sid)?;
-    report(58, "正在创建快捷方式和卸载入口…");
-    let mut backend = RealEntryBackend;
-    install_files_with_backend(
-        opts,
-        source,
-        payload,
-        false,
-        &entries,
-        before,
-        &mut backend,
-    )?;
+    report(25, "正在安装 TideLink…");
+    let inherited_identity = legacy_migration.as_ref().and_then(|mig| {
+        mig.plan
+            .as_ref()
+            .map(|p| (p.state.install_id.as_str(), p.state.origin_sid.as_str()))
+    });
+    let entries_and_install = (|| -> Result<EntrySnapshot, String> {
+        let mut entries = if let Some(pre) = pre_entries {
+            if serde_json::to_vec(&pre).map_err(|e| e.to_string())?
+                != serde_json::to_vec(&EntrySnapshot::capture(opts, source)?)
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("系统入口在预检后发生变化，请重新确认".into());
+            }
+            pre
+        } else {
+            EntrySnapshot::capture(opts, source)?
+        };
+        entries.freeze(&opts.install_dir, payload, &source.sid)?;
+        report(58, "正在创建快捷方式和卸载入口…");
+        let mut backend = RealEntryBackend;
+        install_files_with_backend_inherited(
+            opts,
+            source,
+            payload,
+            false,
+            &entries,
+            before,
+            &mut backend,
+            inherited_identity,
+        )?;
+        Ok(entries)
+    })();
+    let entries = match entries_and_install {
+        Ok(entries) => entries,
+        Err(mut err) => {
+            if detached_legacy
+                && classify_install_message(&err) == InstallOutcomeKind::NotCommitted
+            {
+                if let Some(mig) = &legacy_migration {
+                    if let Err(restore_err) = mig.backup.restore() {
+                        err.push_str(&format!("；恢复旧版安装入口失败：{restore_err}"));
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
     for programs in [
         knownfolder::common_programs(),
         knownfolder::origin_programs(source),
@@ -2292,6 +2989,43 @@ pub fn install_package(
             "无事务记录的旧备份已保留：{}",
             old_backups.join("、")
         ));
+    }
+    if let Some(mig) = &legacy_migration {
+        report(64, "正在迁移旧版配置并清理旧目录…");
+        let data_result = migrate_legacy_install_data(&mig.source.dir, &opts.install_dir, false);
+        if mig.had_autostart {
+            if let Err(e) =
+                crate::platform::install(&opts.install_dir.join(GUI_EXE_NAME).to_string_lossy())
+            {
+                notices.push(format!(
+                    "已迁移到新目录，但更新开机自启任务失败，请在客户端设置中重新开启：{e}"
+                ));
+            }
+        }
+        let cleanup = cleanup_legacy_install_dir(
+            &mig.source.dir,
+            mig.plan.as_ref(),
+            data_result.as_ref().map_err(String::as_str),
+            source,
+        );
+        if let Some(warning) = cleanup.data_warning {
+            notices.push(warning);
+        } else if !cleanup.leftover.is_empty() {
+            notices.push(format!(
+                "已安装到新目录，旧版目录部分文件未清理：{}",
+                cleanup.leftover.join("；")
+            ));
+        } else if cleanup.preserved_extra_files {
+            notices.push(format!(
+                "已从旧目录迁移配置并清理旧程序文件；旧目录含其他非本程序文件已保留：{}",
+                mig.source.dir.display()
+            ));
+        } else {
+            notices.push(format!(
+                "已自动迁移配置并清理旧版目录：{}",
+                mig.source.dir.display()
+            ));
+        }
     }
     // S6-01 final return boundary for GUI/CLI callers: re-observe with the
     // still-trusted frozen entry snapshot and formal targets immediately
@@ -4164,5 +4898,454 @@ mod tests {
         let (k, reboot, _) = run_driver_step(&H, &opts, Path::new("."));
         assert_eq!(k, "available");
         assert!(!reboot);
+    }
+
+    #[test]
+    fn backend_commit_failure_before_entries_drops_dir_pins_and_cleans_up_staging() {
+        use std::os::windows::fs::OpenOptionsExt;
+        struct NoopBackend;
+        impl EntryBackend for NoopBackend {
+            fn read_state(
+                &self,
+                dir: &Path,
+                entries: &EntrySnapshot,
+            ) -> Result<(registry::RegistrationSnapshot, Vec<Option<Vec<u8>>>), String> {
+                let reg = mock_registration(dir)?;
+                let mut links = Vec::with_capacity(entries.links.len());
+                for link in &entries.links {
+                    links.push(link.read()?);
+                }
+                Ok((reg, links))
+            }
+            fn apply_step(
+                &mut self,
+                _: usize,
+                _: EntryAction,
+                _: &Path,
+                _: &EntrySnapshot,
+            ) -> Result<(), String> {
+                panic!("commit 失败前不应写入系统入口")
+            }
+            fn undo_step(
+                &mut self,
+                _: usize,
+                _: EntryAction,
+                _: &Path,
+                _: &EntrySnapshot,
+            ) -> Result<(), String> {
+                panic!("入口未开始前不应补偿系统入口")
+            }
+            fn notify_shell(&mut self) {}
+        }
+
+        let root = tmp("pre-entry-rollback");
+        let dir = root.join("install");
+        std::fs::create_dir_all(dir.join("licenses")).unwrap();
+        let origin = origin("S-1-5-21-1-2-3-1001");
+        let v1_payload = Payload {
+            gui: b"v1-gui".to_vec(),
+            uninstall: b"v1-uninst".to_vec(),
+            notice: b"v1-notice".to_vec(),
+            gpl: b"v1-gpl".to_vec(),
+            lucide: b"v1-lucide".to_vec(),
+        };
+        for (rel, bytes) in v1_payload.files() {
+            std::fs::write(dir.join(rel), bytes).unwrap();
+        }
+        let mut st = InstallState::new(&dir, &origin.sid, "id-1");
+        st.version = "0.4.1".into();
+        identity::save_state(&dir.join("install-state.json"), &st).unwrap();
+
+        let registration: registry::RegistrationSnapshot = serde_json::from_value(
+            serde_json::json!({ "existed": true, "values": [ [4, [1, 0, 0, 0]], null, null, null, null, null, null, null, null, null, null, null, null ] }),
+        )
+        .unwrap();
+        let links = mock_paths(&dir)
+            .into_iter()
+            .enumerate()
+            .map(|(n, (path, target))| {
+                serde_json::from_value::<LinkSnapshot>(serde_json::json!({
+                    "path": path,
+                    "target": target,
+                    "bytes": if n == 0 { Some(b"old".to_vec()) } else { None },
+                    "create": n == 1,
+                    "after": if n == 1 { Some(b"new".to_vec()) } else { None },
+                }))
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let entries = EntrySnapshot {
+            sid: Some(origin.sid.clone()),
+            planned: Some(registration.planned(&dir, 1)),
+            registration,
+            links,
+        };
+        std::fs::write(
+            dir.with_file_name("mock-registration"),
+            serde_json::to_vec(&entries.registration).unwrap(),
+        )
+        .unwrap();
+        for l in &entries.links {
+            if let Some(bytes) = l.bytes.as_deref() {
+                std::fs::write(&l.path, bytes).unwrap();
+            }
+        }
+
+        let v2_payload = Payload {
+            gui: b"v2-gui".to_vec(),
+            uninstall: b"v2-uninst".to_vec(),
+            notice: b"v2-notice".to_vec(),
+            gpl: b"v2-gpl".to_vec(),
+            lucide: b"v2-lucide".to_vec(),
+        };
+        let opts = InstallOptions {
+            install_dir: dir.clone(),
+            ..Default::default()
+        };
+        let before = transaction::snapshot(&dir, true).unwrap();
+        // Hold a non-delete-shared handle on licenses/NOTICE.txt only during commit()
+        // so moving it to swap fails after items 0 and 1 were applied.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("licenses/NOTICE.txt"))
+            .unwrap();
+        let mut backend = NoopBackend;
+        let err = install_files_with_backend(
+            &opts,
+            &origin,
+            &v2_payload,
+            true,
+            &entries,
+            before,
+            &mut backend,
+        )
+        .unwrap_err();
+        drop(lock);
+
+        assert!(
+            err.contains("保全实际旧目标 licenses/NOTICE.txt 失败"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains("回滚失败") && !err.contains("清理待重试"),
+            "dir_pins self-lock must not occur during pre-entry rollback: {err}"
+        );
+        assert_eq!(std::fs::read(dir.join("drcom4scutGUI.exe")).unwrap(), b"v1-gui");
+        assert_eq!(std::fs::read(dir.join("uninstall.exe")).unwrap(), b"v1-uninst");
+        assert_eq!(
+            std::fs::read(dir.join("licenses/NOTICE.txt")).unwrap(),
+            b"v1-notice"
+        );
+        assert!(
+            Transaction::pending_path(&dir).unwrap().is_none(),
+            "rolled-back staging directory must be completely cleaned up"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_legacy_install(dir: &Path, origin_sid: &str, install_id: &str, v1_core: bool) -> InstallState {
+        std::fs::create_dir_all(dir.join("licenses")).unwrap();
+        std::fs::write(dir.join(GUI_EXE_NAME), b"old-gui").unwrap();
+        std::fs::write(dir.join(UNINSTALL_EXE_NAME), b"old-uninst").unwrap();
+        std::fs::write(dir.join("licenses/NOTICE.txt"), b"old-notice").unwrap();
+        std::fs::write(dir.join("licenses/GPL-3.0.txt"), b"old-gpl").unwrap();
+        std::fs::write(dir.join("licenses/lucide-LICENSE"), b"old-lucide").unwrap();
+        let mut state = InstallState::new(dir, origin_sid, install_id);
+        state.version = "0.4.1".into();
+        if v1_core {
+            let core_bytes = b"old-v1-core";
+            let hash = super::super::driver::sha256_hex(core_bytes);
+            state.state_version = 1;
+            state.core_sha256 = Some(hash.clone());
+            state.owned_files.push(format!("runtime/{hash}/drcom4scut.exe"));
+            state.owned_dirs.push("runtime".into());
+            std::fs::create_dir_all(dir.join("runtime").join(&hash)).unwrap();
+            std::fs::write(dir.join("runtime").join(&hash).join("drcom4scut.exe"), core_bytes)
+                .unwrap();
+        }
+        identity::save_state(&dir.join("install-state.json"), &state).unwrap();
+        state
+    }
+
+    #[test]
+    fn legacy_default_dir_resolution_switches_to_new_product_folder() {
+        let default = PathBuf::from(r"C:\Program Files\TideLink");
+        assert_eq!(
+            InstallOptions::default().install_dir,
+            PathBuf::from(r"C:\Program Files\TideLink")
+        );
+        assert_eq!(resolve_initial_install_dir(None, &default), default);
+        assert_eq!(
+            resolve_initial_install_dir(Some(Path::new(r"C:\Program Files\drcom4scutGUI\")), &default),
+            PathBuf::from(r"C:\Program Files\TideLink")
+        );
+        assert_eq!(
+            resolve_initial_install_dir(Some(Path::new(r"D:\Apps\DRCOM4SCUTGUI")), &default),
+            PathBuf::from(r"D:\Apps\TideLink")
+        );
+        assert_eq!(
+            resolve_initial_install_dir(Some(Path::new(r"C:\Program Files\TideLink\")), &default),
+            PathBuf::from(r"C:\Program Files\TideLink")
+        );
+        assert_eq!(
+            resolve_initial_install_dir(Some(Path::new(r"D:\Campus Client\")), &default),
+            PathBuf::from(r"D:\Campus Client")
+        );
+    }
+
+    #[test]
+    fn legacy_detection_and_preflight_enforce_identity_and_non_overlap() {
+        let root = tmp("legacy-detect");
+        let old_dir = root.join("drcom4scutGUI");
+        let new_dir = root.join("TideLink");
+        let sid = super::super::sid::current_user_sid().unwrap_or_else(|| "S-1-5-21-1-2-3-1001".into());
+
+        // Unmarked legacy directory is ignored when unregistered.
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("foreign.txt"), b"keep").unwrap();
+        assert_eq!(detect_legacy_source(&new_dir, None, Some(&old_dir)), None);
+
+        // Registered directory pointing to unmarked non-empty folder fails preflight.
+        let from_reg = detect_legacy_source(&new_dir, Some(&old_dir), Some(&old_dir)).unwrap();
+        assert!(from_reg.from_registry);
+        assert!(preflight_legacy_source(&new_dir, &from_reg).is_err());
+
+        // Stale registered directory that no longer exists is accepted with plan=None.
+        let missing = root.join("deleted-old");
+        let stale = detect_legacy_source(&new_dir, Some(&missing), None).unwrap();
+        assert!(preflight_legacy_source(&new_dir, &stale).unwrap().is_none());
+
+        // Valid legacy installation is detected even when unregistered, and nested targets are rejected.
+        std::fs::remove_file(old_dir.join("foreign.txt")).unwrap();
+        seed_legacy_install(&old_dir, &sid, "legacy-id-1", false);
+        let orphan = detect_legacy_source(&new_dir, None, Some(&old_dir)).unwrap();
+        assert!(!orphan.from_registry);
+        assert!(preflight_legacy_source(&new_dir, &orphan).unwrap().is_some());
+        assert!(preflight_legacy_source(&old_dir.join("TideLink"), &orphan)
+            .unwrap_err()
+            .contains("重叠或嵌套"));
+
+        // Pending transaction inside legacy dir blocks migration.
+        std::fs::create_dir_all(old_dir.join(".tidelink-transaction-abc")).unwrap();
+        assert!(preflight_legacy_source(&new_dir, &orphan).is_err());
+        std::fs::remove_dir(old_dir.join(".tidelink-transaction-abc")).unwrap();
+
+        // When registry points to old_dir and target already has an unmarked/separate install, refuse.
+        seed_legacy_install(&new_dir, &sid, "other-id", false);
+        assert!(preflight_legacy_source(&new_dir, &from_reg)
+            .unwrap_err()
+            .contains("未登记的本产品安装"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_data_migration_and_cleanup_preserve_user_data_and_extra_files() {
+        let root = tmp("legacy-migrate");
+        let old_dir = root.join("drcom4scutGUI");
+        let new_dir = root.join("TideLink");
+        let sid = super::super::sid::current_user_sid()
+            .unwrap_or_else(|| "S-1-5-21-1-2-3-1001".into());
+        let origin = origin(&sid);
+        let other_sid = "S-1-5-21-9-8-7-1002";
+        seed_legacy_install(&old_dir, &origin.sid, "legacy-id-2", true);
+        std::fs::create_dir_all(&new_dir).unwrap();
+
+        // Seed two SID user trees plus one extra non-SID file in data/ and one extra file in old_dir/.
+        let u1 = old_dir.join("data/users").join(&origin.sid);
+        let u2 = old_dir.join("data/users").join(other_sid);
+        std::fs::create_dir_all(u1.join("config")).unwrap();
+        std::fs::create_dir_all(u1.join("logs")).unwrap();
+        std::fs::create_dir_all(u2.join("config")).unwrap();
+        std::fs::write(u1.join("settings.v1.dat"), b"dpapi-blob-u1").unwrap();
+        std::fs::write(u1.join("config/config.yml"), b"device: eth0\n").unwrap();
+        std::fs::write(u1.join("logs/app.log"), b"log-1").unwrap();
+        std::fs::write(u1.join(".ready"), b"drcom4scutGUI").unwrap();
+        std::fs::write(u2.join("settings.v1.dat"), b"dpapi-blob-u2").unwrap();
+        std::fs::write(old_dir.join("data/custom-note.txt"), b"do-not-delete").unwrap();
+        std::fs::write(old_dir.join("my-extra.txt"), b"keep-me").unwrap();
+
+        // Pre-populate one file in new_dir to verify existing files are never overwritten.
+        let new_u1 = new_dir.join("data/users").join(&origin.sid);
+        std::fs::create_dir_all(new_u1.join("logs")).unwrap();
+        std::fs::write(new_u1.join("logs/app.log"), b"newer-log").unwrap();
+
+        // Migrate with real ACLs (skip_acl = false) for current SID and skip_acl = true for synthetic SID check:
+        // Use skip_acl = true here because other_sid is synthetic and not a real local account SID.
+        let summary = migrate_legacy_install_data(&old_dir, &new_dir, true).unwrap();
+        assert_eq!(summary.migrated_sids.len(), 2);
+        assert_eq!(summary.copied_files, 4);
+        assert_eq!(summary.skipped_existing, 1);
+        assert!(summary.has_unmanaged_entries);
+        assert_eq!(std::fs::read(new_u1.join("settings.v1.dat")).unwrap(), b"dpapi-blob-u1");
+        assert_eq!(std::fs::read(new_u1.join("config/config.yml")).unwrap(), b"device: eth0\n");
+        assert_eq!(std::fs::read(new_u1.join("logs/app.log")).unwrap(), b"newer-log");
+        assert_eq!(
+            std::fs::read(new_dir.join("data/users").join(other_sid).join("settings.v1.dat"))
+                .unwrap(),
+            b"dpapi-blob-u2"
+        );
+
+        let plan = plan_uninstall(&old_dir.join(UNINSTALL_EXE_NAME)).unwrap();
+        let report = cleanup_legacy_install_dir(&old_dir, Some(&plan), Ok(&summary), &origin);
+        assert!(report.leftover.is_empty(), "leftover: {:?}", report.leftover);
+        assert!(report.preserved_extra_files);
+        assert!(!report.removed_dir);
+        assert!(!old_dir.join(GUI_EXE_NAME).exists());
+        assert!(!old_dir.join(UNINSTALL_EXE_NAME).exists());
+        assert!(!old_dir.join("install-state.json").exists());
+        assert!(!old_dir.join("licenses").exists());
+        assert!(!old_dir.join("runtime").exists());
+        assert!(!old_dir.join("data/users").exists());
+        assert_eq!(
+            std::fs::read(old_dir.join("data/custom-note.txt")).unwrap(),
+            b"do-not-delete"
+        );
+        assert_eq!(std::fs::read(old_dir.join("my-extra.txt")).unwrap(), b"keep-me");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_cleanup_removes_clean_old_dir_completely_and_real_acl_data_migration_works() {
+        let root = tmp("legacy-clean-full");
+        let old_dir = root.join("drcom4scutGUI");
+        let new_dir = root.join("TideLink");
+        let sid = super::super::sid::current_user_sid()
+            .unwrap_or_else(|| "S-1-5-21-1-2-3-1001".into());
+        let origin = origin(&sid);
+        let old_state = seed_legacy_install(&old_dir, &origin.sid, "keep-install-id-99", false);
+        let old_user = old_dir.join("data/users").join(&origin.sid);
+        std::fs::create_dir_all(old_user.join("config")).unwrap();
+        std::fs::write(old_user.join("settings.v1.dat"), b"real-sid-settings").unwrap();
+        std::fs::write(old_user.join("config/config.yml"), b"device: ''\n").unwrap();
+
+        // Install into new_dir preserving inherited identity from old_state.
+        let opts = InstallOptions {
+            install_dir: new_dir.clone(),
+            ..Default::default()
+        };
+        let payload = payload();
+        let before = transaction::snapshot(&new_dir, false).unwrap();
+        let registration: registry::RegistrationSnapshot = serde_json::from_value(
+            serde_json::json!({ "existed": false, "values": [null, null, null, null, null, null, null, null, null, null, null, null, null] }),
+        )
+        .unwrap();
+        let entries = EntrySnapshot {
+            sid: Some(origin.sid.clone()),
+            planned: Some(registration.planned(&new_dir, estimate(&payload))),
+            registration,
+            links: Vec::new(),
+        };
+        std::fs::write(
+            new_dir.with_file_name("mock-registration"),
+            serde_json::to_vec(&entries.registration).unwrap(),
+        )
+        .unwrap();
+        struct MemRegBackend;
+        impl EntryBackend for MemRegBackend {
+            fn read_state(
+                &self,
+                dir: &Path,
+                _: &EntrySnapshot,
+            ) -> Result<(registry::RegistrationSnapshot, Vec<Option<Vec<u8>>>), String> {
+                Ok((mock_registration(dir)?, Vec::new()))
+            }
+            fn apply_step(
+                &mut self,
+                _: usize,
+                step: EntryAction,
+                dir: &Path,
+                entries: &EntrySnapshot,
+            ) -> Result<(), String> {
+                let mut reg = mock_registration(dir)?;
+                let mut v = serde_json::to_value(&reg).unwrap();
+                match step {
+                    EntryAction::RegCreateKey => v["existed"] = serde_json::json!(true),
+                    EntryAction::RegSetField(f) => {
+                        let planned = serde_json::to_value(entries.planned.as_ref().unwrap()).unwrap();
+                        v["values"][f] = planned["values"][f].clone();
+                    }
+                    _ => {}
+                }
+                reg = serde_json::from_value(v).unwrap();
+                std::fs::write(dir.with_file_name("mock-registration"), serde_json::to_vec(&reg).unwrap())
+                    .unwrap();
+                Ok(())
+            }
+            fn undo_step(
+                &mut self,
+                _: usize,
+                _: EntryAction,
+                _: &Path,
+                _: &EntrySnapshot,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn notify_shell(&mut self) {}
+        }
+        let mut backend = MemRegBackend;
+        let new_state = install_files_with_backend_inherited(
+            &opts,
+            &origin,
+            &payload,
+            true,
+            &entries,
+            before,
+            &mut backend,
+            Some((&old_state.install_id, &old_state.origin_sid)),
+        )
+        .unwrap();
+        assert_eq!(new_state.install_id, "keep-install-id-99");
+        assert_eq!(new_state.origin_sid, old_state.origin_sid);
+        assert!(identity::state_matches_dir(&new_state, &new_dir));
+
+        // Remove the skip_acl=true data dir created above so migrate_legacy_install_data
+        // exercises real SDDL creation (`data_container_sddl` + `user_data_sddl`).
+        std::fs::remove_dir_all(new_dir.join("data")).unwrap();
+        let summary = migrate_legacy_install_data(&old_dir, &new_dir, false).unwrap();
+        assert_eq!(summary.migrated_sids, vec![origin.sid.clone()]);
+        assert_eq!(summary.copied_files, 2);
+        assert!(!summary.has_unmanaged_entries);
+        let new_user = new_dir.join("data/users").join(&origin.sid);
+        assert_eq!(std::fs::read(new_user.join("settings.v1.dat")).unwrap(), b"real-sid-settings");
+        assert!(acl::current_dacl(&new_user).unwrap().contains(&origin.sid));
+
+        // Clean old directory: must be completely removed.
+        let plan = plan_uninstall(&old_dir.join(UNINSTALL_EXE_NAME)).unwrap();
+        let report = cleanup_legacy_install_dir(&old_dir, Some(&plan), Ok(&summary), &origin);
+        assert!(report.removed_dir, "report: {report:?}");
+        assert!(report.leftover.is_empty());
+        assert!(!report.preserved_extra_files);
+        assert!(!old_dir.exists(), "legacy folder should be completely removed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_shortcut_backup_detaches_and_restores_cleanly() {
+        let root = tmp("legacy-shortcut-backup");
+        let old_dir = root.join("drcom4scutGUI");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let target = old_dir.join(GUI_EXE_NAME);
+        std::fs::write(&target, b"mz").unwrap();
+        let link = root.join("TideLink.lnk");
+        shortcuts::create_shortcut(&link, &target, &old_dir, "").unwrap();
+        let bytes = std::fs::read(&link).unwrap();
+
+        let backup = LegacyEntryBackup {
+            old_dir: old_dir.clone(),
+            registration: None,
+            shortcuts: vec![LegacyShortcutBackup {
+                path: link.clone(),
+                target: target.clone(),
+                bytes: bytes.clone(),
+            }],
+        };
+        backup.detach().unwrap();
+        assert!(!link.exists(), "old shortcut must be detached");
+        backup.restore().unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), bytes);
+        assert!(shortcuts::matches_target(&link, &target).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
