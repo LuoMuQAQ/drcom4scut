@@ -742,60 +742,24 @@ impl Transaction {
                         return Err("旧格式兼容见证用户身份无效，已保留现场".into());
                     }
                 }
-                if witness.committed.is_some_and(|c| c != is_committed)
-                    || witness.rolled_back.is_some_and(|r| r && is_committed)
-                    || (!is_committed
-                        && witness.rolled_back == Some(false)
-                        && witness.next.is_some())
-                {
-                    return Err("旧格式兼容见证终态与清理目录前缀冲突，已保留现场".into());
-                }
-                if let Some(entries) = &witness.entries {
-                    if super::driver::sha256_hex(&entries.bytes) != entries.evidence.hash
-                        || entries.bytes.len() as u64 != entries.evidence.len
-                    {
-                        return Err("旧格式兼容见证入口快照证据不一致，已保留现场".into());
-                    }
-                }
-                if let (Some(prev), Some(next)) = (&witness.previous, &witness.next) {
-                    identity::validate_state(prev)?;
-                    identity::validate_state(next)?;
-                    if !identity::state_matches_dir(prev, dest)
-                        || !identity::state_matches_dir(next, dest)
-                        || prev.install_id != next.install_id
-                        || prev.origin_sid != next.origin_sid
-                    {
-                        return Err("旧格式兼容见证安装身份不一致，已保留现场".into());
-                    }
-                } else if let Some(next) = &witness.next {
-                    identity::validate_state(next)?;
-                    if !identity::state_matches_dir(next, dest) {
-                        return Err("旧格式兼容见证预期身份不一致，已保留现场".into());
-                    }
-                }
-                if !witness.manifest.is_empty() && witness.manifest.len() == MANAGED_FILES.len() {
-                    for (expected, rel) in witness.manifest.iter().zip(MANAGED_FILES) {
-                        if expected.relative != *rel
-                            || expected.hash.len() != 64
-                            || !expected.hash.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
-                            return Err("旧格式兼容见证载荷清单无效，已保留现场".into());
-                        }
-                    }
-                }
+                lifecycle::validate_sole_witness_structure(&witness, is_committed, dest)?;
+                check_tree(&staging, &[LEGACY_WITNESS_FILE])?;
+                lifecycle::verify_sole_witness_disk(dest, &staging, &witness, is_committed)?;
                 let changes = witness
                     .targets
                     .iter()
                     .filter(|t| t.changed)
-                    .filter_map(|t| {
-                        t.new_hash.as_ref().map(|new_hash| Change {
+                    .map(|t| {
+                        Ok(Change {
                             relative: t.relative.clone(),
                             old_hash: t.old_hash.clone(),
-                            new_hash: new_hash.clone(),
+                            new_hash: t
+                                .new_hash
+                                .clone()
+                                .ok_or("旧格式兼容见证目标缺少新摘要，已保留现场")?,
                         })
                     })
-                    .collect();
-                check_tree(&staging, &[LEGACY_WITNESS_FILE])?;
+                    .collect::<Result<Vec<_>, &str>>()?;
                 return Ok(Some(Self {
                     dest: dest.to_path_buf(),
                     staging,
@@ -1167,10 +1131,14 @@ impl Transaction {
         self.journal.format == 4
     }
     pub(super) fn needs_snapshot(&self) -> bool {
-        !self.residue
-            && (self.journal.files_started
-                || !self.journal.changes.is_empty()
-                || self.journal.entries_started)
+        let active = self.journal.files_started
+            || !self.journal.changes.is_empty()
+            || self.journal.entries_started
+            || self.journal.committed;
+        if self.legacy.is_some() {
+            return active;
+        }
+        !self.residue && active
     }
     pub(super) fn ambiguous_legacy(&self) -> bool {
         !self.modern()
@@ -1949,6 +1917,28 @@ impl Transaction {
             // Legacy records lack a frozen baseline. Unrecorded targets must
             // still have their unconsumed staged source; an unrecorded backup
             // or missing source can mean that a valid older journal was loaded.
+            // A real R2 upgrade records each change just before replacing it,
+            // so an interrupted upgrade can legitimately carry a prefix of
+            // changes with the complete staged manifest. Such an active (or
+            // already rolled back) format-2 record may freeze the unrecorded
+            // targets as unchanged during rollback only when every unrecorded
+            // target still exists. A target whose old bytes equal the planned
+            // new bytes is indistinguishable but byte-identical either way.
+            let legacy_partial_upgrade = self.journal.format == 2
+                && self.journal.previous.is_some()
+                && self.journal.files_started
+                && !self.journal.committed
+                && self.journal.manifest.len() == MANAGED_FILES.len()
+                && self
+                    .journal
+                    .manifest
+                    .iter()
+                    .zip(MANAGED_FILES)
+                    .all(|(m, rel)| {
+                        m.relative == *rel
+                            && m.hash.len() == 64
+                            && m.hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    });
             for rel in MANAGED_FILES {
                 if self.journal.changes.iter().any(|c| c.relative == *rel) {
                     continue;
@@ -1957,9 +1947,11 @@ impl Transaction {
                 if self.journal.previous.is_some()
                     && (self.journal.files_started || !self.journal.changes.is_empty())
                 {
-                    return Err(format!(
-                        "旧格式升级缺少未记录目标的原始摘要：{rel}；无法证明整棵旧安装树"
-                    ));
+                    if !legacy_partial_upgrade || actual.is_none() {
+                        return Err(format!(
+                            "旧格式升级缺少未记录目标的原始摘要：{rel}；无法证明整棵旧安装树"
+                        ));
+                    }
                 }
                 if self.journal.previous.is_some() != actual.is_some()
                     || ((self.journal.files_started || !self.journal.changes.is_empty())
@@ -2346,9 +2338,11 @@ impl Transaction {
                 return self.discard_preparation();
             }
             if self.journal.format < 3 {
-                if let Some(cont) = &self.legacy {
+                if let Some(cont) = self.legacy.clone() {
                     check_tree(&self.staging, &[LEGACY_WITNESS_FILE])?;
                     let wpath = self.staging.join(LEGACY_WITNESS_FILE);
+                    let guards = self.protect_sole_witness_targets(&cont)?;
+                    let link_pins = entries.pin_links(self)?;
                     let ev = evidence(&wpath)?.ok_or("旧格式兼容见证已缺失，已保留现场")?;
                     if ev != cont.witness_ev {
                         return Err("旧格式兼容见证证据变化，已保留现场".into());
@@ -2356,38 +2350,35 @@ impl Transaction {
                     if !self.skip_acl {
                         super::acl::verify_recovery_acl(&wpath)?;
                     }
-                    for t in &cont.witness.targets {
-                        if !t.changed {
-                            continue;
-                        }
-                        let actual = hash_file(&self.dest.join(&t.relative))?;
-                        let expected = if self.journal.committed {
-                            t.new_hash.as_deref()
-                        } else {
-                            t.old_hash.as_deref()
-                        };
-                        if actual.as_deref() != expected {
-                            return Err(format!("旧格式单见证终态目标不符：{}，已保留现场", t.relative));
-                        }
-                    }
+                    lifecycle::verify_sole_witness_disk(
+                        &self.dest,
+                        &self.staging,
+                        &cont.witness,
+                        self.journal.committed,
+                    )?;
                     entries.verify(self, EntryExpectation::Terminal)?;
                     #[cfg(test)]
                     test_phase("cleanup-before-witness-removed");
-                    delete_verified_strict(
+                    let result = delete_verified_strict(
                         &wpath,
                         Some(&cont.witness_ev.id),
                         Some(&cont.witness_ev.hash),
                         false,
                         true,
-                    )?;
-                    check_tree(&self.staging, &[])?;
-                    return delete_verified_strict(
-                        &self.staging,
-                        Some(&cont.witness.staging_id),
-                        None,
-                        true,
-                        true,
-                    );
+                    )
+                    .and_then(|_| check_tree(&self.staging, &[]))
+                    .and_then(|_| {
+                        delete_verified_strict(
+                            &self.staging,
+                            Some(&cont.witness.staging_id),
+                            None,
+                            true,
+                            true,
+                        )
+                    });
+                    drop(link_pins);
+                    drop(guards);
+                    return result;
                 }
             }
             check_tree(&self.staging, &["journal.json"])?;
@@ -2420,7 +2411,6 @@ impl Transaction {
                 true,
             );
         }
-        let guards = self.protect_targets()?;
         let link_pins = entries.pin_links(self)?;
         if self.journal.format < 3 {
             self.ensure_legacy_witness(false)?;
@@ -2430,6 +2420,7 @@ impl Transaction {
             self.verify_recovery()?;
             entries.verify(self, EntryExpectation::Terminal)?;
             let cont = self.legacy.clone().ok_or("缺少旧格式兼容见证")?;
+            let guards = self.protect_sole_witness_targets(&cont)?;
             let inv = self.legacy_inventory_from_witness(&cont)?;
             let prefix = if self.journal.committed {
                 CLEANING_COMMITTED
@@ -2531,6 +2522,7 @@ impl Transaction {
             drop(guards);
             return Ok(());
         }
+        let guards = self.protect_targets()?;
         self.verify_recovery()?;
         entries.verify(self, EntryExpectation::Terminal)?;
         if self.journal.committed {
@@ -2831,6 +2823,7 @@ pub(super) mod tests {
     pub(in crate::install) mod round5;
     pub(in crate::install) mod round6;
     pub(in crate::install) mod round7;
+    pub(in crate::install) mod round8;
     use super::*;
 
     pub(in crate::install) fn object_id_of(path: &Path) -> Result<Option<(u32, u64)>, String> {

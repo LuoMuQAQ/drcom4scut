@@ -169,6 +169,309 @@ pub(super) struct LegacyContinuity {
     pub journal_ev: FileEvidence,
 }
 
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Structural self-consistency invariants for a sole-witness recovery
+/// (`journal.json` absent; only `legacy-state.json` remains).
+pub(super) fn validate_sole_witness_structure(
+    w: &LegacyWitness,
+    is_committed: bool,
+    dest: &Path,
+) -> Result<(), String> {
+    if w.format != 1 || w.journal_id != w.journal.id {
+        return Err("旧格式兼容见证日志身份不一致，已保留现场".into());
+    }
+    if w.targets.len() != MANAGED_FILES.len()
+        || w.targets
+            .iter()
+            .zip(MANAGED_FILES)
+            .any(|(t, rel)| t.relative != *rel)
+    {
+        return Err("旧格式兼容见证目标清单不完整或顺序无效，已保留现场".into());
+    }
+    if is_committed {
+        if w.committed != Some(true) || w.rolled_back == Some(true) {
+            return Err("旧格式兼容见证终态与清理目录前缀冲突，已保留现场".into());
+        }
+    } else if w.committed != Some(false) || !matches!(w.rolled_back, Some(true) | Some(false)) {
+        return Err("旧格式兼容见证终态与清理目录前缀冲突，已保留现场".into());
+    }
+    for (i, t) in w.targets.iter().enumerate() {
+        let rel = MANAGED_FILES[i];
+        if t.changed && t.state == LegacyTargetState::Unchanged {
+            return Err(format!("旧格式兼容见证变更目标状态无效：{rel}，已保留现场"));
+        }
+        if !t.changed && t.state != LegacyTargetState::Unchanged {
+            return Err(format!("旧格式兼容见证未变更目标状态无效：{rel}，已保留现场"));
+        }
+    }
+    if is_committed {
+        if w.next.is_none()
+            || w.files_started != Some(true)
+            || w.entries_started != Some(true)
+            || w.entries_completed != Some(true)
+        {
+            return Err("旧格式兼容见证已提交进度标志不完整，已保留现场".into());
+        }
+        for t in &w.targets {
+            let Some(new_hash) = t.new_hash.as_deref() else {
+                return Err(format!(
+                    "旧格式兼容见证已提交目标缺少新摘要：{}，已保留现场",
+                    t.relative
+                ));
+            };
+            if !t.changed
+                || !is_sha256_hex(new_hash)
+                || t.state == LegacyTargetState::Absent
+                || !t.adopted.as_ref().is_some_and(|a| a.hash == new_hash)
+            {
+                return Err(format!(
+                    "旧格式兼容见证已提交目标摘要或对象证据无效：{}，已保留现场",
+                    t.relative
+                ));
+            }
+            if t.old_hash.is_some() != w.previous.is_some()
+                || t.old_hash.as_deref().is_some_and(|h| !is_sha256_hex(h))
+            {
+                return Err(format!(
+                    "旧格式兼容见证已提交目标旧摘要无效：{}，已保留现场",
+                    t.relative
+                ));
+            }
+        }
+    } else {
+        if w.previous.is_none() && w.targets.iter().any(|t| t.old_hash.is_some()) {
+            return Err("旧格式兼容见证新装回滚包含未知旧摘要，已保留现场".into());
+        }
+        for t in &w.targets {
+            if t.changed {
+                let Some(new_hash) = t.new_hash.as_deref() else {
+                    return Err(format!(
+                        "旧格式兼容见证变更目标缺少新摘要：{}，已保留现场",
+                        t.relative
+                    ));
+                };
+                if !is_sha256_hex(new_hash)
+                    || t.old_hash.as_deref().is_some_and(|h| !is_sha256_hex(h))
+                {
+                    return Err(format!(
+                        "旧格式兼容见证目标摘要无效：{}，已保留现场",
+                        t.relative
+                    ));
+                }
+            }
+        }
+        if w.files_started == Some(false)
+            && (w.entries_started == Some(true) || w.targets.iter().any(|t| t.changed))
+        {
+            return Err("旧格式兼容见证未进入文件阶段却包含变更或入口进度，已保留现场".into());
+        }
+    }
+    if w.manifest.is_empty() {
+        if is_committed || w.files_started == Some(true) {
+            return Err("旧格式兼容见证缺少载荷清单，已保留现场".into());
+        }
+    } else if w.manifest.len() != MANAGED_FILES.len() {
+        return Err("旧格式兼容见证载荷清单长度无效，已保留现场".into());
+    } else {
+        for (expected, rel) in w.manifest.iter().zip(MANAGED_FILES) {
+            if expected.relative != *rel || !is_sha256_hex(&expected.hash) {
+                return Err("旧格式兼容见证载荷清单无效，已保留现场".into());
+            }
+        }
+    }
+    if let Some(entries) = &w.entries {
+        if super::super::driver::sha256_hex(&entries.bytes) != entries.evidence.hash
+            || entries.bytes.len() as u64 != entries.evidence.len
+        {
+            return Err("旧格式兼容见证入口快照证据不一致，已保留现场".into());
+        }
+    }
+    let active = is_committed
+        || w.files_started == Some(true)
+        || w.entries_started == Some(true)
+        || w.targets.iter().any(|t| t.changed);
+    if active {
+        if !w
+            .data_sid
+            .as_deref()
+            .is_some_and(super::super::sid::is_plausible_sid)
+        {
+            return Err("旧格式兼容见证用户身份无效，已保留现场".into());
+        }
+        if w.entries.is_none() {
+            return Err("旧格式兼容见证缺少入口快照，已保留现场".into());
+        }
+    }
+    let next = w
+        .next
+        .as_ref()
+        .ok_or("旧格式兼容见证缺少预期安装身份，已保留现场")?;
+    super::super::identity::validate_state(next)?;
+    if !super::super::identity::state_matches_dir(next, dest)
+        || next.version != super::super::APP_VERSION
+        || next.state_version != super::super::identity::STATE_VERSION
+        || !super::super::sid::is_plausible_sid(&next.origin_sid)
+    {
+        return Err("旧格式兼容见证预期身份不一致，已保留现场".into());
+    }
+    if let Some(prev) = &w.previous {
+        super::super::identity::validate_state(prev)?;
+        if !super::super::identity::state_matches_dir(prev, dest)
+            || prev.install_id != next.install_id
+            || prev.origin_sid != next.origin_sid
+        {
+            return Err("旧格式兼容见证安装身份不一致，已保留现场".into());
+        }
+    }
+    Ok(())
+}
+
+/// Disk-terminal verification for all six witness targets (including
+/// `changed == false` unchanged targets) plus fresh-root cleanliness.
+pub(super) fn verify_sole_witness_disk(
+    dest: &Path,
+    staging: &Path,
+    w: &LegacyWitness,
+    committed: bool,
+) -> Result<(), String> {
+    for t in &w.targets {
+        let path = dest.join(&t.relative);
+        if t.changed {
+            if committed {
+                let new_hash = t
+                    .new_hash
+                    .as_deref()
+                    .ok_or_else(|| format!("旧格式单见证已提交目标缺少摘要：{}，已保留现场", t.relative))?;
+                let ev = evidence(&path)?.ok_or_else(|| {
+                    format!("旧格式单见证已提交目标缺失：{}，已保留现场", t.relative)
+                })?;
+                if ev.hash != new_hash {
+                    return Err(format!(
+                        "旧格式单见证已提交目标内容不符：{}，已保留现场",
+                        t.relative
+                    ));
+                }
+                let adopted = t.adopted.as_ref().ok_or_else(|| {
+                    format!(
+                        "旧格式单见证已提交目标缺少对象证据：{}，已保留现场",
+                        t.relative
+                    )
+                })?;
+                if &ev != adopted {
+                    return Err(format!(
+                        "旧格式单见证已提交目标对象身份不一致：{}，已保留现场",
+                        t.relative
+                    ));
+                }
+            } else {
+                match &t.old_hash {
+                    None => {
+                        if evidence(&path)?.is_some() {
+                            return Err(format!(
+                                "旧格式单见证回滚终态仍存在新装目标：{}，已保留现场",
+                                t.relative
+                            ));
+                        }
+                    }
+                    Some(old_hash) => {
+                        let ev = evidence(&path)?.ok_or_else(|| {
+                            format!("旧格式单见证回滚终态目标缺失：{}，已保留现场", t.relative)
+                        })?;
+                        if &ev.hash != old_hash {
+                            return Err(format!(
+                                "旧格式单见证回滚终态目标内容不符：{}，已保留现场",
+                                t.relative
+                            ));
+                        }
+                        let expected_id = match t.state {
+                            LegacyTargetState::Original => t
+                                .adopted
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "旧格式单见证回滚目标缺少原对象证据：{}，已保留现场",
+                                        t.relative
+                                    )
+                                })?
+                                .id
+                                .clone(),
+                            LegacyTargetState::AppliedNew | LegacyTargetState::Absent => w
+                                .files
+                                .get(&format!("old/{}", t.relative))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "旧格式单见证回滚缺少旧副本证据：{}，已保留现场",
+                                        t.relative
+                                    )
+                                })?
+                                .id
+                                .clone(),
+                            LegacyTargetState::Unchanged => {
+                                return Err(format!(
+                                    "旧格式单见证变更目标状态无效：{}，已保留现场",
+                                    t.relative
+                                ))
+                            }
+                        };
+                        if ev.id != expected_id {
+                            return Err(format!(
+                                "旧格式单见证回滚终态目标对象身份不符：{}，已保留现场",
+                                t.relative
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            let actual = evidence(&path)?;
+            if actual != t.adopted {
+                return Err(format!(
+                    "旧格式单见证终态未变更目标证据冲突：{}，已保留现场",
+                    t.relative
+                ));
+            }
+        }
+    }
+    if !committed && w.previous.is_none() {
+        check_path(dest)?;
+        for entry in fs::read_dir(dest).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            check_path(&path)?;
+            if path == staging {
+                continue;
+            }
+            // Existing empty directories (e.g. licenses created by a previous
+            // step) contain no user data and are left untouched; any file or
+            // unknown non-empty object blocks cleanup and preserves evidence.
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            if !ty.is_dir() || !empty_dirs_only(&path)? {
+                return Err(format!(
+                    "旧格式单见证新装回滚终态根目录出现其他对象，已保留现场：{}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn empty_dirs_only(path: &Path) -> Result<bool, String> {
+    for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let child = entry.path();
+        check_path(&child)?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        if !ty.is_dir() || !empty_dirs_only(&child)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn pin(path: &Path, dir: bool, id: Option<&ObjectId>) -> Result<File, String> {
     check_path(path)?;
     let f = fs::OpenOptions::new()
@@ -1145,6 +1448,85 @@ impl Transaction {
             }
         }
         Ok(locks)
+    }
+
+    // ---- Sole-witness structural + disk-terminal invariants (Round 8) ----
+
+    /// Every present target is held with FILE_SHARE_READ only for the duration
+    /// of sole-witness verification and deletion. Supports partial change sets
+    /// (0..=6 changed targets) directly from the immutable witness ledger.
+    pub(super) fn protect_sole_witness_targets(
+        &self,
+        cont: &LegacyContinuity,
+    ) -> Result<Vec<File>, String> {
+        let w = &cont.witness;
+        let committed = self.journal.committed;
+        let mut pins = Vec::new();
+        pins.push(pin(&self.dest, true, Some(&w.root_id))?);
+        for t in &w.targets {
+            let path = self.dest.join(&t.relative);
+            if t.changed && committed {
+                let adopted = t.adopted.as_ref().ok_or_else(|| {
+                    format!(
+                        "旧格式单见证已提交目标缺少对象证据：{}，已保留现场",
+                        t.relative
+                    )
+                })?;
+                pins.push(pin(&path, false, Some(&adopted.id))?);
+            } else if t.changed {
+                match &t.old_hash {
+                    None => {
+                        if path_id(&path)?.is_some() {
+                            return Err(format!(
+                                "旧格式单见证回滚终态仍存在新装目标：{}，已保留现场",
+                                t.relative
+                            ));
+                        }
+                    }
+                    Some(_) => {
+                        let expected_id = match t.state {
+                            LegacyTargetState::Original => t
+                                .adopted
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "旧格式单见证回滚目标缺少原对象证据：{}，已保留现场",
+                                        t.relative
+                                    )
+                                })?
+                                .id
+                                .clone(),
+                            LegacyTargetState::AppliedNew | LegacyTargetState::Absent => w
+                                .files
+                                .get(&format!("old/{}", t.relative))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "旧格式单见证回滚缺少旧副本证据：{}，已保留现场",
+                                        t.relative
+                                    )
+                                })?
+                                .id
+                                .clone(),
+                            LegacyTargetState::Unchanged => {
+                                return Err(format!(
+                                    "旧格式单见证变更目标状态无效：{}，已保留现场",
+                                    t.relative
+                                ))
+                            }
+                        };
+                        pins.push(pin(&path, false, Some(&expected_id))?);
+                    }
+                }
+            } else if let Some(adopted) = &t.adopted {
+                pins.push(pin(&path, false, Some(&adopted.id))?);
+            } else if path_id(&path)?.is_some() {
+                return Err(format!(
+                    "旧格式单见证未变更目标出现陌生对象：{}，已保留现场",
+                    t.relative
+                ));
+            }
+        }
+        Ok(pins)
     }
 
     pub(super) fn verify_absence(&self) -> Result<(), String> {

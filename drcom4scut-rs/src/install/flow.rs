@@ -336,8 +336,8 @@ trait EntryBackend {
         dir: &Path,
         entries: &EntrySnapshot,
         _expected_link_id: Option<&transaction::ObjectId>,
-    ) -> Result<(), String> {
-        self.apply_step(step_index, step, dir, entries)
+    ) -> Result<Option<transaction::ObjectId>, String> {
+        self.apply_step(step_index, step, dir, entries).map(|_| None)
     }
     fn undo_step(
         &mut self,
@@ -384,6 +384,7 @@ impl EntryBackend for RealEntryBackend {
         entries: &EntrySnapshot,
     ) -> Result<(), String> {
         self.apply_step_with_id(step_index, step, dir, entries, None)
+            .map(|_| ())
     }
 
     fn apply_step_with_id(
@@ -393,7 +394,7 @@ impl EntryBackend for RealEntryBackend {
         dir: &Path,
         entries: &EntrySnapshot,
         expected_link_id: Option<&transaction::ObjectId>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<transaction::ObjectId>, String> {
         match step {
             EntryAction::LinkWrite(i) => {
                 let link = &entries.links[i];
@@ -407,14 +408,15 @@ impl EntryBackend for RealEntryBackend {
                     expected_link_id,
                     new_bytes,
                 )
-                .map(|_| ())
+                .map(Some)
             }
             EntryAction::LinkRemove(i) => {
                 let link = &entries.links[i];
                 let old_bytes = link.bytes.as_deref().ok_or("待移除快捷方式缺少原字节")?;
                 shortcuts::remove_if_identity(&link.path, &link.target, old_bytes, expected_link_id)
+                    .map(|_| None)
             }
-            EntryAction::RegCreateKey => registry::create_key_checked(dir),
+            EntryAction::RegCreateKey => registry::create_key_checked(dir).map(|_| None),
             EntryAction::RegSetField(f) => {
                 let planned = entries.planned.as_ref().ok_or("缺少登记计划")?;
                 let new_val = planned.values()[f]
@@ -426,6 +428,7 @@ impl EntryBackend for RealEntryBackend {
                     entries.registration.values()[f].as_ref(),
                     new_val,
                 )
+                .map(|_| None)
             }
         }
     }
@@ -578,6 +581,20 @@ impl transaction::EntryObserver for SnapshotObserver<'_> {
                 let (_, new) = entries.observe(&tx.dest)?;
                 if !new {
                     return Err("系统入口终态已偏离计划，已保留事务材料".into());
+                }
+                if tx.modern() {
+                    if let Some(es) = tx.load_entry_state()? {
+                        let plan = EntryActionPlan::from_snapshot(&entries);
+                        let (_links, link_ids) = read_link_ids(&entries)?;
+                        check_written_link_ids(
+                            &plan,
+                            &entries,
+                            &link_ids,
+                            &es,
+                            plan.steps.len(),
+                            true,
+                        )?;
+                    }
                 }
                 Ok(())
             }
@@ -892,6 +909,12 @@ fn execute_entry_plan(
             }
             return Err(e);
         }
+        if idx > 0 {
+            let es = tx
+                .load_entry_state()?
+                .ok_or("缺少入口动作记录 entry-state.json")?;
+            check_written_link_ids(&plan, entries, &link_ids, &es, idx, true)?;
+        }
         let expected_link_id = match *step {
             EntryAction::LinkRemove(i) => entries.links[i].orig_id.as_ref(),
             EntryAction::LinkWrite(i) if entries.links[i].bytes.is_some() => {
@@ -908,20 +931,28 @@ fn execute_entry_plan(
             Some(idx),
             None,
         )?;
-        backend.apply_step_with_id(idx, *step, &tx.dest, entries, expected_link_id)?;
+        let returned_id =
+            backend.apply_step_with_id(idx, *step, &tx.dest, entries, expected_link_id)?;
         let (reg_after, _links_after) = backend.read_state(&tx.dest, entries)?;
         let (links_after, link_ids_after) = read_link_ids(entries)?;
         if plan.classify_prefix(entries, &reg_after, &links_after)? != idx + 1 {
             return Err(format!("系统入口步骤 {idx} 写入后核验失败"));
         }
         let written_link_id = match *step {
-            EntryAction::LinkWrite(i) => Some((
-                i,
-                link_ids_after
+            EntryAction::LinkWrite(i) => {
+                let captured = link_ids_after
                     .get(i)
                     .and_then(Clone::clone)
-                    .ok_or_else(|| format!("快捷方式写入后未能捕获对象身份：{i}"))?,
-            )),
+                    .ok_or_else(|| format!("快捷方式写入后未能捕获对象身份：{i}"))?;
+                if let Some(created_id) = returned_id {
+                    if created_id != captured {
+                        return Err(format!(
+                            "快捷方式写入返回对象身份与磁盘捕获不一致（步骤 {idx}），拒绝记账并保留现场"
+                        ));
+                    }
+                }
+                Some((i, captured))
+            }
             _ => None,
         };
         tx.complete_entry_step_with_link(idx, written_link_id)?;
@@ -931,6 +962,20 @@ fn execute_entry_plan(
         || !entries.observe(&tx.dest)?.1
     {
         return Err("系统入口写入不完整".into());
+    }
+    {
+        let (_links_end, link_ids_end) = read_link_ids(entries)?;
+        let es_end = tx
+            .load_entry_state()?
+            .ok_or("缺少入口动作记录 entry-state.json")?;
+        check_written_link_ids(
+            &plan,
+            entries,
+            &link_ids_end,
+            &es_end,
+            plan.steps.len(),
+            true,
+        )?;
     }
     tx.mark_entry_written(plan.steps.len())?;
     backend.notify_shell();
@@ -2589,6 +2634,7 @@ mod tests {
     mod round5;
     mod round6;
     mod round7;
+    mod round8;
     use super::*;
     use crate::install::origin::Origin;
 
