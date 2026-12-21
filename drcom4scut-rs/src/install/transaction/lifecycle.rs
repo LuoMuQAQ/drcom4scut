@@ -56,6 +56,9 @@ pub(in crate::install) struct EntryState {
     pub undo_armed_step: Option<usize>,
     pub undo_completed: usize,
     pub conflict_reason: Option<String>,
+    /// ObjectIds captured when this transaction wrote shortcuts (keyed by link index).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub link_ids: BTreeMap<usize, ObjectId>,
 }
 
 pub(in crate::install) struct EntryGuards {
@@ -112,6 +115,24 @@ pub(super) struct LegacyWitness {
     pub dirs: BTreeMap<String, ObjectId>,
     pub entries: Option<LegacyEntries>,
     pub targets: Vec<LegacyTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifest: Vec<ExpectedFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<identity::InstallState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<identity::InstallState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries_started: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries_completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_started: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,6 +259,48 @@ impl Transaction {
         Ok(pins)
     }
 
+    fn check_step_pins_held(&self) -> Result<(), String> {
+        if self.journal.format != 4 {
+            return Ok(());
+        }
+        let mut expected = vec![
+            self.journal
+                .owned
+                .get("journal.json")
+                .ok_or("缺少进度记录归属：journal.json")?
+                .clone(),
+            self.journal
+                .owned
+                .get("checkpoint.json")
+                .ok_or("缺少进度记录归属：checkpoint.json")?
+                .clone(),
+        ];
+        if let Some(es_id) = &self.journal.entry_state_id {
+            expected.push(es_id.clone());
+        }
+        if self.step_pins.len() != expected.len() {
+            return Err("动作证据持续保护句柄未就绪，已停止操作".into());
+        }
+        for (handle, exp) in self.step_pins.iter().zip(&expected) {
+            if object_id(handle)? != *exp {
+                return Err("动作证据持续保护句柄身份不匹配，已停止操作".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::install) fn ensure_step_pins(&mut self) -> Result<(), String> {
+        if self.journal.format != 4 {
+            return Ok(());
+        }
+        if self.check_step_pins_held().is_err() {
+            self.step_pins.clear();
+            self.step_pins = self.pin_entry_evidence()?;
+            self.check_step_pins_held()?;
+        }
+        Ok(())
+    }
+
     /// Revalidate complete recovery capability and current entry evidence
     /// while protected handles are held, immediately before an entry action.
     pub(in crate::install) fn verify_step_preconditions(
@@ -246,6 +309,7 @@ impl Transaction {
         armed: Option<usize>,
         undo_armed: Option<usize>,
     ) -> Result<(), String> {
+        self.check_step_pins_held()?;
         self.verify_recovery()?;
         let es = self
             .load_entry_state()?
@@ -276,7 +340,12 @@ impl Transaction {
     }
 
     pub(in crate::install) fn is_empty_residue(&self) -> bool {
-        self.residue && self.journal.format != 0 && !self.staging.join("journal.json").exists()
+        self.residue
+            && self.journal.format != 0
+            && self.legacy.is_none()
+            && !self.staging.join("journal.json").exists()
+            && !self.staging.join(LEGACY_WITNESS_FILE).exists()
+            && check_tree(&self.staging, &[]).is_ok()
     }
 
     pub(super) fn seal_name(&self) -> Option<&'static str> {
@@ -377,6 +446,7 @@ impl Transaction {
             undo_armed_step: None,
             undo_completed: 0,
             conflict_reason: None,
+            link_ids: BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
         let path = self.staging.join(ENTRY_STATE_FILE);
@@ -532,10 +602,22 @@ impl Transaction {
         self.update_entry_state(s)
     }
 
+    #[allow(dead_code)]
     pub(in crate::install) fn complete_entry_step(&mut self, step: usize) -> Result<(), String> {
+        self.complete_entry_step_with_link(step, None)
+    }
+
+    pub(in crate::install) fn complete_entry_step_with_link(
+        &mut self,
+        step: usize,
+        link_id: Option<(usize, ObjectId)>,
+    ) -> Result<(), String> {
         let mut s = self.load_entry_state()?.ok_or("缺少入口动作记录")?;
         if s.phase != EntryStatePhase::Writing || s.armed_step != Some(step) || s.completed_steps != step {
             return Err("入口正向动作完成状态无效".into());
+        }
+        if let Some((idx, id)) = link_id {
+            s.link_ids.insert(idx, id);
         }
         s.seq += 1;
         s.completed_steps = step + 1;
@@ -591,13 +673,14 @@ impl Transaction {
                     }
                     if armed + 1 == remaining && current_prefix == remaining {
                         // Process exited after arm_undo_step(armed) and before undo_step
-                        // took effect; keep armed and allow re-executing step armed.
-                        return Ok(());
+                        // took effect; caller already proved safety (ObjectId match).
+                        // Re-acquire continuous step_pins before returning.
+                        return self.ensure_step_pins();
                     }
                     return Err("入口补偿游标与当前实际前缀冲突，已停止恢复".into());
                 }
                 if current_prefix == remaining {
-                    Ok(())
+                    self.ensure_step_pins()
                 } else {
                     Err("入口补偿前缀与当前记录不符，已停止恢复".into())
                 }
@@ -623,7 +706,7 @@ impl Transaction {
             return Err("入口补偿步骤授权顺序无效".into());
         }
         if s.undo_armed_step == Some(step) {
-            return Ok(());
+            return self.ensure_step_pins();
         }
         if s.undo_armed_step.is_some() {
             return Err("已有未完成的入口补偿步骤，拒绝覆盖游标".into());
@@ -754,8 +837,13 @@ impl Transaction {
     }
 
     pub(super) fn retain_entries(&mut self) -> Result<(), String> {
-        if self.journal.format == 4 && self.journal.entries_hash.is_some() {
-            let bytes = fs::read(self.staging.join("entries.json"))
+        if self.journal.format >= 3 && self.journal.entries_hash.is_some() {
+            let path = self.staging.join("entries.json");
+            self.verify_owned_if_present(&path)?;
+            if !self.skip_acl {
+                super::super::acl::verify_recovery_acl(&path)?;
+            }
+            let bytes = fs::read(&path)
                 .map_err(|e| format!("无法核验 entries.json：{e}"))?;
             if Some(sha256_hex(&bytes)) != self.journal.entries_hash {
                 return Err("入口备份内容已改变".into());
@@ -1736,6 +1824,24 @@ impl Transaction {
                 dirs: dirs.clone(),
                 entries: entries.clone(),
                 targets: targets.clone(),
+                data_sid: self.journal.data_sid.clone(),
+                manifest: self
+                    .journal
+                    .manifest
+                    .iter()
+                    .map(|m| ExpectedFile {
+                        relative: m.relative.clone(),
+                        len: m.len,
+                        hash: m.hash.clone(),
+                    })
+                    .collect(),
+                previous: self.journal.previous.clone(),
+                next: self.journal.next.clone(),
+                entries_started: Some(self.journal.entries_started),
+                entries_completed: Some(self.journal.entries_completed),
+                files_started: Some(self.journal.files_started),
+                committed: Some(self.journal.committed),
+                rolled_back: Some(self.journal.rolled_back),
             };
             let bytes = serde_json::to_vec_pretty(&witness).map_err(|e| e.to_string())?;
             let mut file = new_recovery_file(&wpath, skip_acl)?;

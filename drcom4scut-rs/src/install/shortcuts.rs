@@ -159,14 +159,16 @@ pub(super) fn matches_target_bytes(bytes: &[u8], expected: &Path) -> Result<bool
 }
 
 /// Write bytes atomically only when the current file matches expected_old
-/// (or does not exist when expected_old is None). Holds a read-only share lock
-/// while checking bytes and target; verifies exact bytes again after move.
-pub(super) fn replace_link_if_bytes(
+/// (and expected_old_id when supplied), or does not exist when expected_old is
+/// None. Holds a read-only share lock while checking identity/bytes/target;
+/// verifies exact ObjectId and bytes again after move.
+pub(super) fn replace_link_if_identity(
     path: &Path,
     expected_target: &Path,
     expected_old: Option<&[u8]>,
+    expected_old_id: Option<&super::transaction::ObjectId>,
     new_bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<super::transaction::ObjectId, String> {
     use std::io::{Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{
@@ -182,6 +184,7 @@ pub(super) fn replace_link_if_bytes(
         .write(true)
         .open(&temporary)
         .map_err(|e| e.to_string())?;
+    let new_id = super::transaction::object_id(&file)?;
     let result = file
         .write_all(new_bytes)
         .and_then(|_| file.sync_all())
@@ -202,6 +205,10 @@ pub(super) fn replace_link_if_bytes(
             if !meta.is_file() {
                 return Err("快捷方式路径类型冲突".into());
             }
+            let actual_id = super::transaction::object_id(&pin)?;
+            if expected_old_id.is_some_and(|exp| exp != &actual_id) {
+                return Err("快捷方式对象身份已变化（同字节不同对象），拒绝替换".into());
+            }
             let mut actual = Vec::new();
             pin.read_to_end(&mut actual).map_err(|e| e.to_string())?;
             if actual != old || !matches_target_bytes(&actual, expected_target)? {
@@ -220,11 +227,27 @@ pub(super) fn replace_link_if_bytes(
             )
             .map_err(|e| format!("替换快捷方式失败：{e}"))?;
         }
-        let after = std::fs::read(path).map_err(|e| format!("快捷方式写入后核验失败：{e}"))?;
+        let mut after_file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000)
+            .open(path)
+            .map_err(|e| format!("快捷方式写入后核验失败：{e}"))?;
+        if !after_file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("快捷方式替换后路径类型冲突".into());
+        }
+        let after_id = super::transaction::object_id(&after_file)?;
+        if after_id != new_id {
+            return Err("快捷方式替换后对象身份发生变化".into());
+        }
+        let mut after = Vec::new();
+        after_file
+            .read_to_end(&mut after)
+            .map_err(|e| format!("快捷方式写入后核验失败：{e}"))?;
         if after != new_bytes || !matches_target_bytes(&after, expected_target)? {
             return Err("快捷方式替换后内容或目标发生变化".into());
         }
-        Ok(())
+        Ok(new_id)
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -232,12 +255,24 @@ pub(super) fn replace_link_if_bytes(
     result
 }
 
-/// Remove a shortcut through the exact handle whose raw bytes and stored
-/// target were verified (share_mode=0 + FileDispositionInfo, zero TOCTOU gap).
-pub(super) fn remove_if_bytes(
+#[allow(dead_code)]
+pub(super) fn replace_link_if_bytes(
+    path: &Path,
+    expected_target: &Path,
+    expected_old: Option<&[u8]>,
+    new_bytes: &[u8],
+) -> Result<(), String> {
+    replace_link_if_identity(path, expected_target, expected_old, None, new_bytes).map(|_| ())
+}
+
+/// Remove a shortcut through the exact handle whose ObjectId (when supplied),
+/// raw bytes and stored target were verified (share_mode=0 + FileDispositionInfo,
+/// zero TOCTOU gap).
+pub(super) fn remove_if_identity(
     path: &Path,
     expected_target: &Path,
     expected_old: &[u8],
+    expected_id: Option<&super::transaction::ObjectId>,
 ) -> Result<(), String> {
     use std::io::Read;
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
@@ -256,6 +291,10 @@ pub(super) fn remove_if_bytes(
     if !meta.is_file() {
         return Err("快捷方式路径类型冲突".into());
     }
+    let actual_id = super::transaction::object_id(&file)?;
+    if expected_id.is_some_and(|exp| exp != &actual_id) {
+        return Err("快捷方式对象身份已变化（同字节不同对象），拒绝删除".into());
+    }
     let mut actual = Vec::new();
     file.read_to_end(&mut actual).map_err(|e| e.to_string())?;
     if actual != expected_old || !matches_target_bytes(&actual, expected_target)? {
@@ -273,6 +312,15 @@ pub(super) fn remove_if_bytes(
         )
         .map_err(|e| format!("删除快捷方式失败：{e}"))
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn remove_if_bytes(
+    path: &Path,
+    expected_target: &Path,
+    expected_old: &[u8],
+) -> Result<(), String> {
+    remove_if_identity(path, expected_target, expected_old, None)
 }
 
 pub fn restore_bytes(path: &Path, expected: &Path, bytes: &[u8]) -> Result<(), String> {

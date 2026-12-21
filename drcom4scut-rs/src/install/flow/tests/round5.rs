@@ -31,6 +31,7 @@ fn r5_fixture_entries(dir: &Path) -> EntrySnapshot {
             create: n == 1,
             bytes: (n == 0).then(|| b"old".to_vec()),
             after: (n == 1).then(|| b"new".to_vec()),
+            orig_id: None,
         })
         .collect();
     EntrySnapshot {
@@ -1286,9 +1287,18 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
     }
     println!("C5-03 forward step before/after interrupts passed (auto-enumerated {plan_len})");
 
-    // C5-04 (Round-6 S6-06): start from a confirmed Written state (arms cleared,
+    // C5-04 (Round-7 S7-03): start from a confirmed Written state (arms cleared,
     // all steps bookkept at entries-applied) and auto-enumerate every reverse
     // step, before and after the undo API effect.
+    // - `bwd-after:{0..14}`: prefix == step, terminal equivalent without writing
+    //   external objects -> authorized completion (28 total actions).
+    // - `bwd-before:0` (LinkWrite): recorded ObjectId still matches disk ->
+    //   provably unexecuted -> authorized retry (28 total actions).
+    // - `bwd-before:1` (LinkRemove, absent on disk) and `bwd-before:2..14`
+    //   (registry fields without independent ObjectId): indistinguishable from
+    //   undo + external delete/equal-value write -> preserved (Err, pending=true,
+    //   0 extra actions, twice reloaded still refused). This intentionally
+    //   tightens round 6's C5-04 expectation for unprovable bwd-before steps.
     for step in (0..plan_len).rev() {
         for when in ["bwd-before", "bwd-after"] {
             let root = transaction::tests::tmp();
@@ -1299,17 +1309,47 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
             r5_child(&root, "round5_c_exhaustive_action_order_and_interruptions", "applied", 96);
             r5_child(&root, "round5_c_exhaustive_action_order_and_interruptions", &format!("{when}:{step}"), 97);
             let mut tx = Transaction::load_pending(&d, true).unwrap().unwrap();
-            verify_disk_entries(&tx, &origin(SID)).unwrap();
             let src = origin(SID);
             let obs = SnapshotObserver { source: &src, expected: None };
-            recover_uncommitted_with(&mut tx, &obs, |tx| {
-                let mut b = R5MockBackend::new("recover");
-                compensate_entry_plan(tx, &src, &e, &mut b)
-            }).unwrap();
-            assert!(e.observe(&d).unwrap().0);
-            assert!(!Transaction::has_pending(&d).unwrap());
-            let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
-            assert_eq!(log.lines().count(), plan_len * 2, "C5-04 {when}:{step} double-wrote: {log}");
+            let provable = when == "bwd-after" || step == 0;
+            if provable {
+                verify_disk_entries(&tx, &origin(SID)).unwrap();
+                recover_uncommitted_with(&mut tx, &obs, |tx| {
+                    let mut b = R5MockBackend::new("recover");
+                    compensate_entry_plan(tx, &src, &e, &mut b)
+                }).unwrap();
+                assert!(e.observe(&d).unwrap().0);
+                assert!(!Transaction::has_pending(&d).unwrap());
+                let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
+                assert_eq!(log.lines().count(), plan_len * 2, "C5-04 {when}:{step} double-wrote: {log}");
+            } else {
+                let before_count = fs::read_to_string(root.join("actions")).unwrap_or_default().lines().count();
+                assert!(verify_disk_entries(&tx, &origin(SID)).is_err(), "C5-04 {when}:{step} unprovable accepted");
+                drop(tx);
+                let r = recover_uncommitted_with(
+                    &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
+                    &obs,
+                    |tx| {
+                        let mut b = R5MockBackend::new("recover");
+                        compensate_entry_plan(tx, &src, &e, &mut b)
+                    },
+                );
+                assert!(r.is_err(), "C5-04 {when}:{step} unprovable auto-retried: {r:?}");
+                assert!(Transaction::has_pending(&d).unwrap());
+                assert_eq!(fs::read_to_string(root.join("actions")).unwrap_or_default().lines().count(), before_count);
+                for _ in 0..2 {
+                    let again = recover_uncommitted_with(
+                        &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
+                        &obs,
+                        |tx| {
+                            let mut b = R5MockBackend::new("recover");
+                            compensate_entry_plan(tx, &src, &e, &mut b)
+                        },
+                    );
+                    assert!(again.is_err());
+                    assert_eq!(fs::read_to_string(root.join("actions")).unwrap_or_default().lines().count(), before_count);
+                }
+            }
         }
     }
     println!("C5-04 backward step before/after interrupts passed (auto-enumerated {plan_len})");
@@ -1330,8 +1370,8 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
         // Also test RegCreateKey when existed=false (5 steps: LinkWrite, LinkRemove, RegCreateKey, F0, F1)
         let paths = mock_paths(&d);
         let links = vec![
-            LinkSnapshot { path: paths[0].0.clone(), target: paths[0].1.clone(), create: false, bytes: Some(b"old".to_vec()), after: None },
-            LinkSnapshot { path: paths[1].0.clone(), target: paths[1].1.clone(), create: true, bytes: None, after: Some(b"new".to_vec()) },
+            LinkSnapshot { path: paths[0].0.clone(), target: paths[0].1.clone(), create: false, bytes: Some(b"old".to_vec()), after: None, orig_id: None },
+            LinkSnapshot { path: paths[1].0.clone(), target: paths[1].1.clone(), create: true, bytes: None, after: Some(b"new".to_vec()), orig_id: None },
         ];
         // Actually keep existed=false -> all 13 fields would change; so use existed=true + 3 changed fields (total 5 steps!).
         let mut old_v = serde_json::to_value(&planned).unwrap();
@@ -1448,12 +1488,12 @@ fn round5_c_exhaustive_action_order_and_interruptions() {
 /// X5-01, X5-02, X5-03: Cross-cutting A×C, B×C, A×D interactions.
 #[test]
 fn round5_x_cross_cutting_interactions() {
-    // X5-02 (Round-6 strengthened): start from a confirmed partial entry
-    // prefix (5 forward steps), remove undo/licenses -> recovery refuses BEFORE
-    // any reverse move; restore the owned directory, add a foreign registration
-    // value -> still refuses; remove only the foreign value -> completes the
-    // remaining 5 undo steps once, restores original entries and cleans up.
-    {
+    // X5-02 (Round-7 S7-07 strengthened): TRUE simultaneous dual-fault matrix.
+    // Hold BOTH missing `undo/licenses` AND foreign registration field 12 at
+    // the same time, and verify BOTH clearing orders:
+    //   Order A: restore dir first -> still blocked by field 12 (0 actions) -> clear field 12 -> 10 total actions.
+    //   Order B: clear field 12 first -> still blocked by missing dir (0 actions) -> restore dir -> 10 total actions.
+    for order in ["dir-first", "field-first"] {
         let root = transaction::tests::tmp();
         let d = root.join("app");
         fs::create_dir(&d).unwrap();
@@ -1465,7 +1505,6 @@ fn round5_x_cross_cutting_interactions() {
             "fwd-before:5",
             96,
         );
-        let tree = d.clone();
         let src = origin(SID);
         let obs = SnapshotObserver { source: &src, expected: None };
         let actions = || {
@@ -1474,10 +1513,16 @@ fn round5_x_cross_cutting_interactions() {
                 .lines()
                 .count()
         };
-        assert_eq!(actions(), 5, "partial prefix must have exactly 5 applied steps");
+        assert_eq!(actions(), 5, "X5-02 {order}: partial prefix must have 5 applied steps");
         let stage = Transaction::pending_path(&d).unwrap().unwrap();
         let saved = root.join("saved-undo-lic");
+        let reg = root.join("mock-registration");
+        let good = fs::read(&reg).unwrap();
+        let mut v: Value = serde_json::from_slice(&good).unwrap();
+        v["values"][12] = json!([4, [7, 0, 0, 0]]);
+        // Inject BOTH faults simultaneously before the first recovery attempt!
         fs::rename(stage.join("undo/licenses"), &saved).unwrap();
+        fs::write(&reg, serde_json::to_vec(&v).unwrap()).unwrap();
         let first = recover_uncommitted_with(
             &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
             &obs,
@@ -1486,17 +1531,14 @@ fn round5_x_cross_cutting_interactions() {
                 compensate_entry_plan(tx, &src, &e, &mut b)
             },
         );
-        assert!(first.is_err(), "missing undo/licenses must block recovery: {first:?}");
-        assert_eq!(actions(), 5, "no reverse action may run while undo dir missing");
+        assert!(first.is_err(), "X5-02 {order}: dual fault must block recovery");
+        assert_eq!(actions(), 5, "X5-02 {order}: zero extra actions on dual fault");
         assert!(Transaction::has_pending(&d).unwrap());
-        // Restore the owned directory (same object identity) and inject a
-        // foreign registration value (neither old nor planned).
-        fs::rename(&saved, stage.join("undo/licenses")).unwrap();
-        let reg = root.join("mock-registration");
-        let good = fs::read(&reg).unwrap();
-        let mut v: Value = serde_json::from_slice(&good).unwrap();
-        v["values"][12] = json!([4, [7, 0, 0, 0]]);
-        fs::write(&reg, serde_json::to_vec(&v).unwrap()).unwrap();
+        if order == "dir-first" {
+            fs::rename(&saved, stage.join("undo/licenses")).unwrap();
+        } else {
+            fs::write(&reg, &good).unwrap();
+        }
         let second = recover_uncommitted_with(
             &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
             &obs,
@@ -1505,12 +1547,17 @@ fn round5_x_cross_cutting_interactions() {
                 compensate_entry_plan(tx, &src, &e, &mut b)
             },
         );
-        assert!(second.is_err(), "foreign registration value must block recovery: {second:?}");
-        assert_eq!(actions(), 5, "no reverse action may run against foreign value");
+        assert!(second.is_err(), "X5-02 {order}: remaining fault must still block recovery");
+        assert_eq!(actions(), 5, "X5-02 {order}: zero extra actions while one fault remains");
         assert!(Transaction::has_pending(&d).unwrap());
-        // Remove only the foreign value -> recover completes ONLY the remaining
-        // 5 undo steps (total 10 actions), never re-applies or double-undoes.
-        fs::write(&reg, &good).unwrap();
+        if order == "dir-first" {
+            let cur: Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+            assert_eq!(cur["values"][12], json!([4, [7, 0, 0, 0]]));
+            fs::write(&reg, &good).unwrap();
+        } else {
+            assert!(!stage.join("undo/licenses").exists());
+            fs::rename(&saved, stage.join("undo/licenses")).unwrap();
+        }
         recover_uncommitted_with(
             &mut Transaction::load_pending(&d, true).unwrap().unwrap(),
             &obs,
@@ -1522,13 +1569,8 @@ fn round5_x_cross_cutting_interactions() {
         .unwrap();
         assert!(e.observe(&d).unwrap().0);
         assert!(!Transaction::has_pending(&d).unwrap());
-        assert_eq!(actions(), 10, "expected exactly 5 forward + 5 undo actions");
-        let log = fs::read_to_string(root.join("actions")).unwrap();
-        assert_eq!(
-            log.lines().rev().take(5).collect::<Vec<_>>().len(),
-            5
-        );
-        let _ = tree;
+        assert_eq!(actions(), 10, "X5-02 {order}: expected exactly 5 forward + 5 undo actions");
+        println!("X5-02 dual-fault order={order} blocked both steps and completed in 10 actions");
     }
 
     // X5-03 (A×D): Cleanup with simultaneous DisplayVersion drift AND foreign file!

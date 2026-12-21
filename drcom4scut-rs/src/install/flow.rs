@@ -329,6 +329,16 @@ trait EntryBackend {
         dir: &Path,
         entries: &EntrySnapshot,
     ) -> Result<(), String>;
+    fn apply_step_with_id(
+        &mut self,
+        step_index: usize,
+        step: EntryAction,
+        dir: &Path,
+        entries: &EntrySnapshot,
+        _expected_link_id: Option<&transaction::ObjectId>,
+    ) -> Result<(), String> {
+        self.apply_step(step_index, step, dir, entries)
+    }
     fn undo_step(
         &mut self,
         step_index: usize,
@@ -336,6 +346,16 @@ trait EntryBackend {
         dir: &Path,
         entries: &EntrySnapshot,
     ) -> Result<(), String>;
+    fn undo_step_with_id(
+        &mut self,
+        step_index: usize,
+        step: EntryAction,
+        dir: &Path,
+        entries: &EntrySnapshot,
+        _expected_link_id: Option<&transaction::ObjectId>,
+    ) -> Result<(), String> {
+        self.undo_step(step_index, step, dir, entries)
+    }
     fn notify_shell(&mut self);
 }
 
@@ -358,10 +378,21 @@ impl EntryBackend for RealEntryBackend {
 
     fn apply_step(
         &mut self,
+        step_index: usize,
+        step: EntryAction,
+        dir: &Path,
+        entries: &EntrySnapshot,
+    ) -> Result<(), String> {
+        self.apply_step_with_id(step_index, step, dir, entries, None)
+    }
+
+    fn apply_step_with_id(
+        &mut self,
         _step_index: usize,
         step: EntryAction,
         dir: &Path,
         entries: &EntrySnapshot,
+        expected_link_id: Option<&transaction::ObjectId>,
     ) -> Result<(), String> {
         match step {
             EntryAction::LinkWrite(i) => {
@@ -369,17 +400,19 @@ impl EntryBackend for RealEntryBackend {
                 let new_bytes = link.after.as_deref().ok_or("缺少预期快捷方式字节")?;
                 std::fs::create_dir_all(link.path.parent().ok_or("快捷方式目录缺失")?)
                     .map_err(|e| e.to_string())?;
-                shortcuts::replace_link_if_bytes(
+                shortcuts::replace_link_if_identity(
                     &link.path,
                     &link.target,
                     link.bytes.as_deref(),
+                    expected_link_id,
                     new_bytes,
                 )
+                .map(|_| ())
             }
             EntryAction::LinkRemove(i) => {
                 let link = &entries.links[i];
                 let old_bytes = link.bytes.as_deref().ok_or("待移除快捷方式缺少原字节")?;
-                shortcuts::remove_if_bytes(&link.path, &link.target, old_bytes)
+                shortcuts::remove_if_identity(&link.path, &link.target, old_bytes, expected_link_id)
             }
             EntryAction::RegCreateKey => registry::create_key_checked(dir),
             EntryAction::RegSetField(f) => {
@@ -399,30 +432,49 @@ impl EntryBackend for RealEntryBackend {
 
     fn undo_step(
         &mut self,
+        step_index: usize,
+        step: EntryAction,
+        dir: &Path,
+        entries: &EntrySnapshot,
+    ) -> Result<(), String> {
+        self.undo_step_with_id(step_index, step, dir, entries, None)
+    }
+
+    fn undo_step_with_id(
+        &mut self,
         _step_index: usize,
         step: EntryAction,
         dir: &Path,
         entries: &EntrySnapshot,
+        expected_link_id: Option<&transaction::ObjectId>,
     ) -> Result<(), String> {
         match step {
             EntryAction::LinkWrite(i) => {
                 let link = &entries.links[i];
                 let new_bytes = link.after.as_deref().ok_or("缺少预期快捷方式字节")?;
                 if let Some(old_bytes) = link.bytes.as_deref() {
-                    shortcuts::replace_link_if_bytes(
+                    shortcuts::replace_link_if_identity(
                         &link.path,
                         &link.target,
                         Some(new_bytes),
+                        expected_link_id,
                         old_bytes,
                     )
+                    .map(|_| ())
                 } else {
-                    shortcuts::remove_if_bytes(&link.path, &link.target, new_bytes)
+                    shortcuts::remove_if_identity(
+                        &link.path,
+                        &link.target,
+                        new_bytes,
+                        expected_link_id,
+                    )
                 }
             }
             EntryAction::LinkRemove(i) => {
                 let link = &entries.links[i];
                 let old_bytes = link.bytes.as_deref().ok_or("缺少原快捷方式字节")?;
-                shortcuts::replace_link_if_bytes(&link.path, &link.target, None, old_bytes)
+                shortcuts::replace_link_if_identity(&link.path, &link.target, None, None, old_bytes)
+                    .map(|_| ())
             }
             EntryAction::RegCreateKey => registry::delete_empty_key_checked(dir),
             EntryAction::RegSetField(f) => {
@@ -592,18 +644,108 @@ impl transaction::EntryObserver for EmptyResidueObserver {
     }
 }
 
+fn read_link_ids(
+    entries: &EntrySnapshot,
+) -> Result<(Vec<Option<Vec<u8>>>, Vec<Option<transaction::ObjectId>>), String> {
+    let mut bytes = Vec::with_capacity(entries.links.len());
+    let mut ids = Vec::with_capacity(entries.links.len());
+    for link in &entries.links {
+        match link.read_with_id()? {
+            Some((b, id)) => {
+                bytes.push(Some(b));
+                ids.push(Some(id));
+            }
+            None => {
+                bytes.push(None);
+                ids.push(None);
+            }
+        }
+    }
+    Ok((bytes, ids))
+}
+
+fn check_written_link_ids(
+    plan: &EntryActionPlan,
+    entries: &EntrySnapshot,
+    actual_ids: &[Option<transaction::ObjectId>],
+    es: &transaction::EntryState,
+    prefix: usize,
+    require_recorded: bool,
+) -> Result<(), String> {
+    for &idx in es.link_ids.keys() {
+        if idx >= entries.links.len() {
+            return Err("入口动作记录包含无效快捷方式索引，已保留现场".into());
+        }
+    }
+    for (step_idx, step) in plan.steps.iter().take(prefix).enumerate() {
+        if let EntryAction::LinkWrite(i) = *step {
+            match es.link_ids.get(&i) {
+                Some(expected_id) => {
+                    if actual_ids.get(i).and_then(Option::as_ref) != Some(expected_id) {
+                        return Err(format!(
+                            "快捷方式对象身份已变化（同字节不同对象，步骤 {step_idx}），禁止自动撤销并保留现场"
+                        ));
+                    }
+                }
+                None if require_recorded => {
+                    return Err(format!(
+                        "缺少本事务创建快捷方式的对象身份记录（步骤 {step_idx}），禁止自动撤销并保留现场"
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_untouched_link_orig_ids(
+    plan: &EntryActionPlan,
+    entries: &EntrySnapshot,
+    actual_ids: &[Option<transaction::ObjectId>],
+    prefix: usize,
+) -> Result<(), String> {
+    for (step_idx, step) in plan.steps.iter().enumerate().skip(prefix) {
+        let i = match *step {
+            EntryAction::LinkRemove(i) => i,
+            EntryAction::LinkWrite(i) if entries.links[i].bytes.is_some() => i,
+            _ => continue,
+        };
+        if let Some(orig_id) = entries.links[i].orig_id.as_ref() {
+            if actual_ids.get(i).and_then(Option::as_ref) != Some(orig_id) {
+                return Err(format!(
+                    "既有快捷方式对象身份已变化（步骤 {step_idx}），已保留现场"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_entry_prefix_authorized(
     tx: &Transaction,
     entries: &EntrySnapshot,
     actual_reg: &registry::RegistrationSnapshot,
     actual_links: &[Option<Vec<u8>>],
+    actual_link_ids: &[Option<transaction::ObjectId>],
 ) -> Result<usize, String> {
+    if !tx.modern() {
+        // S7-04 / R6-D: Legacy format-2/3 entries.json may omit `planned`.
+        // When actual entries are provably original and not ambiguous, confirm
+        // 0 writes without demanding format-4 `planned` or `entry-state.json`.
+        let (old, _) = entries.observe(&tx.dest)?;
+        if !old || tx.ambiguous_legacy() {
+            return Err("历史格式事务系统入口非原态或证据不足，拒绝自动补偿并保留现场".into());
+        }
+        return Ok(0);
+    }
     let plan = EntryActionPlan::from_snapshot(entries);
     let prefix = plan.classify_prefix(entries, actual_reg, actual_links)?;
-    if !tx.modern() || !tx.entries_started() {
+    if !tx.entries_started() {
         if prefix != 0 {
             return Err("未授权写入阶段入口非原态，已保留现场".into());
         }
+        check_untouched_link_orig_ids(&plan, entries, actual_link_ids, 0)?;
         return Ok(0);
     }
     let Some(es) = tx.load_entry_state()? else {
@@ -628,6 +770,7 @@ fn verify_entry_prefix_authorized(
                     "尚未调用任何入口写入但入口已偏离原态（疑似外来改动），禁止自动补偿".into(),
                 );
             }
+            check_untouched_link_orig_ids(&plan, entries, actual_link_ids, 0)?;
             Ok(0)
         }
         transaction::EntryStatePhase::Writing => {
@@ -647,24 +790,60 @@ fn verify_entry_prefix_authorized(
                     "入口步骤处于未确认状态（已武装的步骤结果不明，无法区分本事务写入与外部相同合法值），禁止自动撤销并保留现场".into(),
                 );
             }
+            check_written_link_ids(&plan, entries, actual_link_ids, &es, prefix, true)?;
+            check_untouched_link_orig_ids(&plan, entries, actual_link_ids, prefix)?;
             Ok(prefix)
         }
         transaction::EntryStatePhase::Written => {
             if prefix != es.step_count {
                 return Err("入口记录为已全部写入，但实际入口不匹配完整新态".into());
             }
+            check_written_link_ids(&plan, entries, actual_link_ids, &es, prefix, true)?;
             Ok(prefix)
         }
         transaction::EntryStatePhase::Compensating => {
             let remaining = es.step_count - es.undo_completed;
-            let valid = if let Some(armed) = es.undo_armed_step {
-                armed + 1 == remaining && (prefix == remaining || prefix == armed)
-            } else {
-                prefix == remaining
-            };
-            if !valid {
+            if let Some(armed) = es.undo_armed_step {
+                if armed + 1 != remaining {
+                    return Err("入口实际状态与已记录的补偿进度冲突，已停止恢复".into());
+                }
+                if prefix == armed {
+                    // Undo succeeded before bookkeeping, or external actor
+                    // restored the same old value: terminal equivalent without
+                    // writing external objects.
+                    check_written_link_ids(&plan, entries, actual_link_ids, &es, prefix, true)?;
+                    return Ok(prefix);
+                }
+                if prefix == remaining {
+                    // S7-03 / R6-C: Symmetric with forward Writing{armed}.
+                    // Only a LinkWrite whose on-disk ObjectId still equals the
+                    // ObjectId recorded by this transaction proves undo_step
+                    // never ran. Registry fields/keys and absent LinkRemove
+                    // targets have no ObjectId proof and must be preserved.
+                    let provable_link = match plan.steps[armed] {
+                        EntryAction::LinkWrite(i) => {
+                            es.link_ids.get(&i).is_some()
+                                && actual_link_ids.get(i).and_then(Option::as_ref)
+                                    == es.link_ids.get(&i)
+                        }
+                        EntryAction::LinkRemove(_)
+                        | EntryAction::RegCreateKey
+                        | EntryAction::RegSetField(_) => false,
+                    };
+                    if !provable_link {
+                        return Err(
+                            "逆向补偿步骤处于未确认状态（无法区分未执行与外部同值写入/删除），禁止自动重试并保留现场".into(),
+                        );
+                    }
+                    check_written_link_ids(&plan, entries, actual_link_ids, &es, prefix, true)?;
+                    return Ok(prefix);
+                }
                 return Err("入口实际状态与已记录的补偿进度冲突，已停止恢复".into());
             }
+            if prefix != remaining {
+                return Err("入口实际状态与已记录的补偿进度冲突，已停止恢复".into());
+            }
+            check_written_link_ids(&plan, entries, actual_link_ids, &es, prefix, true)?;
             Ok(prefix)
         }
         transaction::EntryStatePhase::Restored => {
@@ -685,7 +864,8 @@ fn execute_entry_plan(
     let plan = EntryActionPlan::from_snapshot(entries);
     guards.release_progress();
     for (idx, step) in plan.steps.iter().enumerate() {
-        let (reg, links) = backend.read_state(&tx.dest, entries)?;
+        let (reg, _links) = backend.read_state(&tx.dest, entries)?;
+        let (links, link_ids) = read_link_ids(entries)?;
         let prefix = match plan.classify_prefix(entries, &reg, &links) {
             Ok(p) => p,
             Err(e) => {
@@ -706,8 +886,21 @@ fn execute_entry_plan(
             }
             return Err(msg);
         }
+        if let Err(e) = check_untouched_link_orig_ids(&plan, entries, &link_ids, idx) {
+            if idx == 0 {
+                let _ = tx.mark_entry_conflict_unwritten(&e);
+            }
+            return Err(e);
+        }
+        let expected_link_id = match *step {
+            EntryAction::LinkRemove(i) => entries.links[i].orig_id.as_ref(),
+            EntryAction::LinkWrite(i) if entries.links[i].bytes.is_some() => {
+                entries.links[i].orig_id.as_ref()
+            }
+            _ => None,
+        };
         tx.arm_entry_step(idx, idx)?;
-        // S6-03: while the freshly published action evidence is pinned,
+        // S6-03/S7-02: while the freshly published action evidence is pinned,
         // revalidate full rollback capability and undo-slot ownership right
         // before any real entry side effect.
         tx.verify_step_preconditions(
@@ -715,12 +908,23 @@ fn execute_entry_plan(
             Some(idx),
             None,
         )?;
-        backend.apply_step(idx, *step, &tx.dest, entries)?;
-        let (reg_after, links_after) = backend.read_state(&tx.dest, entries)?;
+        backend.apply_step_with_id(idx, *step, &tx.dest, entries, expected_link_id)?;
+        let (reg_after, _links_after) = backend.read_state(&tx.dest, entries)?;
+        let (links_after, link_ids_after) = read_link_ids(entries)?;
         if plan.classify_prefix(entries, &reg_after, &links_after)? != idx + 1 {
             return Err(format!("系统入口步骤 {idx} 写入后核验失败"));
         }
-        tx.complete_entry_step(idx)?;
+        let written_link_id = match *step {
+            EntryAction::LinkWrite(i) => Some((
+                i,
+                link_ids_after
+                    .get(i)
+                    .and_then(Clone::clone)
+                    .ok_or_else(|| format!("快捷方式写入后未能捕获对象身份：{i}"))?,
+            )),
+            _ => None,
+        };
+        tx.complete_entry_step_with_link(idx, written_link_id)?;
     }
     let (reg_end, links_end) = backend.read_state(&tx.dest, entries)?;
     if plan.classify_prefix(entries, &reg_end, &links_end)? != plan.steps.len()
@@ -744,8 +948,9 @@ fn compensate_entry_plan(
     let rb_plan = tx.build_rollback_plan()?;
     let _dir_pins = tx.pin_rollback_dirs(&rb_plan)?;
     entries.validate_recovery(&tx.dest, source, tx.registration_size(), tx.modern())?;
-    let (reg, links) = backend.read_state(&tx.dest, entries)?;
-    let prefix = match verify_entry_prefix_authorized(tx, entries, &reg, &links) {
+    let (reg, _links) = backend.read_state(&tx.dest, entries)?;
+    let (links, link_ids) = read_link_ids(entries)?;
+    let prefix = match verify_entry_prefix_authorized(tx, entries, &reg, &links, &link_ids) {
         Ok(p) => p,
         Err(e) => {
             if let Ok(Some(es)) = tx.load_entry_state() {
@@ -767,17 +972,42 @@ fn compensate_entry_plan(
     let plan = EntryActionPlan::from_snapshot(entries);
     tx.start_entry_compensation(prefix)?;
     for idx in (0..prefix).rev() {
-        let (cur_reg, cur_links) = backend.read_state(&tx.dest, entries)?;
+        let (cur_reg, _cur_links) = backend.read_state(&tx.dest, entries)?;
+        let (cur_links, cur_link_ids) = read_link_ids(entries)?;
         if plan.classify_prefix(entries, &cur_reg, &cur_links)? != idx + 1 {
             return Err(format!("入口补偿步骤 {idx} 前现场发生变化，已停止恢复"));
         }
+        let expected_link_id = if let EntryAction::LinkWrite(i) = plan.steps[idx] {
+            let es = tx
+                .load_entry_state()?
+                .ok_or("缺少入口动作记录 entry-state.json")?;
+            let expected = es
+                .link_ids
+                .get(&i)
+                .cloned()
+                .ok_or("缺少本事务创建快捷方式的对象身份记录，拒绝删除")?;
+            if cur_link_ids.get(i).and_then(Option::as_ref) != Some(&expected) {
+                return Err(format!(
+                    "快捷方式对象身份已变化（同字节不同对象，步骤 {idx}），拒绝自动撤销"
+                ));
+            }
+            Some(expected)
+        } else {
+            None
+        };
         tx.arm_undo_step(idx)?;
         tx.verify_step_preconditions(
             transaction::EntryStatePhase::Compensating,
             None,
             Some(idx),
         )?;
-        backend.undo_step(idx, plan.steps[idx], &tx.dest, entries)?;
+        backend.undo_step_with_id(
+            idx,
+            plan.steps[idx],
+            &tx.dest,
+            entries,
+            expected_link_id.as_ref(),
+        )?;
         let (after_reg, after_links) = backend.read_state(&tx.dest, entries)?;
         if plan.classify_prefix(entries, &after_reg, &after_links)? != idx {
             return Err(format!("入口补偿步骤 {idx} 后核验失败"));
@@ -1054,7 +1284,8 @@ fn install_files_frozen_inner(
         observer
             .verify(&tx, transaction::EntryExpectation::Terminal)
             .map_err(|verify| {
-                format!("{e}；已回滚，但系统入口最终复核不一致（已保留现场）：{verify}")
+                let note = final_entry_status_note(&tx.dest);
+                format!("{e}；已回滚，但系统入口最终复核不一致（{note}）：{verify}")
             })?;
         return Err(e);
     }
@@ -1091,7 +1322,7 @@ fn install_files_frozen_inner(
     observer
         .verify(&tx, transaction::EntryExpectation::Updated)
         .and_then(|_| verify_committed_formal_targets(dir, Some(&state), payload))
-        .map_err(committed_final_error)?;
+        .map_err(|error| committed_final_error_for(dir, error))?;
     Ok(state)
 }
 
@@ -1104,22 +1335,40 @@ struct LinkSnapshot {
     create: bool,
     #[serde(default)]
     after: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orig_id: Option<transaction::ObjectId>,
 }
 
 impl LinkSnapshot {
-    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+    fn read_with_id(&self) -> Result<Option<(Vec<u8>, transaction::ObjectId)>, String> {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
         validate::reject_reparse_in_chain(&self.path).map_err(|e| e.message())?;
-        match std::fs::read(&self.path) {
-            Ok(bytes) => {
-                #[cfg(not(test))]
-                if !shortcuts::matches_target(&self.path, &self.target)? {
-                    return Err("快捷方式指向其他程序，已停止恢复".into());
-                }
-                Ok(Some(bytes))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("无法核验快捷方式：{e}")),
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("无法核验快捷方式：{e}")),
+        };
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("快捷方式路径类型冲突，已保留现场".into());
         }
+        let id = transaction::object_id(&file)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        #[cfg(not(test))]
+        if !shortcuts::matches_target_bytes(&bytes, &self.target)? {
+            return Err("快捷方式指向其他程序，已停止恢复".into());
+        }
+        Ok(Some((bytes, id)))
+    }
+
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.read_with_id()?.map(|(bytes, _)| bytes))
     }
 }
 
@@ -1162,16 +1411,28 @@ impl EntrySnapshot {
                     ));
                 }
             }
-            let bytes = if path.exists() {
+            let (bytes, orig_id) = if path.exists() {
                 if !shortcuts::matches_target(&path, &target)? {
                     if wanted {
                         return Err(format!("快捷方式名称已被占用：{}", path.display()));
                     }
                     continue;
                 }
-                Some(std::fs::read(&path).map_err(|e| e.to_string())?)
+                let probe = LinkSnapshot {
+                    path: path.clone(),
+                    target: target.clone(),
+                    bytes: None,
+                    create: wanted,
+                    after: None,
+                    orig_id: None,
+                };
+                match probe.read_with_id()? {
+                    Some((b, id)) => (Some(b), Some(id)),
+                    None if wanted => (None, None),
+                    None => continue,
+                }
             } else if wanted {
-                None
+                (None, None)
             } else {
                 continue;
             };
@@ -1181,6 +1442,7 @@ impl EntrySnapshot {
                 bytes,
                 create: wanted,
                 after: None,
+                orig_id,
             });
         }
         Ok(Self {
@@ -1319,6 +1581,7 @@ impl EntrySnapshot {
                             == identity::normalize_for_compare(&link.target)
                 })
                 || (modern && link.create != link.after.is_some())
+                || (link.bytes.is_none() && link.orig_id.is_some())
                 || [&link.bytes, &link.after].iter().any(|b| {
                     b.as_ref()
                         .is_some_and(|bytes| bytes.is_empty() || bytes.len() > 1024 * 1024)
@@ -1475,7 +1738,10 @@ fn recover_uncommitted_with(
     tx.rollback(observer)?;
     observer
         .verify(tx, transaction::EntryExpectation::Terminal)
-        .map_err(|e| format!("已回滚，但最终系统入口复核不一致（已保留现场）：{e}"))?;
+        .map_err(|e| {
+            let note = final_entry_status_note(&tx.dest);
+            format!("已回滚，但最终系统入口复核不一致（{note}）：{e}")
+        })?;
     Ok(())
 }
 
@@ -1523,7 +1789,23 @@ fn verify_disk_entries_with(
     let (old, new) = entries.observe(&tx.dest)?;
     let valid = if tx.committed() {
         if tx.modern() {
-            new
+            if new {
+                if let Some(es) = tx.load_entry_state()? {
+                    let plan = EntryActionPlan::from_snapshot(&entries);
+                    let (_links, link_ids) = read_link_ids(&entries)?;
+                    check_written_link_ids(
+                        &plan,
+                        &entries,
+                        &link_ids,
+                        &es,
+                        plan.steps.len(),
+                        false,
+                    )?;
+                }
+                true
+            } else {
+                false
+            }
         } else {
             // Old journals never froze the new link bytes. Only unchanged
             // links or a proven removal can be accepted on this path.
@@ -1542,14 +1824,11 @@ fn verify_disk_entries_with(
     } else if !tx.entries_started() || !tx.modern() {
         old && !tx.ambiguous_legacy()
     } else {
-        // R4-C: For format-4 active intent, verify strict prefix + entry-state.json evidence.
+        // R4-C / S7-03: For format-4 active intent, verify strict prefix,
+        // entry-state.json evidence and recorded shortcut ObjectIds.
         let reg = read_current_registration(&tx.dest)?;
-        let links = entries
-            .links
-            .iter()
-            .map(LinkSnapshot::read)
-            .collect::<Result<Vec<_>, _>>()?;
-        verify_entry_prefix_authorized(tx, &entries, &reg, &links)?;
+        let (links, link_ids) = read_link_ids(&entries)?;
+        verify_entry_prefix_authorized(tx, &entries, &reg, &links, &link_ids)?;
         true
     };
     if !valid {
@@ -1570,10 +1849,24 @@ fn verify_final_registration(dir: &Path) -> Result<(), String> {
     }
 }
 
-fn committed_final_error(error: String) -> String {
-    format!(
-        "新版已提交，但系统入口或正式目标最终复核不一致（请勿回滚或重复安装，请保留材料并核查）：{error}"
-    )
+fn final_entry_status_note(dir: &Path) -> &'static str {
+    if Transaction::has_pending(dir).unwrap_or(true) {
+        "已保留现场"
+    } else {
+        "事务记录已清理，请核查系统入口状态"
+    }
+}
+
+fn committed_final_error_for(dir: &Path, error: String) -> String {
+    if Transaction::has_pending(dir).unwrap_or(true) {
+        format!(
+            "新版已提交，但系统入口或正式目标最终复核不一致（请勿回滚或重复安装，请保留材料并核查）：{error}"
+        )
+    } else {
+        format!(
+            "新版已提交，但系统入口或正式目标最终复核不一致（事务记录已清理，请勿回滚或重复安装，请核查系统入口状态）：{error}"
+        )
+    }
 }
 
 fn verify_committed_formal_targets(
@@ -1631,7 +1924,10 @@ fn cleanup_rolled_back(tx: &mut Transaction, source: &Origin) -> Result<(), Stri
     transaction::test_phase("rolledback-final-entry-check");
     observer
         .verify(tx, transaction::EntryExpectation::Terminal)
-        .map_err(|e| format!("已回滚，但最终系统入口复核不一致（已保留现场）：{e}"))?;
+        .map_err(|e| {
+            let note = final_entry_status_note(&tx.dest);
+            format!("已回滚，但最终系统入口复核不一致（{note}）：{e}")
+        })?;
     Ok(())
 }
 
@@ -1646,13 +1942,15 @@ pub enum InstallOutcomeKind {
     /// Committed and cleaned up (or records consumed), but the final entry/target
     /// observation is inconsistent or unreadable; no pending material is fabricated.
     CommittedFinalEntryUnconfirmed,
+    /// Rolled back (never committed), but final entry re-observation failed.
+    RolledBackFinalEntryUnconfirmed,
     /// Commit decision cannot be confirmed; materials are preserved for inspection.
     CommitUncertain,
 }
 
 /// Classify the externally visible result. Only `Ok` is a full verified
-/// success; every Err with a committed-attention message must skip driver,
-/// migration and launch follow-ups.
+/// success; every Err with an unconfirmed/committed-attention message must skip
+/// driver, migration and launch follow-ups.
 pub fn classify_install_result(result: &Result<Option<String>, String>) -> InstallOutcomeKind {
     match result {
         Ok(_) => InstallOutcomeKind::Success,
@@ -1663,9 +1961,14 @@ pub fn classify_install_result(result: &Result<Option<String>, String>) -> Insta
 pub fn classify_install_message(message: &str) -> InstallOutcomeKind {
     if message.starts_with("新版已提交，但系统入口")
         || message.starts_with("新版已提交，但最终系统入口")
-        || message.starts_with("已回滚，但最终系统入口")
     {
         InstallOutcomeKind::CommittedFinalEntryUnconfirmed
+    } else if message.starts_with("已回滚，但最终系统入口复核不一致")
+        || message.starts_with("已回滚，但系统入口最终复核不一致")
+        || message.contains("；已回滚，但最终系统入口复核不一致")
+        || message.contains("；已回滚，但系统入口最终复核不一致")
+    {
+        InstallOutcomeKind::RolledBackFinalEntryUnconfirmed
     } else if message.starts_with("最终提交状态需重新核验") {
         InstallOutcomeKind::CommitUncertain
     } else if message.starts_with("新版已提交") || message.starts_with("上一次安装已提交") {
@@ -1774,7 +2077,7 @@ fn cleanup_committed(
             payload,
             Some(&expected_state),
         )
-        .map_err(committed_final_error)?;
+        .map_err(|error| committed_final_error_for(&opts.install_dir, error))?;
         return Ok(());
     }
     let observer = SnapshotObserver {
@@ -1813,7 +2116,7 @@ fn cleanup_committed(
         payload,
         Some(&expected_state),
     )
-    .map_err(committed_final_error)
+    .map_err(|error| committed_final_error_for(&opts.install_dir, error))
 }
 
 /// Shared file/registration transaction for the GUI worker and terminal installer.
@@ -1964,7 +2267,7 @@ pub fn install_package(
         verify_committed_formal_targets(&opts.install_dir, None, payload)
     })();
     if let Err(error) = final_check {
-        return Err(committed_final_error(error));
+        return Err(committed_final_error_for(&opts.install_dir, error));
     }
     Ok((!notices.is_empty()).then(|| notices.join("\n")))
 }
@@ -2285,6 +2588,7 @@ mod tests {
     mod round4;
     mod round5;
     mod round6;
+    mod round7;
     use super::*;
     use crate::install::origin::Origin;
 

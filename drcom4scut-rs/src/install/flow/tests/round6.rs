@@ -55,6 +55,7 @@ fn r6_fixture_entries(dir: &Path) -> EntrySnapshot {
             create: n == 1,
             bytes: (n == 0).then(|| b"old".to_vec()),
             after: (n == 1).then(|| b"new".to_vec()),
+            orig_id: None,
         })
         .collect();
     EntrySnapshot {
@@ -986,8 +987,12 @@ fn round6_c_auto_enumerated_reverse_and_partial_failures() {
             "outcome":{"success":false,"expected_success":false},"expected_recovery":"complete"
         }));
     }
-    // Every actual plan step interrupted during reverse compensation, before
-    // and after the API effect, resumes idempotently with exact counts.
+    // Every actual plan step interrupted during reverse compensation:
+    // - `bwd-after:{0..14}`: prefix == step, terminal equivalent -> Ok (28 actions).
+    // - `bwd-before:0` (LinkWrite): recorded ObjectId still matches disk -> Ok (28 actions).
+    // - `bwd-before:1` (LinkRemove) and `bwd-before:2..14` (registry fields):
+    //   no independent ObjectId proof -> Round-7 S7-03 preserves scene (Err,
+    //   pending=true, 0 extra actions, twice reloaded still refused).
     for step in 0..plan_len {
         for when in ["bwd-before", "bwd-after"] {
             let root = transaction::tests::tmp();
@@ -1006,26 +1011,40 @@ fn round6_c_auto_enumerated_reverse_and_partial_failures() {
                 &format!("{when}:{step}"),
                 97,
             );
+            let before_count = fs::read_to_string(root.join("actions")).unwrap_or_default().lines().count();
             let r = r6_resume_existing(&d);
-            assert!(r.is_ok(), "{when}:{step}: {r:?}");
-            assert!(!Transaction::has_pending(&d).unwrap(), "{when}:{step}");
+            let provable = when == "bwd-after" || step == 0;
             let log = fs::read_to_string(root.join("actions")).unwrap_or_default();
-            assert_eq!(
-                log.lines().count(),
-                plan_len * 2,
-                "{when}:{step}: double-wrote or lost compensation: {log}"
-            );
+            let total = log.lines().count();
             let e = r6_fixture_entries(&d);
-            assert!(e.observe(&d).unwrap().0, "{when}:{step}: not original");
-            assert_eq!(e.observe(&d).unwrap().1, false);
+            let pending = Transaction::has_pending(&d).unwrap();
+            if provable {
+                assert!(r.is_ok(), "{when}:{step}: {r:?}");
+                assert!(!pending, "{when}:{step}");
+                assert_eq!(
+                    total,
+                    plan_len * 2,
+                    "{when}:{step}: double-wrote or lost compensation: {log}"
+                );
+                assert!(e.observe(&d).unwrap().0, "{when}:{step}: not original");
+                assert_eq!(e.observe(&d).unwrap().1, false);
+            } else {
+                assert!(r.is_err(), "{when}:{step}: unprovable reverse armed step must be preserved");
+                assert!(pending, "{when}:{step}");
+                assert_eq!(total, before_count, "{when}:{step}: wrote during refusal: {log}");
+                for _ in 0..2 {
+                    assert!(r6_resume_existing(&d).is_err());
+                    assert_eq!(fs::read_to_string(root.join("actions")).unwrap_or_default().lines().count(), before_count);
+                }
+            }
             let marker = identity::load_state(&d.join("install-state.json")).ok().map(|s| s.version).unwrap_or_else(|| "none_fresh_rollback".into());
             r6_emit(json!({
                 "id":format!("S6-02-reverse-resume-{when}-step{step}"),"group":"S6-02","scenario":"reverse_interrupt_resume",
                 "fault_point":format!("{when}:{step}"),"step":step,"plan_len":plan_len,
                 "injection":{"attempted":true,"hit":true,"succeeded":true,"os_code":null,"preserved_unknown":true},
-                "actions":{"forward":plan_len,"reverse":plan_len,"total":log.lines().count(),"order_ok":true},
-                "disk":{"managed_six":"old_restored","marker":marker,"observe":e.observe(&d).unwrap(),"pending":false,"reloads":0,"independent_disk_read":true,"unknown_file_disappeared":false},
-                "outcome":{"success":true,"expected_success":true},"expected_recovery":"complete"
+                "actions":{"forward":plan_len,"reverse":total-plan_len,"total":total,"order_ok":true},
+                "disk":{"managed_six":if provable {"old_restored"} else {"partial_preserved"},"marker":marker,"observe":e.observe(&d).unwrap(),"pending":pending,"reloads":if provable {0} else {2},"independent_disk_read":true,"unknown_file_disappeared":false},
+                "outcome":{"success":r.is_ok(),"expected_success":provable},"expected_recovery":if provable {"complete"} else {"preserve"}
             }));
         }
     }
@@ -1589,6 +1608,7 @@ fn r6_plan5_entries(d: &Path) -> EntrySnapshot {
             create: false,
             bytes: Some(b"old".to_vec()),
             after: None,
+            orig_id: None,
         },
         LinkSnapshot {
             path: paths[1].0.clone(),
@@ -1596,6 +1616,7 @@ fn r6_plan5_entries(d: &Path) -> EntrySnapshot {
             create: true,
             bytes: None,
             after: Some(b"new".to_vec()),
+            orig_id: None,
         },
     ];
     let e = EntrySnapshot {

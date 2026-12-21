@@ -20,6 +20,7 @@ fn fixture_entries(dir: &Path) -> EntrySnapshot {
             create: n == 1,
             bytes: (n == 0).then(|| b"old".to_vec()),
             after: (n == 1).then(|| b"new".to_vec()),
+            orig_id: None,
         })
         .collect();
     EntrySnapshot {
