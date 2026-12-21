@@ -1,8 +1,16 @@
 # <img src="drcom4scut-rs/resources/app.svg" width="36" height="36" alt="潮生"> TideLink
 
+> **English Summary (for reviewers & international users)**  
+> **TideLink** (formerly *drcom4scut Windows GUI*) is a free, open-source Windows x64 campus network authentication client (IEEE 802.1X EAPOL + Dr.COM UDP) for South China University of Technology (SCUT), written in Rust / Win32 and independently maintained from [`SeaLoong/drcom4scut`](https://github.com/SeaLoong/drcom4scut).  
+> - **License**: [GPL-3.0-or-later](drcom4scut-rs/LICENSE) (pure open source, no proprietary code, no bundled Npcap binary).  
+> - **Privacy**: No telemetry, analytics, ads, or third-party data transmission; credentials are encrypted locally with Windows DPAPI (`CurrentUser`).  
+> - **Security & Code Signing**: See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [SECURITY.md](SECURITY.md). Official releases are published on [GitHub Releases](https://github.com/LuoMuQAQ/drcom4scut/releases) with `SHA256SUMS` and source archives built via GitHub-hosted Actions.
+
+---
+
 **TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。当前正式版 **0.4.1** 的界面和下载文件仍使用旧名称。
 
-当前源码目标为 **0.4.2 候选版（未发布）**。安装目录、内部入口 `drcom4scutGUI.exe`、配置目录、单实例与开机任务标识继续沿用旧版。验收范围见 [0.4.2 验收报告](drcom4scut-rs/TIDELINK_0.4.2_REPORT.md)。
+当前源码目标为 **0.4.2 候选版（未发布）**。默认安装目录已切换为 64 位 Program Files 下的 `TideLink`（若检测到旧版安装在 `drcom4scutGUI` 目录，安装器会自动迁移用户配置并清理旧目录），同时保留 `drcom4scutGUI.exe` 内部入口名、配置格式与自启标识。验收范围见 [第八轮本地验收报告](drcom4scut-rs/TIDELINK_0.4.2_ROUND8_REPORT.md)。
 
 本项目基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 独立维护，感谢原作者提供认证核心。
 
@@ -104,6 +112,12 @@ powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 请使用纯 ASCII 临时路径；构建和校验需要 Python 3.12、Pillow 12.3.0 及 GNU objdump。以上候选产物在 `$work\release`，安装包名为 `TideLink-Setup-0.4.2.exe`，GUI 为 `TideLink-0.4.2.exe`，便携 ZIP 为 `TideLink-Portable-0.4.2-win-x64.zip`。进程内认证库及构建说明见 [BUILD.txt](drcom4scut-rs/BUILD.txt)。不要在正在使用校园网的系统上运行候选安装器进行测试。
 
 历史 0.3.10 验证（不代表 0.4.1 实测）：除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
+
+## 代码签名与安全策略
+
+- 代码签名策略、构建治理、隐私与权限说明见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
+- 安全漏洞反馈与发行校验说明见 [SECURITY.md](SECURITY.md)。
+- 当前已发布的 `0.4.1` 二进制未代码签名，可通过 Release 页面提供的 `SHA256SUMS` 校验完整性；后续通过 SignPath Foundation 审核并接入 CI 签名的正式版本将附带数字签名（*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*）。
 
 ## 许可证
 
