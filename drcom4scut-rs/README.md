@@ -1,33 +1,31 @@
 # <img src="resources/app.svg" width="36" height="36" alt="潮生"> TideLink
 
-**TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。当前正式版 **0.4.1** 的界面和下载文件仍使用旧名称。
-
-当前源码目标为 **0.4.2 候选版（未发布）**。默认安装目录已切换为 64 位 Program Files 下的 `TideLink`（如检测到旧版安装在 `drcom4scutGUI` 目录，会自动迁移用户配置并清理旧目录），同时保留 `drcom4scutGUI.exe` 入口名、配置格式与自启标识。验收范围见 [第八轮本地验收报告](TIDELINK_0.4.2_ROUND8_REPORT.md)。
+**TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。自 **0.4.2** 起正式启用 TideLink 名称与默认安装目录 `C:\Program Files\TideLink`（如检测到旧版安装在 `C:\Program Files\drcom4scutGUI`，会自动迁移用户配置并清理旧目录，保留非受管用户文件），同时保留 `drcom4scutGUI.exe` 入口名、配置格式与自启标识。
 
 本项目使用 Rust / Win32 编写，基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 独立维护，感谢原作者提供认证核心。
 
 ## 下载和安装
 
-[下载安装版 drcom4scut-Setup-0.4.1.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.1/drcom4scut-Setup-0.4.1.exe)。默认安装到 64 位 Program Files，也可自行选择本地目录。已安装的客户端会在原目录覆盖升级。
+[下载安装版 TideLink-Setup-0.4.2.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.2/TideLink-Setup-0.4.2.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `drcom4scutGUI` 目录安装会自动迁移并清理。
 
-[下载便携版 drcom4scut-Portable-0.4.1-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.1/drcom4scut-Portable-0.4.1-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+[下载便携版 TideLink-Portable-0.4.2-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.2/TideLink-Portable-0.4.2-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
-Windows 可执行文件未签名。可在 [0.4.1 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.1) 下载对应源码和 SHA-256 校验清单。
+Windows 可执行文件未签名。可在 [0.4.2 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.2) 下载对应源码和 SHA-256 校验清单。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
 开始安装或覆盖升级时，安装器会请求当前 Windows 会话中的客户端正常下线并退出，包括从其他目录运行的便携版。校园网连接会暂时中断。如果 8 秒内仍未退出，安装器会在替换文件前停止。请从托盘退出客户端后重试。单独重试驱动安装不触发此流程。
 
-0.4.2 第四轮候选的安装根上限为规范化绝对路径的 200 个 UTF-16 代码单元，支持中文、空格和多级目录；内部暂存与恢复路径使用 Windows 扩展路径接口，安装身份、登记和快捷方式仍使用普通路径。遇到未决事务、原文件变化或恢复材料冲突时，保留现场并阻止继续安装；请使用同版维护入口核验，勿直接删除事务目录。
+0.4.2 的安装根上限为规范化绝对路径的 200 个 UTF-16 代码单元，支持中文、空格和多级目录；内部暂存与恢复路径使用 Windows 扩展路径接口，安装身份、登记和快捷方式仍使用普通路径。遇到未决事务、原文件变化或恢复材料冲突时，保留现场并阻止继续安装；请使用同版维护入口核验，勿直接删除事务目录。
 
-第四轮使用格式 4 的恢复记录。安装器先核验六项文件、原有登记和快捷方式、必要的旧文件与恢复材料，才能登记系统入口。提交以后只继续核验及清理。出现“已提交，清理未完成”时，请关闭占用文件的程序，用同版安装器重试。若提示入口变化、阶段冲突、旧记录证据不足或材料归属不明，请保留安装目录和全部隐藏事务文件，使用原账户及匹配版本的维护工具核查。未决期间不要降级覆盖、卸载或单独重试驱动。安装身份仍为 v2。
+0.4.2 使用格式 4 的恢复记录。安装器先核验六项文件、原有登记和快捷方式、必要的旧文件与恢复材料，才能登记系统入口。提交以后只继续核验及清理。出现“已提交，清理未完成”时，请关闭占用文件的程序，用同版安装器重试。若提示入口变化、阶段冲突、旧记录证据不足或材料归属不明，请保留安装目录和全部隐藏事务文件，使用原账户及匹配版本的维护工具核查。未决期间不要降级覆盖、卸载或单独重试驱动。安装身份仍为 v2。
 
 ## 终端安装与升级
 
-以下是正式版 0.4.1 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
+以下是正式版 0.4.2 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\drcom4scut-Setup-0.4.1.exe `
+$p = Start-Process -FilePath .\TideLink-Setup-0.4.2.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -60,7 +58,7 @@ Get-Content .\install-result.json
 - UDP 每代独立接收认证通知，失效状态清除成功缓存，修复重连消息竞争。
 - 偏好开关独立计时、局部重绘，遵循系统减少动画设置。偏好写入和开机启动项更新在后台串行处理。
 - 网卡下拉列表在固定窗口内显示，先使用缓存，再异步刷新。支持滚轮、上下方向键、Home、End 和翻页键，按 Enter 选择、Esc 取消。
-- 0.4.2 第四轮候选在手选设备时，以实际打开的网卡 GUID、当前 IPv4 和系统接口索引约束 DNS 与 UDP；设备失效、绑定或接口选择失败时等待恢复，不改用其他网卡。自动模式及独立 CLI 的既有选卡策略保留。Windows 按网络字节序设置接口，按原生索引核对读回值。软件回环验证不能证明双物理网卡的出口，仍需隔离网络验收。
+- 0.4.2 在手选设备时，以实际打开的网卡 GUID、当前 IPv4 和系统接口索引约束 DNS 与 UDP（当本地代理/TUN 阻断接口绑定端口 53 时自动回退解析并拒绝 `198.18.0.0/15` FakeIP，同时保持 Dr.COM UDP 心跳严格绑定物理网卡）；设备失效、绑定或接口选择失败时等待恢复，不改用其他网卡。自动模式及独立 CLI 的既有选卡策略保留。Windows 按网络字节序设置接口，按原生索引核对读回值。
 - 运行时切换分辨率、系统缩放或显示器时，窗口、字体、输入框、图标和点击区域同步适配；小工作区整体缩放，恢复后回到正常尺寸。
 - 首次打开、托盘打开和恢复窗口时，先完成布局、主界面及原生子控件绘制，再统一显示，避免组件逐步出现。
 - 客户端默认申请管理员权限，可配置以最高权限运行的登录自启计划任务；自启时静默后台运行，任务栏尚未就绪时持续重试托盘，不弹出主窗口或启动提示。双击托盘或手动打开程序后显示窗口。
@@ -78,9 +76,9 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-已发布版本为 **0.4.1**，对应 Git 标签 `windows-v0.4.1`。当前源码构建的是未发布的 TideLink 0.4.2 候选版。
+当前正式版本为 **0.4.2**，对应 Git 标签 `windows-v0.4.2`。
 
-进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 [PATCHES.md](../drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md)；0.4.0 架构验收见[单进程验收报告](SINGLE_PROCESS_REPORT.md)。
+进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 [PATCHES.md](../drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md)；0.4.2 离线事务验收见 [第八轮验收报告](TIDELINK_0.4.2_ROUND8_REPORT.md)，0.4.0 架构验收见[单进程验收报告](SINGLE_PROCESS_REPORT.md)。
 
 界面验证、资源测量和开关窗口压力测试见[原生界面测试报告](NATIVE_UI_REPORT.md)。
 
@@ -100,7 +98,7 @@ powershell -NoProfile -File .\publish-portable.ps1 -ReleaseDirectory "$work\rele
 python scripts/verify-native-release.py "$work\release" "$work\payload"
 ```
 
-使用纯 ASCII 临时路径。校验需要 Python 3.12、Pillow 12.3.0 和 GNU objdump。以上候选产物位于 `$work\release`，文件名为 `TideLink-0.4.2.exe`、`setup/TideLink-Setup-0.4.2.exe`、`TideLink-Portable-0.4.2-win-x64.zip`。现行构建说明见 [BUILD.txt](BUILD.txt)。请在隔离 Windows 环境实测安装升级。
+使用纯 ASCII 临时路径。校验需要 Python 3.12、Pillow 12.3.0 和 GNU objdump。以上产物位于 `$work\release`，文件名为 `TideLink-0.4.2.exe`、`setup/TideLink-Setup-0.4.2.exe`、`TideLink-Portable-0.4.2-win-x64.zip`。现行构建说明见 [BUILD.txt](BUILD.txt)。请在隔离 Windows 环境实测安装升级。
 
 UI 验证脚本：
 

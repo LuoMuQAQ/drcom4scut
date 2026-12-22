@@ -8,9 +8,7 @@
 
 ---
 
-**TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。当前正式版 **0.4.1** 的界面和下载文件仍使用旧名称。
-
-当前源码目标为 **0.4.2 候选版（未发布）**。默认安装目录已切换为 64 位 Program Files 下的 `TideLink`（若检测到旧版安装在 `drcom4scutGUI` 目录，安装器会自动迁移用户配置并清理旧目录），同时保留 `drcom4scutGUI.exe` 内部入口名、配置格式与自启标识。验收范围见 [第八轮本地验收报告](drcom4scut-rs/TIDELINK_0.4.2_ROUND8_REPORT.md)。
+**TideLink** 是面向 Windows 的校园网认证客户端，原名 drcom4scut Windows GUI。自 **0.4.2** 起正式启用 TideLink 名称、安装包名及默认安装目录 `C:\Program Files\TideLink`（若检测到旧版安装在 `C:\Program Files\drcom4scutGUI`，安装器会自动迁移用户配置并清理旧目录，非受管文件会安全保留），同时保留 `drcom4scutGUI.exe` 内部入口名、配置格式与自启标识。0.4.1 及更早版本仍保留原文件名。
 
 本项目基于 [SeaLoong/drcom4scut](https://github.com/SeaLoong/drcom4scut) 独立维护，感谢原作者提供认证核心。
 
@@ -18,11 +16,11 @@ Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，认证、心跳�
 
 ## 下载和安装
 
-[下载安装版 drcom4scut-Setup-0.4.1.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.1/drcom4scut-Setup-0.4.1.exe)。默认安装到 64 位 Program Files，也可自行选择本地目录。已安装的客户端会在原目录覆盖升级。
+[下载安装版 TideLink-Setup-0.4.2.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.2/TideLink-Setup-0.4.2.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `0.4.1` 及以前位于 `C:\Program Files\drcom4scutGUI` 的客户端会自动迁移数据并清理旧程序。
 
-[下载便携版 drcom4scut-Portable-0.4.1-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.1/drcom4scut-Portable-0.4.1-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+[下载便携版 TideLink-Portable-0.4.2-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.2/TideLink-Portable-0.4.2-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
-Windows 可执行文件未签名。可在 [0.4.1 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.1) 下载对应源码和 SHA-256 校验清单。
+Windows 可执行文件未签名。可在 [0.4.2 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.2) 下载对应源码和 SHA-256 校验清单。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -30,10 +28,10 @@ Windows 可执行文件未签名。可在 [0.4.1 发布页](https://github.com/L
 
 ## 终端安装与升级
 
-以下是正式版 0.4.1 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
+以下是正式版 0.4.2 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\drcom4scut-Setup-0.4.1.exe `
+$p = Start-Process -FilePath .\TideLink-Setup-0.4.2.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -76,9 +74,9 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-已发布版本为 **0.4.1**，对应 Git 标签 `windows-v0.4.1`。当前源码构建产物为 TideLink 0.4.2 候选版，尚无正式标签和下载链接。
+当前正式版本为 **0.4.2**，对应 Git 标签 `windows-v0.4.2`。
 
-进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；0.4.0 架构验收见[单进程验收报告](drcom4scut-rs/SINGLE_PROCESS_REPORT.md)。
+进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 `drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md`；0.4.2 离线事务验收见 [第八轮验收报告](drcom4scut-rs/TIDELINK_0.4.2_ROUND8_REPORT.md)，0.4.0 架构验收见[单进程验收报告](drcom4scut-rs/SINGLE_PROCESS_REPORT.md)。
 
 界面验证、资源测量和开关窗口压力测试见[原生界面测试报告](drcom4scut-rs/NATIVE_UI_REPORT.md)。
 
@@ -109,7 +107,7 @@ powershell -NoProfile -File scripts/measure-footprint.ps1
 powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 ```
 
-请使用纯 ASCII 临时路径；构建和校验需要 Python 3.12、Pillow 12.3.0 及 GNU objdump。以上候选产物在 `$work\release`，安装包名为 `TideLink-Setup-0.4.2.exe`，GUI 为 `TideLink-0.4.2.exe`，便携 ZIP 为 `TideLink-Portable-0.4.2-win-x64.zip`。进程内认证库及构建说明见 [BUILD.txt](drcom4scut-rs/BUILD.txt)。不要在正在使用校园网的系统上运行候选安装器进行测试。
+请使用纯 ASCII 临时路径；构建和校验需要 Python 3.12、Pillow 12.3.0 及 GNU objdump。以上产物位于 `$work\release`，安装包名为 `TideLink-Setup-0.4.2.exe`，GUI 为 `TideLink-0.4.2.exe`，便携 ZIP 为 `TideLink-Portable-0.4.2-win-x64.zip`。进程内认证库及构建说明见 [BUILD.txt](drcom4scut-rs/BUILD.txt)。不要在正在使用校园网的系统上直接测试开发构建。
 
 历史 0.3.10 验证（不代表 0.4.1 实测）：除核心空闲等待回归外，新增外层 EAPOL 提前过滤、内核 cBPF 与读事件回归，覆盖短帧、普通帧、VLAN、目的 MAC、畸形 `bpf_hdr`、中断唤醒及回退路径。2026-11-24 在本机 100 Mbps 有线网络、单连接限速 3.5 MiB/s 下完成 A1/B1/B2/A2 各 60 秒的在线 ABBA 实测：两组匹配窗口的 NPF 读取分别从 4089.7 次/秒降至 0、从 3775.5 次/秒降至约 0.02 次/秒（降幅 ≥99.999%），读字节从约 4.3 MiB/s 降至 0/约 0，`bs_capt` 从 216,903/196,671 降至 0/1，`bs_drop` 均为 0；核心单核 CPU 分别降低 92.4% 和 95.2%。同一构建的冷启动验收在 7.33 秒完成首次认证，90 秒观察窗内回复 2 次 EAP Heartbeat(Response, Identity)，退出码 0，正式 GUI/HTTPS 已恢复；该 90 秒窗口未观察到 UDP `Heartbeat done.`，不作硬性结论。该实测只代表本机本次网络与负载，不覆盖网卡重启或睡眠唤醒。Windows 10022 的底层原因尚未确定。发行 EXE 未代码签名。
 
@@ -117,7 +115,7 @@ powershell -NoProfile -File scripts/stress-cycle.ps1 -Cycles 100
 
 - 代码签名策略、构建治理、隐私与权限说明见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
 - 安全漏洞反馈与发行校验说明见 [SECURITY.md](SECURITY.md)。
-- 当前已发布的 `0.4.1` 二进制未代码签名，可通过 Release 页面提供的 `SHA256SUMS` 校验完整性；后续通过 SignPath Foundation 审核并接入 CI 签名的正式版本将附带数字签名（*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*）。
+- 当前已发布的 `0.4.2` 及之前版本二进制未代码签名，可通过 Release 页面提供的 `SHA256SUMS` 校验完整性；后续通过 SignPath Foundation 审核并接入 CI 签名的正式版本将附带数字签名（*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*）。
 
 ## 许可证
 

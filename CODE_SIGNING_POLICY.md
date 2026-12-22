@@ -19,7 +19,7 @@ Official Windows x64 release binaries produced exclusively by this repository's 
 
 When code signing is enabled in CI, inner payloads (`drcom4scutGUI.exe` and `uninstall.exe`) are signed before being embedded into `TideLink-Setup-<version>.exe`, which is then signed as the outer installer artifact.
 
-> **Current status**: Existing releases up to `windows-v0.4.1` are unsigned and distributed with `SHA256SUMS` checklists and matching source archives. Signed releases will begin only after SignPath Foundation approval and CI integration are complete.
+> **Current status**: Existing releases up to `windows-v0.4.2` are unsigned and distributed with `SHA256SUMS` checklists and matching source archives. Signed releases will begin only after SignPath Foundation approval and CI integration are complete.
 
 ## 3. Privacy & Network Communication Policy
 

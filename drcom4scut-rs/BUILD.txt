@@ -1,4 +1,4 @@
-TideLink 0.4.2 candidate (unreleased; native Win32 / GDI / GDI+)
+TideLink 0.4.2 (Windows x64; native Win32 / GDI / GDI+)
 
 The visible client is a self-drawn Win32 window. It uses system fonts and has no
 GPUI, WebView2, Direct3D, embedded font payload, or continuous render loop.
