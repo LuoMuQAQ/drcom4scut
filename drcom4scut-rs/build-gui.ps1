@@ -1,5 +1,5 @@
 # Build GUI with proper environment isolation
-# This script ensures GNU toolchain is used
+# This script ensures the pinned stable MSVC toolchain is used
 
 $ErrorActionPreference = "Stop"
 
@@ -19,7 +19,7 @@ try {
     
     # Build release version
     Write-Host "`nCompiling release build..." -ForegroundColor Cyan
-    cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --bin drcom4scutGUI
+    cargo +1.100.1-x86_64-pc-windows-msvc build --locked --release --target x86_64-pc-windows-msvc --bin drcom4scutGUI
     
     if ($LASTEXITCODE -ne 0) {
         throw "GUI build failed with exit code $LASTEXITCODE"
@@ -27,7 +27,7 @@ try {
     
     Write-Host "`nGUI build completed successfully!" -ForegroundColor Green
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
-    $exePath = Join-Path $targetDir 'x86_64-pc-windows-gnu\release\drcom4scutGUI.exe'
+    $exePath = Join-Path $targetDir 'x86_64-pc-windows-msvc\release\drcom4scutGUI.exe'
     Write-Host "Output: $exePath" -ForegroundColor Cyan
     
     # Show file info

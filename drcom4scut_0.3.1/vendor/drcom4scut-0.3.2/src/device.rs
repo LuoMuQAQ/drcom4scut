@@ -7,7 +7,7 @@ use pnet_datalink::{
     Channel, Config, DataLinkReceiver, DataLinkSender, NetworkInterface, channel, interfaces,
 };
 use std::io::{Error, ErrorKind, Result};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
@@ -120,10 +120,60 @@ fn filter_interface<P: FnMut(&NetworkInterface) -> bool>(f: P) -> Option<Network
     interfaces().into_iter().find(f)
 }
 
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    !(a == 0
+        || ip.is_private()
+        || (a == 100 && (b & 0b1100_0000) == 0b0100_0000)
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || (a == 192 && b == 0 && c == 0 && d != 9 && d != 10)
+        || ip.is_documentation()
+        || (a == 198 && (b & 0xfe) == 18)
+        || (a & 240) == 240
+        || ip.is_broadcast())
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    let is_multicast = (s[0] & 0xff00) == 0xff00;
+    let is_unicast_link_local = (s[0] & 0xffc0) == 0xfe80;
+    let is_unique_local = (s[0] & 0xfe00) == 0xfc00;
+    let is_documentation = (s[0] == 0x2001 && s[1] == 0x0db8) || s[0] == 0x3fff;
+    let is_ipv4_mapped = s[0..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff;
+    let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+    let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
+    let is_ietf_non_global = s[0] == 0x2001
+        && s[1] < 0x0200
+        && !(s[1] == 0x0001 && s[2..7] == [0, 0, 0, 0, 0] && matches!(s[7], 1 | 2))
+        && s[1] != 0x0003
+        && !(s[1] == 0x0004 && s[2] == 0x0112)
+        && !(0x0020..=0x003f).contains(&s[1]);
+    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || is_ipv4_mapped
+        || is_discard
+        || is_nat64_local
+        || is_ietf_non_global
+        || is_benchmarking
+        || is_documentation
+        || is_unique_local
+        || is_unicast_link_local
+        || (is_multicast && (s[0] & 0x000f) != 0x000e))
+}
+
+fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
 fn get_first_valid_ip(e: &NetworkInterface) -> Option<&IpNetwork> {
     e.ips
         .iter()
-        .find(|&ip_net| ip_net.prefix() != 0 && ip_net.ip().is_global())
+        .find(|&ip_net| ip_net.prefix() != 0 && is_global_ip(ip_net.ip()))
 }
 
 pub fn get_all_interfaces() -> Vec<NetworkInterface> {
@@ -512,6 +562,44 @@ mod receive_tests {
             .push_back(Err(Error::new(ErrorKind::Interrupted, "wake")));
         assert_eq!(receive_eapol_frame(&mut receiver).unwrap(), None);
         assert_eq!(receiver.calls, 1);
+    }
+
+    #[test]
+    fn is_global_ip_matches_rfc6890_global_rules() {
+        for addr in [
+            "202.38.210.131",
+            "110.65.1.1",
+            "192.0.0.9",
+            "192.0.0.10",
+            "2001:4860:4860::8888",
+            "2001:1::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_global_ip(ip), "expected global: {addr}");
+        }
+        for addr in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_global_ip(ip), "expected non-global: {addr}");
+        }
     }
 }
 

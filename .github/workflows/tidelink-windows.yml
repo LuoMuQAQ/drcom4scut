@@ -32,36 +32,27 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
-        id: msys2
-        with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-binutils mingw-w64-x86_64-gcc
-          path-type: inherit
-          release: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.10'
       - name: Prepare isolated build
         run: |
-          (Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64\bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $work = Join-Path $env:RUNNER_TEMP ('tidelink-' + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Force "$work\appdata" | Out-Null
           "TIDELINK_WORK=$work" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "CARGO_TARGET_DIR=$work\test-target" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "LOCALAPPDATA=$work\appdata" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          rustup toolchain install nightly-2026-09-06-x86_64-pc-windows-gnu --profile minimal
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m pip install Pillow==12.3.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Core, controller and maintenance tests
         working-directory: drcom4scut-rs
         run: |
-          $tc = '+nightly-2026-09-06-x86_64-pc-windows-gnu'
-          $target = 'x86_64-pc-windows-gnu'
+          $tc = '+1.100.1-x86_64-pc-windows-msvc'
+          $target = 'x86_64-pc-windows-msvc'
           $core = '../drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/Cargo.toml'
           rustc $tc --version --verbose
-          windres --version; ar --version; objdump --version
           cargo $tc test --locked --target $target --manifest-path $core
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo $tc test --locked --target $target --manifest-path $core --no-default-features --lib
@@ -75,8 +66,8 @@ jobs:
       - name: Offline integration and resources
         working-directory: drcom4scut-rs
         run: |
-          $tc = '+nightly-2026-09-06-x86_64-pc-windows-gnu'
-          $target = 'x86_64-pc-windows-gnu'
+          $tc = '+1.100.1-x86_64-pc-windows-msvc'
+          $target = 'x86_64-pc-windows-msvc'
           cargo $tc build --locked --release --target $target --features offline-tests --example session_smoke --example icon_asset
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $examples = Join-Path $env:CARGO_TARGET_DIR "$target\release\examples"

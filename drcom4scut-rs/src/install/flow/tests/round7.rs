@@ -777,7 +777,7 @@ fn round7_a_legacy_sole_witness_restart_and_drift() {
         };
         assert!(r.is_ok(), "control committed={committed}: {r:?}");
         assert!(!Transaction::has_pending(&d).unwrap());
-        let expected_marker = if committed { "0.4.2" } else { "0.4.1" };
+        let expected_marker = if committed { APP_VERSION } else { "0.4.1" };
         assert_eq!(r7_marker(&d), expected_marker);
         r7_emit(json!({
             "id": format!("S7-01-sole-witness-control-{}", if committed { "committed" } else { "rolled" }),
@@ -1597,7 +1597,7 @@ fn round7_e_format3_production_paths() {
         };
         assert!(res.is_ok(), "format=3 {variant}: {res:?}");
         assert!(!Transaction::has_pending(&d).unwrap());
-        let expected_marker = if variant == "committed" { "0.4.2" } else { "0.4.1" };
+        let expected_marker = if variant == "committed" { APP_VERSION } else { "0.4.1" };
         assert_eq!(r7_marker(&d), expected_marker);
         r7_emit(json!({
             "id": format!("S7-05-format3-{variant}"),
@@ -1686,7 +1686,7 @@ fn round7_f_outcome_classification_and_wording() {
     r6_rollback_cleanup_child(&root);
     let mut tx = Transaction::load_pending(&d, true).unwrap().unwrap();
     let tree = d.clone();
-    let planned_ver: Vec<u8> = "0.4.2"
+    let planned_ver: Vec<u8> = APP_VERSION
         .encode_utf16()
         .chain(Some(0))
         .flat_map(u16::to_le_bytes)
@@ -1762,7 +1762,7 @@ fn round7_f_outcome_classification_and_wording() {
     let comm_err = r7_simulate(&d3, &e3, "success").unwrap_err();
     transaction::PHASE.with(|p| p.borrow_mut().take());
     assert!(!Transaction::has_pending(&d3).unwrap());
-    assert_eq!(r7_marker(&d3), "0.4.2");
+    assert_eq!(r7_marker(&d3), APP_VERSION);
     assert_eq!(classify_install_message(&comm_err), InstallOutcomeKind::CommittedFinalEntryUnconfirmed, "{comm_err}");
     assert!(comm_err.contains("事务记录已清理") && !comm_err.contains("请保留材料"), "{comm_err}");
     let (res, counts) = run_gui_worker_followups(
@@ -1844,7 +1844,7 @@ fn round7_g_long_root_utf16_200_201_evidence() {
         r7_initialize(&d, &e);
         r7_simulate(&d, &e, "success").unwrap();
         assert!(!Transaction::has_pending(&d).unwrap());
-        assert_eq!(r7_marker(&d), "0.4.2");
+        assert_eq!(r7_marker(&d), APP_VERSION);
         r7_emit(json!({
             "id": "S7-07-longroot-200-commit",
             "group": "S7-07", "scenario": "long_root_boundary",

@@ -1172,7 +1172,7 @@ fn round8_s802_precommit_link_id_swap_blocked() {
 
         if variant == "control-no-swap" {
             assert!(res.is_ok(), "control failed: {res:?}");
-            assert!(!pending && !old_core_exists && r8_marker(&d) == "0.4.2");
+            assert!(!pending && !old_core_exists && r8_marker(&d) == APP_VERSION);
             r8_emit(json!({
                 "id": "S8-02-precommit-swap-control-no-swap",
                 "group": "S8-02", "scenario": "precommit_link_id_swap",
@@ -1421,7 +1421,7 @@ fn round8_s802_before_final_mark_pins_block_swap() {
     let code = (os_code.get()).unwrap_or(0);
     assert!(code == 5 || code == 32, "unexpected OS code {code}");
     assert!(res.is_ok(), "pinned control failed: {res:?}");
-    assert!(!pending && marker == "0.4.2");
+    assert!(!pending && marker == APP_VERSION);
     assert_eq!(after_id, orig_id, "pinned shortcut object changed");
     r8_emit(json!({
         "id": "S8-02-before-final-mark-pinned",

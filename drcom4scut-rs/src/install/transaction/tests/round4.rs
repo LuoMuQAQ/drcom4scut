@@ -218,7 +218,7 @@ fn round4_long_cleanup_restart() {
             identity::load_state(&d.join(MANAGED_FILES[5]))
                 .unwrap()
                 .version,
-            if committed { "0.4.2" } else { "0.4.1" }
+            if committed { crate::install::APP_VERSION } else { "0.4.1" }
         );
         assert!(!Transaction::has_pending(&d).unwrap());
     }
@@ -561,7 +561,7 @@ fn round4_publication_interruptions() {
                 identity::load_state(&d.join(MANAGED_FILES[5]))
                     .unwrap()
                     .version,
-                "0.4.2"
+                crate::install::APP_VERSION
             );
             assert!(!Transaction::has_pending(&d).unwrap());
         } else {
@@ -578,7 +578,7 @@ fn round4_publication_interruptions() {
                 if p.starts_with("seal-") {
                     "0.4.1"
                 } else {
-                    "0.4.2"
+                    crate::install::APP_VERSION
                 }
             );
         }

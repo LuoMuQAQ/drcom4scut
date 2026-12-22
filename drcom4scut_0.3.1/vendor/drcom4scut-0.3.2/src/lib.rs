@@ -1,5 +1,3 @@
-#![feature(ip)]
-
 mod device;
 mod eap;
 mod eap_relay;

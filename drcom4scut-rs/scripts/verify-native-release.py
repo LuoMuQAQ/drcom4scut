@@ -47,6 +47,69 @@ def pe_offsets(blob):
             yield start, machine
 
 
+def pe_imports(blob):
+    """Parse PE32+ import and delay-import DLL names directly without external tools."""
+    pe = struct.unpack_from("<I", blob, 60)[0]
+    require(pe + 24 <= len(blob) and blob[pe:pe + 4] == b"PE\0\0", "invalid PE header")
+    sections = struct.unpack_from("<H", blob, pe + 6)[0]
+    opt_size = struct.unpack_from("<H", blob, pe + 20)[0]
+    opt = pe + 24
+    require(opt + opt_size <= len(blob) and opt_size >= 112, "truncated PE optional header")
+    require(struct.unpack_from("<H", blob, opt)[0] == 0x20b, "not PE32+ optional header")
+    num_dirs = struct.unpack_from("<I", blob, opt + 108)[0]
+    table = opt + opt_size
+    sec_list = []
+    for i in range(sections):
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", blob, table + i * 40 + 8)
+        sec_list.append((vaddr, max(vsize, raw_size), raw_size, raw_ptr))
+
+    def rva_to_off(rva):
+        for vaddr, span, raw_size, raw_ptr in sec_list:
+            if vaddr <= rva < vaddr + span and rva - vaddr < raw_size:
+                off = raw_ptr + (rva - vaddr)
+                if off < len(blob):
+                    return off
+        return None
+
+    def read_cstr(rva):
+        off = rva_to_off(rva)
+        if off is None:
+            return None
+        end = blob.find(b"\0", off)
+        require(end > off, "unterminated import DLL name")
+        return blob[off:end].decode("ascii", errors="strict")
+
+    imports = []
+    if num_dirs > 1 and opt_size >= 128:
+        imp_rva, imp_size = struct.unpack_from("<II", blob, opt + 120)
+        if imp_rva and imp_size:
+            off = rva_to_off(imp_rva)
+            require(off is not None, "invalid import table RVA")
+            while off + 20 <= len(blob):
+                desc = struct.unpack_from("<5I", blob, off)
+                if desc == (0, 0, 0, 0, 0):
+                    break
+                name = read_cstr(desc[3])
+                require(name is not None, "invalid import DLL name RVA")
+                imports.append(name)
+                off += 20
+    if num_dirs > 13 and opt_size >= 224:
+        dimp_rva, dimp_size = struct.unpack_from("<II", blob, opt + 216)
+        if dimp_rva and dimp_size:
+            off = rva_to_off(dimp_rva)
+            require(off is not None, "invalid delay-import table RVA")
+            while off + 32 <= len(blob):
+                desc = struct.unpack_from("<8I", blob, off)
+                if all(v == 0 for v in desc):
+                    break
+                if desc[1]:
+                    name = read_cstr(desc[1])
+                    require(name is not None, "invalid delay-import DLL name RVA")
+                    imports.append(name)
+                off += 32
+    return imports
+
+
 def check_pe(path, blob, embedded=()):
     offsets = list(pe_offsets(blob))
     require(offsets and offsets[0] == (0, 0x8664), f"not x64 PE: {path}")
@@ -60,10 +123,12 @@ def check_pe(path, blob, embedded=()):
         start = match.start()
         if start + CORE_LENGTH <= len(blob) and blob[start + 0x3c:start + 0x40] and any(p == start for p, _ in offsets):
             require(sha256(blob[start:start + CORE_LENGTH]).hexdigest() != CORE_HASH, f"legacy core: {path}")
-    result = subprocess.run(["objdump", "-p", str(path)], capture_output=True, text=True, check=True)
-    imports = re.findall(r"DLL Name:\s*(\S+)", result.stdout, re.I)
+    imports = pe_imports(blob)
     require(imports, f"missing imports: {path}")
-    forbidden = re.compile(r"^(packet|wpcap|libgcc[^.]*|libstdc\+\+[^.]*|libwinpthread[^.]*|msys[^.]*|cygwin[^.]*)\.dll$", re.I)
+    forbidden = re.compile(
+        r"^(packet|wpcap|vcruntime[^.]*|msvcp[^.]*|msvcr[^.]*|ucrtbase|api-ms-win-crt-[^.]*|libgcc[^.]*|libstdc\+\+[^.]*|libwinpthread[^.]*|msys[^.]*|cygwin[^.]*)\.dll$",
+        re.I,
+    )
     require(not any(forbidden.match(name) for name in imports), f"unexpected runtime import: {path}: {imports}")
 
 

@@ -284,7 +284,7 @@ fn round5_a_commit_and_cleanup_entry_windows() {
         assert!(res.is_ok(), "control failed: {res:?}");
         assert!(!Transaction::has_pending(&d).unwrap());
         assert!(e.observe(&d).unwrap().1);
-        assert_eq!(r5_marker(&d), "0.4.2");
+        assert_eq!(r5_marker(&d), crate::install::APP_VERSION);
     }
     for timing in [
         "entries-applied",
@@ -423,7 +423,7 @@ fn round5_b_missing_undo_precondition() {
         }
         assert!(hit.get(), "window {timing} not hit");
         if removed.get() {
-            if actions > 0 || ver != "0.4.2" || gui != "gui-bytes" || !pending {
+            if actions > 0 || ver != crate::install::APP_VERSION || gui != "gui-bytes" || !pending {
                 failures.push(format!(
                     "{timing}: undo/licenses removed yet actions={actions} ver={ver} gui={gui} pending={pending}"
                 ));
@@ -722,7 +722,7 @@ fn round5_a_matrix_fields_links_windows_and_entry_points() {
         });
         assert!(r5_simulate(&d2, &e2, "success").is_err());
         transaction::PHASE.with(|p| p.borrow_mut().take());
-        assert_eq!(r5_marker(&d2), "0.4.2");
+        assert_eq!(r5_marker(&d2), crate::install::APP_VERSION);
         assert!(Transaction::has_pending(&d2).unwrap());
         assert!(!Transaction::load_pending(&d2, true).unwrap().unwrap().committed());
     }
@@ -994,7 +994,7 @@ fn round5_a_matrix_fields_links_windows_and_entry_points() {
         assert!(result.is_ok(), "{result:?}");
         assert!(!core.exists(), "v1 core not removed after successful commit");
         assert!(!Transaction::has_pending(&d).unwrap());
-        assert_eq!(r5_marker(&d), "0.4.2");
+        assert_eq!(r5_marker(&d), crate::install::APP_VERSION);
         assert_eq!(classify_install_result(&result), InstallOutcomeKind::Success);
         let spawns = std::cell::Cell::new(0u32);
         run_cli_launch(&result, true, || {

@@ -3,6 +3,7 @@
 //! All external effects use synthetic local files/registry mock under temp roots.
 
 use super::*;
+use crate::install::APP_VERSION;
 use crate::install::transaction::tests::round4::child_input;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -351,7 +352,7 @@ fn round6_a_final_entry_verification_boundary() {
     assert!(ok.is_ok(), "control failed: {ok:?}");
     assert!(!Transaction::has_pending(&d).unwrap());
     assert!(e.observe(&d).unwrap().1);
-    assert_eq!(r6_marker(&d), "0.4.2");
+    assert_eq!(r6_marker(&d), APP_VERSION);
     let fwd_actions = fs::read_to_string(d.with_file_name("actions")).unwrap_or_default().lines().count();
     r6_emit(json!({
         "id":"S6-01-success-control","group":"S6-01","scenario":"normal_success",
@@ -427,7 +428,7 @@ fn round6_a_final_entry_verification_boundary() {
             );
             let msg = r.unwrap_err();
             assert!(msg.contains("新版已提交"), "{timing}/{fault}: {msg}");
-            assert_eq!(r6_marker(&d), "0.4.2", "{timing}/{fault} downgraded");
+            assert_eq!(r6_marker(&d), APP_VERSION, "{timing}/{fault} downgraded");
             if timing == "cleanup-before-last" {
                 assert!(pending, "{timing}/{fault}: pending lost");
                 let mut tx = Transaction::load_pending(&d, true).unwrap().unwrap();
@@ -839,7 +840,7 @@ fn round6_b_action_state_and_progress_are_continuously_protected() {
                     "{timing}/{file}/{op}: blocked injection must leave normal flow intact: {r:?}"
                 );
                 assert!(!Transaction::has_pending(&d).unwrap());
-                assert_eq!(r6_marker(&d), "0.4.2");
+                assert_eq!(r6_marker(&d), APP_VERSION);
                 let actions = fs::read_to_string(root.join("actions")).unwrap_or_default();
                 assert_eq!(actions.lines().count(), 14);
                 r6_emit(json!({
@@ -1071,7 +1072,7 @@ fn round6_a_restart_and_rolledback_cleanup_final_boundaries() {
         let p = payload();
         cleanup_committed(&mut tx, &opts, &src, &p).unwrap();
         assert!(!Transaction::has_pending(&d).unwrap());
-        assert_eq!(r6_marker(&d), "0.4.2");
+        assert_eq!(r6_marker(&d), APP_VERSION);
         let e = r6_fixture_entries(&d);
         assert!(e.observe(&d).unwrap().1);
     }
@@ -1155,7 +1156,7 @@ fn round6_a_restart_and_rolledback_cleanup_final_boundaries() {
         transaction::PHASE.with(|ph| ph.borrow_mut().take());
         let msg = r.unwrap_err();
         assert!(msg.contains("新版已提交"), "{timing}/{fault}: {msg}");
-        assert_eq!(r6_marker(&d), "0.4.2", "{timing}/{fault}");
+        assert_eq!(r6_marker(&d), APP_VERSION, "{timing}/{fault}");
         if *timing == "cleanup-before-last" {
             assert!(Transaction::has_pending(&d).unwrap(), "{timing}/{fault}");
             let mut probe = Transaction::load_pending(&d, true).unwrap().unwrap();
@@ -1207,7 +1208,7 @@ fn round6_a_restart_and_rolledback_cleanup_final_boundaries() {
         );
         let mut tx = Transaction::load_pending(&d, true).unwrap().unwrap();
         let tree = d.clone();
-        let planned_ver: Vec<u8> = "0.4.2"
+        let planned_ver: Vec<u8> = APP_VERSION
             .encode_utf16()
             .chain(Some(0))
             .flat_map(u16::to_le_bytes)
@@ -1420,7 +1421,7 @@ fn round6_a_followup_gates_and_driver_only_preflight() {
     identity::save_state(&marker, &st).unwrap();
     assert!(verify_driver_only_preflight(&d).is_err());
     fs::write(&marker, &good_state).unwrap();
-    assert_eq!(identity::load_state(&marker).unwrap().version, "0.4.2");
+    assert_eq!(identity::load_state(&marker).unwrap().version, APP_VERSION);
     assert!(verify_driver_only_preflight(&d).is_ok());
     r6_emit(json!({
         "id":"S6-01-followup-gates","group":"S6-01","scenario":"followup_gating",
@@ -1512,7 +1513,7 @@ fn round6_b_handoff_windows_detect_injection_before_any_entry_effect() {
                 assert_eq!(rec.before_id, rec.after_id);
                 assert_eq!(rec.before_bytes, rec.after_bytes);
                 assert!(r.is_ok(), "{timing}/{file}/{op}: transient block damaged flow: {r:?}");
-                assert_eq!(r6_marker(&d), "0.4.2");
+                assert_eq!(r6_marker(&d), APP_VERSION);
                 let acts = fs::read_to_string(root.join("actions")).unwrap_or_default().lines().count();
                 r6_emit(json!({
                     "id":format!("S6-03-handoff-blocked-{timing}-{file}-{op}"),"group":"S6-03","scenario":"handoff_injection",
@@ -1536,7 +1537,7 @@ fn round6_b_handoff_windows_detect_injection_before_any_entry_effect() {
                 // report success or fabricate a clean terminal state.
                 let actual_marker = r6_marker(&d);
                 assert!(
-                    matches!(actual_marker.as_str(), "0.4.1" | "0.4.2"),
+                    actual_marker == "0.4.1" || actual_marker == APP_VERSION,
                     "{timing}/{file}/{op}: initial={initial_marker} result={r:?}"
                 );
                 let actions = fs::read_to_string(root.join("actions")).unwrap_or_default();

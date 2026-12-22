@@ -296,7 +296,7 @@ fn r8_complete_record(
         "scenario": scenario, "fault_point": fault_point, "plan_len": 0,
         "injection": {"attempted": injected, "hit": injected, "succeeded": injected, "os_code": null, "preserved_unknown": true},
         "actions": {"forward": 0, "reverse": 0, "total": 0, "order_ok": true},
-        "disk": {"managed_six": if marker == "0.4.2" { "updated" } else if marker == "0.4.1" { "old_restored" } else { "absent" }, "marker": marker, "observe": observe, "pending": false, "reloads": reloads, "independent_disk_read": true, "unknown_file_disappeared": false},
+        "disk": {"managed_six": if marker == APP_VERSION { "updated" } else if marker == "0.4.1" { "old_restored" } else { "absent" }, "marker": marker, "observe": observe, "pending": false, "reloads": reloads, "independent_disk_read": true, "unknown_file_disappeared": false},
         "outcome": {"success": true, "expected_success": true}, "expected_recovery": "complete"
     })
 }
@@ -307,7 +307,7 @@ fn r8_preserve_record(id: &str, scenario: &str, fault_point: &str, marker: &str,
         "scenario": scenario, "fault_point": fault_point, "plan_len": 0,
         "injection": {"attempted": true, "hit": true, "succeeded": true, "os_code": null, "preserved_unknown": true},
         "actions": {"forward": 0, "reverse": 0, "total": 0, "order_ok": true},
-        "disk": {"managed_six": if marker == "0.4.2" { "updated" } else if marker == "0.4.1" { "old_restored" } else { "absent" }, "marker": marker, "observe": observe, "pending": true, "reloads": 2, "independent_disk_read": true, "unknown_file_disappeared": false},
+        "disk": {"managed_six": if marker == APP_VERSION { "updated" } else if marker == "0.4.1" { "old_restored" } else { "absent" }, "marker": marker, "observe": observe, "pending": true, "reloads": 2, "independent_disk_read": true, "unknown_file_disappeared": false},
         "outcome": {"success": false, "expected_success": false}, "expected_recovery": "preserve"
     })
 }
@@ -342,7 +342,7 @@ fn round8_s801_sole_witness_restart_matrix() {
             "legacy_sole_witness_restart",
             "cleanup-last-log",
             true,
-            "0.4.2",
+            APP_VERSION,
             json!([false, true]),
             1,
         ));
@@ -604,7 +604,7 @@ fn round8_s803_committed_sole_witness_tamper_matrix() {
             &format!("S8-03-committed-sole-tamper-{name}"),
             "sole_witness_structural_tamper",
             "sole-witness-load",
-            "0.4.2",
+            APP_VERSION,
             json!([false, true]),
         ));
         assert!(rejected, "tamper={name}: structurally invalid sole witness accepted: {messages:?}");
@@ -745,7 +745,7 @@ fn round8_s803_forged_half_rollback_and_fresh_root_cleanliness() {
             &format!("S8-03-forged-half-rollback-{kind}"),
             "forged_half_rollback_rejected",
             "sole-witness-load",
-            if fresh { "absent" } else { "0.4.2" },
+            if fresh { "absent" } else { APP_VERSION },
             if fresh { json!([true, false]) } else { json!([false, true]) },
         ));
         assert!(rejected, "forged kind={kind}: not rejected by disk terminal check: {messages:?}");

@@ -1,6 +1,6 @@
 # 构建 Rust 安装版：原生 Win32 GUI + uninstall + 嵌入二者的 Setup。
 # 主程序、安装器和卸载器均使用 Windows 系统字体。
-# 三个必踩坑：显式 nightly-gnu、--target gnu、CARGO_TARGET_DIR 纯 ASCII。
+# 固定 stable MSVC 工具链 + 静态 CRT（.cargo/config.toml），输出目录保持纯 ASCII。
 
 param(
     [string]$BuildDirectory = (Join-Path ([System.IO.Path]::GetTempPath()) 'drcom4scut-rs-target'),
@@ -16,8 +16,8 @@ if ($BuildDirectory -match '[^\x00-\x7F]' -or $PayloadDirectory -match '[^\x00-\
     throw 'Use ASCII-only -BuildDirectory and -PayloadDirectory paths, e.g. C:\drcom-build and C:\drcom-payload'
 }
 $env:CARGO_TARGET_DIR = $BuildDirectory
-$toolchain = 'nightly-2026-09-06-x86_64-pc-windows-gnu'
-$target = 'x86_64-pc-windows-gnu'
+$toolchain = '1.100.1-x86_64-pc-windows-msvc'
+$target = 'x86_64-pc-windows-msvc'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 $toml = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'Cargo.toml')

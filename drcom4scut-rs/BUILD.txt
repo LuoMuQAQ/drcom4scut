@@ -1,4 +1,4 @@
-TideLink 0.4.2 (Windows x64; native Win32 / GDI / GDI+)
+TideLink 0.4.3 (Windows x64; native Win32 / GDI / GDI+)
 
 The visible client is a self-drawn Win32 window. It uses system fonts and has no
 GPUI, WebView2, Direct3D, embedded font payload, or continuous render loop.
@@ -7,8 +7,9 @@ authentication session; the main window and all painting resources are created o
 destroyed when the window closes to the tray.
 
 Build and package with drcom4scut-rs/publish-setup.ps1.
-Toolchain: nightly-2026-09-06-x86_64-pc-windows-gnu, target
-x86_64-pc-windows-gnu; GNU windres and ar must be on PATH.
+Toolchain: 1.100.1-x86_64-pc-windows-msvc (stable), target
+x86_64-pc-windows-msvc with static CRT (.cargo/config.toml); requires
+Visual Studio Build Tools and Windows 10/11 SDK (link.exe and rc.exe).
 Use ASCII-only -BuildDirectory and -PayloadDirectory paths; the script accepts
 both as parameters to override its temp defaults.
 
@@ -33,7 +34,7 @@ Do not run ignored tests indiscriminately: the legacy Run value and real device
 tests require a disposable environment. The offscreen snapshot tests only render.
 
 UI verification and reproducible measurements (release preview harness):
-  cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --example ui_preview
+  cargo +1.100.1-x86_64-pc-windows-msvc build --locked --release --target x86_64-pc-windows-msvc --example ui_preview
   Preview scripts resolve explicit -Exe, then CARGO_TARGET_DIR, then target/.
   powershell -NoProfile -File scripts\capture-states.ps1
   powershell -NoProfile -File scripts\ui-smoke.ps1
@@ -43,7 +44,7 @@ UI verification and reproducible measurements (release preview harness):
   powershell -NoProfile -File scripts\stress-cycle.ps1 -Cycles 100
 For the two opt-in installer rendering tests, set an output directory first:
   $env:DRCOM_UI_ARTIFACT_DIR = Join-Path $PWD 'target\installer-snapshots'
-  cargo test --locked --target x86_64-pc-windows-gnu --bin drcom4scut-Setup --bin uninstall render_compact_ -- --ignored --test-threads=1
+  cargo test --locked --target x86_64-pc-windows-msvc --bin drcom4scut-Setup --bin uninstall render_compact_ -- --ignored --test-threads=1
 See NATIVE_UI_REPORT.md and REVIEW_FIXES.md for results and limitations.
 
 Linked authentication library source:
@@ -58,14 +59,14 @@ Linked authentication library source:
  For historical reproduction use the original script and source at cdd5b98 in
  a separate checkout; never copy its output into the current GUI.
  Offline session example:
-   cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --features offline-tests --example session_smoke
+   cargo +1.100.1-x86_64-pc-windows-msvc build --locked --release --target x86_64-pc-windows-msvc --features offline-tests --example session_smoke
    session_smoke.exe --cycles 100 --out <new isolated directory>
  Repeat fault scenarios in one process to check handle counts after cleanup:
    session_smoke.exe --cycles 1 --rounds 4 --out <new isolated directory>
  See SINGLE_PROCESS_REPORT.md for evidence and limitations.
 
 Icon generation (writes only a new output path; never replace the approved ICO automatically):
-  cargo +nightly-2026-09-06-x86_64-pc-windows-gnu run --locked --release --target x86_64-pc-windows-gnu --example icon_asset -- <new-file.ico>
+  cargo +1.100.1-x86_64-pc-windows-msvc run --locked --release --target x86_64-pc-windows-msvc --example icon_asset -- <new-file.ico>
   python scripts/check-icon.py <new-file.ico>
   Renderer and PNG encoder are locked by Cargo.lock, with direct per-size SVG rendering.
 

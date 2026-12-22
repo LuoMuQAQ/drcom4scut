@@ -6,11 +6,11 @@
 
 ## 下载和安装
 
-[下载安装版 TideLink-Setup-0.4.2.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.2/TideLink-Setup-0.4.2.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `drcom4scutGUI` 目录安装会自动迁移并清理。
+[下载安装版 TideLink-Setup-0.4.3.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.3/TideLink-Setup-0.4.3.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `drcom4scutGUI` 目录安装会自动迁移并清理。
 
-[下载便携版 TideLink-Portable-0.4.2-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.2/TideLink-Portable-0.4.2-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+[下载便携版 TideLink-Portable-0.4.3-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.3/TideLink-Portable-0.4.3-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
-Windows 可执行文件未签名。可在 [0.4.2 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.2) 下载对应源码和 SHA-256 校验清单。
+Windows 可执行文件未签名。可在 [0.4.3 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.3) 下载对应源码和 SHA-256 校验清单。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
@@ -22,10 +22,10 @@ Windows 可执行文件未签名。可在 [0.4.2 发布页](https://github.com/L
 
 ## 终端安装与升级
 
-以下是正式版 0.4.2 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
+以下是正式版 0.4.3 的下载包示例，在**管理员 PowerShell** 中执行。终端模式需要系统已有兼容的 x64 Npcap / WinPcap，缺少时返回错误，使用不带参数的图形安装器安装驱动即可。
 
 ```powershell
-$p = Start-Process -FilePath .\TideLink-Setup-0.4.2.exe `
+$p = Start-Process -FilePath .\TideLink-Setup-0.4.3.exe `
     -ArgumentList '--install --json' -PassThru `
     -RedirectStandardOutput .\install-result.json
 $p.WaitForExit()
@@ -76,7 +76,7 @@ Get-Content .\install-result.json
 
 ## 版本与来源
 
-当前正式版本为 **0.4.2**，对应 Git 标签 `windows-v0.4.2`。
+当前正式版本为 **0.4.3**（Rust 稳定版 + MSVC 静态 CRT 构建），对应 Git 标签 `windows-v0.4.3`。
 
 进程内认证库基于上游提交 `ef20ae5c71744eb9e096f5e586713490ba01f4ee`（核心自身版本 0.3.2），通过 Rust 路径依赖静态链接。Npcap Packet.dll 从可信系统目录动态加载，无需 Packet.lib。对应补丁见 [PATCHES.md](../drcom4scut_0.3.1/vendor/drcom4scut-0.3.2/PATCHES.md)；0.4.2 离线事务验收见 [第八轮验收报告](TIDELINK_0.4.2_ROUND8_REPORT.md)，0.4.0 架构验收见[单进程验收报告](SINGLE_PROCESS_REPORT.md)。
 
@@ -84,7 +84,7 @@ Get-Content .\install-result.json
 
 ## 构建
 
-要求 Windows x64、Rust `nightly-2026-09-06-x86_64-pc-windows-gnu`、GNU MinGW `windres` / `ar` 在 PATH 中。构建输出目录需使用纯 ASCII 路径。
+要求 Windows x64、Rust `1.100.1-x86_64-pc-windows-msvc`、Visual Studio Build Tools 与 Windows 10/11 SDK（提供 `link.exe` 与 `rc.exe`，静态链接 CRT，无需 MinGW / MSYS2 或 VC++ 运行库）。构建输出目录需使用纯 ASCII 路径。
 
 ```powershell
 cd drcom4scut-rs
@@ -92,18 +92,18 @@ $work = Join-Path $env:TEMP ('tidelink-build-' + [guid]::NewGuid().ToString('N')
 $env:LOCALAPPDATA = Join-Path $work 'appdata'
 New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
 $env:CARGO_TARGET_DIR = Join-Path $work 'test-target'
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu --lib --bin drcom4scut-Setup --bin uninstall
+cargo +1.100.1-x86_64-pc-windows-msvc test --locked --target x86_64-pc-windows-msvc --lib --bin drcom4scut-Setup --bin uninstall
 powershell -NoProfile -File .\publish-setup.ps1 -BuildDirectory "$work\prod-target" -PayloadDirectory "$work\payload" -ReleaseDirectory "$work\release"
 powershell -NoProfile -File .\publish-portable.ps1 -ReleaseDirectory "$work\release"
 python scripts/verify-native-release.py "$work\release" "$work\payload"
 ```
 
-使用纯 ASCII 临时路径。校验需要 Python 3.12、Pillow 12.3.0 和 GNU objdump。以上产物位于 `$work\release`，文件名为 `TideLink-0.4.2.exe`、`setup/TideLink-Setup-0.4.2.exe`、`TideLink-Portable-0.4.2-win-x64.zip`。现行构建说明见 [BUILD.txt](BUILD.txt)。请在隔离 Windows 环境实测安装升级。
+使用纯 ASCII 临时路径。校验需要 Python 3.12 与 Pillow 12.3.0（脚本原生解析 PE 导入表，无需 `objdump`）。以上产物位于 `$work\release`，文件名为 `TideLink-0.4.3.exe`、`setup/TideLink-Setup-0.4.3.exe`、`TideLink-Portable-0.4.3-win-x64.zip`。现行构建说明见 [BUILD.txt](BUILD.txt)。请在隔离 Windows 环境实测安装升级。
 
 UI 验证脚本：
 
 ```powershell
-cargo +nightly-2026-09-06-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --example ui_preview
+cargo +1.100.1-x86_64-pc-windows-msvc build --locked --release --target x86_64-pc-windows-msvc --example ui_preview
 powershell -NoProfile -File scripts/capture-states.ps1
 powershell -NoProfile -File scripts/ui-smoke.ps1
 powershell -NoProfile -File scripts/ui-dpi.ps1

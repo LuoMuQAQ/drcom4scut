@@ -367,7 +367,7 @@ pub fn register_class(
     name: PCWSTR,
     wndproc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
 ) -> bool {
-    // Icon resource ID 1 is embedded into every binary by build.rs (windres).
+    // Icon resource ID 1 is embedded into every binary by build.rs (rc.exe / windres).
     let icon = unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default()

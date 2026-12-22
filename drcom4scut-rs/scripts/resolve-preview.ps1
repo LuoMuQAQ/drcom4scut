@@ -5,7 +5,7 @@ function Resolve-PreviewExe([string]$Exe, [string]$Profile = 'release') {
         if ([string]::IsNullOrWhiteSpace($target)) {
             $target = Join-Path (Split-Path -Parent $PSScriptRoot) 'target'
         }
-        $Exe = Join-Path $target "x86_64-pc-windows-gnu\$Profile\examples\ui_preview.exe"
+        $Exe = Join-Path $target "x86_64-pc-windows-msvc\$Profile\examples\ui_preview.exe"
     }
     if (![System.IO.Path]::IsPathRooted($Exe)) { $Exe = Join-Path (Get-Location).Path $Exe }
     $path = [System.IO.Path]::GetFullPath($Exe)

@@ -1,5 +1,11 @@
 # 更新日志 (CHANGELOG)
 
+## [0.4.3] - 2026-12-22（稳定版 Rust + MSVC 静态 CRT 工具链切换）
+
+- 编译工具链由 `nightly-2026-09-06` + `x86_64-pc-windows-gnu`（MinGW）切换为 **Rust `1.100.1` 稳定版 + `x86_64-pc-windows-msvc`**，并启用静态 CRT（`+crt-static`），不依赖 Visual C++ 运行库及 MinGW/MSYS2 运行库，显著降低 Windows Defender 启发式误报风险。
+- 认证核心移除唯一 nightly 特性 `#![feature(ip)]`，改为与 RFC 6890 语义等价的稳定 `is_global_ip()` 实现；Windows 资源编译改为原生调用 Windows SDK `rc.exe`；发行校验脚本改用纯 Python 解析 PE32+ 导入表与延迟导入表（免 `objdump`），并同步移除 CI 中的 MSYS2 依赖。
+- 客户端界面、校园网认证协议、自动目录迁移与安装事务逻辑与 0.4.2 保持一致，可直接从 0.4.2 或更早版本原地无缝升级。
+
 ## [0.4.2] - 2026-12-22（TideLink 品牌、安装迁移与稳定性增强）
 
 - Windows 图形客户端正式定名为 **TideLink**，沿用「潮生」图标与 10 档内嵌 PE 资源图标（不再向数据目录写出 `.ico` 缓存文件）。上游认证核心仍称 drcom4scut；已发布的 0.4.1 及以前版本保留原文件名和校验值。

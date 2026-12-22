@@ -975,15 +975,14 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(target_env = "gnu")]
     #[test]
     fn dynamic_loader_accepts_required_only_packet_exports() {
-        // Compile a disposable, inert DLL. Only symbol lookup is exercised;
-        // the test never calls an adapter or packet entry point.
+        // Compile a disposable, inert DLL using the active Rust compiler so the
+        // test runs on both MSVC and GNU toolchains without an external C compiler.
         let dir =
             std::env::temp_dir().join(format!("drcom-optional-exports-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let c_file = dir.join("fixture.c");
+        let rs_file = dir.join("fixture.rs");
         let dll = dir.join("Packet.dll");
         let exports = [
             "PacketOpenAdapter",
@@ -1000,17 +999,23 @@ mod tests {
         ];
         let code = exports
             .iter()
-            .map(|name| format!("__declspec(dllexport) void {name}(void) {{}}\n"))
+            .map(|name| format!("#[no_mangle] pub extern \"C\" fn {name}() {{}}\n"))
             .collect::<String>();
-        std::fs::write(&c_file, code).unwrap();
-        let result = std::process::Command::new("gcc")
-            .arg("-shared")
-            .arg(&c_file)
+        std::fs::write(&rs_file, code).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let result = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("--crate-type=cdylib")
+            .arg(&rs_file)
             .arg("-o")
             .arg(&dll)
             .output()
             .unwrap();
-        assert!(result.status.success(), "fixture DLL did not compile");
+        assert!(
+            result.status.success(),
+            "fixture DLL did not compile: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         let api = PacketApi::load(&dll).expect("optional exports must not prevent loading");
         assert!(
             api.PacketSetBpf.is_none()

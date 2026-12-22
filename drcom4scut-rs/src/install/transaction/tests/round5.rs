@@ -196,7 +196,7 @@ fn round5_b_undo_directory_anomalies() {
                 identity::load_state(&d.join("install-state.json"))
                     .unwrap()
                     .version,
-                "0.4.2",
+                APP_VERSION,
                 "B5-02 flipped identity on {target}/{fault}"
             );
             assert_eq!(fs::read(external.join("sentinel")).unwrap(), b"keep");
@@ -258,12 +258,12 @@ fn round5_b_undo_slot_collisions_and_race() {
                 }
                 assert!(tx.start_entries(0).is_err(), "B5-03 start_entries {rel}/{fault}");
                 assert!(tx.rollback(&EmptyTestObserver).is_err(), "B5-03 rollback {rel}/{fault}");
-                // Identity must remain 0.4.2 when any slot fails preflight.
+                // Identity must remain current version when any slot fails preflight.
                 assert_eq!(
                     identity::load_state(&d.join("install-state.json"))
                         .unwrap()
                         .version,
-                    "0.4.2"
+                    APP_VERSION
                 );
                 if fault == "directory" {
                     assert!(slot.is_dir());

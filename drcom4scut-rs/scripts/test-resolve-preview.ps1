@@ -9,7 +9,7 @@ $test = Join-Path $scripts 'probe.ps1'
 @'
 . (Join-Path $PSScriptRoot 'resolve-preview.ps1')
 function Check($path, $expected) { if ($path -ne $expected) { throw "Wrong path: $path, expected $expected" } }
-$relative = 'x86_64-pc-windows-gnu\release\examples\ui_preview.exe'
+$relative = 'x86_64-pc-windows-msvc\release\examples\ui_preview.exe'
 $isolated = Join-Path (Get-Location).Path 'isolated build'
 $fresh = Join-Path $isolated $relative
 $old = Join-Path (Split-Path -Parent $PSScriptRoot) (Join-Path 'target' $relative)
