@@ -255,6 +255,39 @@ pub fn apply_user_data(path: &Path, sid: &str) -> Result<(), String> {
     apply_sddl(path, &user_data_sddl(sid)?)
 }
 
+/// Canonicalize an SDDL DACL string through Windows' own parser and serializer
+/// so built-in account SIDs (such as local Administrator `S-1-5-21-...-500` ->
+/// `LA` on GitHub Actions `windows-2025` runners) match `current_dacl()` output.
+#[cfg(test)]
+pub(crate) fn canonical_dacl(sddl: &str) -> Result<String, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("SDDL 无效：{e}"))?;
+        let mut text = PWSTR::null();
+        let result = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        );
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        result.map_err(|e| e.to_string())?;
+        let value = text.to_string().map_err(|e| e.to_string());
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        value
+    }
+}
+
 /// 创建目录并立刻套上 ACL，避免继承到宽泛写入权限的窗口。
 pub fn create_dir_with_sddl(path: &Path, sddl: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -395,5 +428,29 @@ mod tests {
             "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)"
         ));
         assert!(!is_protected_dacl("D:(A;;FA;;;SY)"));
+    }
+
+    #[test]
+    fn canonical_dacl_normalizes_builtin_local_admin_sid_to_la() {
+        let cur_sid = super::super::sid::current_user_sid().expect("current user SID");
+        let cur_sddl = user_data_sddl(&cur_sid).unwrap();
+        let cur_canon = canonical_dacl(&cur_sddl).unwrap();
+        assert!(cur_canon.contains(";;;SY)"));
+        assert!(cur_canon.contains(";;;BA)"));
+        assert!(cur_canon.contains("0x1301bf;;;"));
+
+        // Derive the local machine's built-in Administrator SID (`<domain>-500`)
+        // from the current local user SID and verify Windows canonicalizes it to `LA`.
+        if let Some((prefix, _rid)) = cur_sid.rsplit_once('-') {
+            if prefix.starts_with("S-1-5-21-") {
+                let la_sid = format!("{prefix}-500");
+                let la_canon = canonical_dacl(&user_data_sddl(&la_sid).unwrap()).unwrap();
+                assert!(
+                    la_canon.contains("(A;OICI;0x1301bf;;;LA)")
+                        || la_canon.contains(&format!("(A;OICI;0x1301bf;;;{la_sid})")),
+                    "unexpected canonical DACL for -500 SID: {la_canon}"
+                );
+            }
+        }
     }
 }

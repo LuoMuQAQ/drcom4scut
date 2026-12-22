@@ -5309,7 +5309,19 @@ mod tests {
         assert!(!summary.has_unmanaged_entries);
         let new_user = new_dir.join("data/users").join(&origin.sid);
         assert_eq!(std::fs::read(new_user.join("settings.v1.dat")).unwrap(), b"real-sid-settings");
-        assert!(acl::current_dacl(&new_user).unwrap().contains(&origin.sid));
+        let actual_dacl = acl::current_dacl(&new_user).unwrap();
+        let expected_dacl = acl::canonical_dacl(&acl::user_data_sddl(&origin.sid).unwrap()).unwrap();
+        assert!(
+            acl::is_protected_dacl(&actual_dacl),
+            "migrated user dir DACL must be protected: {actual_dacl}"
+        );
+        let actual_aces = actual_dacl.find('(').map(|i| &actual_dacl[i..]);
+        let expected_aces = expected_dacl.find('(').map(|i| &expected_dacl[i..]);
+        assert_eq!(
+            actual_aces, expected_aces,
+            "migrated user dir ACEs mismatch (origin.sid={})",
+            origin.sid
+        );
 
         // Clean old directory: must be completely removed.
         let plan = plan_uninstall(&old_dir.join(UNINSTALL_EXE_NAME)).unwrap();
