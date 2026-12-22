@@ -3017,7 +3017,7 @@ pub fn install_package(
             ));
         } else if cleanup.preserved_extra_files {
             notices.push(format!(
-                "已从旧目录迁移配置并清理旧程序文件；旧目录含其他非本程序文件已保留：{}",
+                "已迁移旧配置并清理旧程序；旧目录其余文件已保留：{}",
                 mig.source.dir.display()
             ));
         } else {

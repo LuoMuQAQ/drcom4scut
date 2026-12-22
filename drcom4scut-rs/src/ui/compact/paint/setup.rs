@@ -341,7 +341,7 @@ impl Renderer {
 
         let divider = match page {
             Page::Running | Page::Cancelling => 262.0,
-            Page::Ready => 207.0,
+            Page::Ready => 217.0,
             _ => 249.0,
         };
         if page.busy() {
