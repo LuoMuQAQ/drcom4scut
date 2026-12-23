@@ -13,13 +13,13 @@ Security fixes are provided on the `main` branch and the latest Windows release 
 
 If you discover a security vulnerability in TideLink (for example, in the installer/uninstaller transaction logic, privilege boundaries, DPAPI settings handling, or authentication core):
 
-1. **Prefer private reporting**: Open a private security advisory via GitHub Security Advisories on [`LuoMuQAQ/drcom4scut`](https://github.com/LuoMuQAQ/drcom4scut/security/advisories/new).
+1. **Prefer private reporting**: Open a private security advisory via GitHub Security Advisories on [`LuoMuQAQ/TideLink`](https://github.com/LuoMuQAQ/TideLink/security/advisories/new).
 2. If private advisories are unavailable, open an issue without disclosing exploit details and request a private contact channel.
 3. Please include reproduction steps, affected version, Windows version, and any relevant logs (with campus credentials redacted).
 
 ## Verifying Official Releases
 
-1. Download binaries only from the official [GitHub Releases](https://github.com/LuoMuQAQ/drcom4scut/releases) page.
+1. Download binaries only from the official [GitHub Releases](https://github.com/LuoMuQAQ/TideLink/releases) page.
 2. Verify the SHA-256 hash of downloaded binaries against the published `SHA256SUMS-native-<version>.txt` file:
    ```powershell
    Get-FileHash .\TideLink-Setup-0.4.2.exe -Algorithm SHA256

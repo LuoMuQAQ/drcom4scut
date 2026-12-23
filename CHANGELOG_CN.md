@@ -239,7 +239,7 @@
 ### 🙏 反馈与支持
 
 #### 报告问题
-- **GitHub Issues：** https://github.com/LuoMuQAQ/drcom4scut/issues
+- **GitHub Issues：** https://github.com/LuoMuQAQ/TideLink/issues
 - **提供信息：**
   - 操作系统版本
   - 网卡型号
@@ -289,4 +289,4 @@
 
 **最新版本：** 0.3.5  
 **发布日期：** 2026-09-23  
-**下载地址：** https://github.com/LuoMuQAQ/drcom4scut/releases
+**下载地址：** https://github.com/LuoMuQAQ/TideLink/releases

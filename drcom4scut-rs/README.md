@@ -6,11 +6,11 @@
 
 ## 下载和安装
 
-[下载安装版 TideLink-Setup-0.4.3.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.3/TideLink-Setup-0.4.3.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `drcom4scutGUI` 目录安装会自动迁移并清理。
+[下载安装版 TideLink-Setup-0.4.3.exe](https://github.com/LuoMuQAQ/TideLink/releases/download/windows-v0.4.3/TideLink-Setup-0.4.3.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `drcom4scutGUI` 目录安装会自动迁移并清理。
 
-[下载便携版 TideLink-Portable-0.4.3-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.3/TideLink-Portable-0.4.3-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+[下载便携版 TideLink-Portable-0.4.3-win-x64.zip](https://github.com/LuoMuQAQ/TideLink/releases/download/windows-v0.4.3/TideLink-Portable-0.4.3-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
-Windows 可执行文件未签名。可在 [0.4.3 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.3) 下载对应源码和 SHA-256 校验清单。
+Windows 可执行文件未签名。可在 [0.4.3 发布页](https://github.com/LuoMuQAQ/TideLink/releases/tag/windows-v0.4.3) 下载对应源码和 SHA-256 校验清单。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 

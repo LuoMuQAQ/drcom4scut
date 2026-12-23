@@ -1,6 +1,6 @@
 # Code Signing Policy
 
-This document describes the build, governance, privacy, and code signing policy for **TideLink** (repository: [`LuoMuQAQ/drcom4scut`](https://github.com/LuoMuQAQ/drcom4scut)).
+This document describes the build, governance, privacy, and code signing policy for **TideLink** (repository: [`LuoMuQAQ/TideLink`](https://github.com/LuoMuQAQ/TideLink)).
 
 ## 1. Project Overview & Licensing
 
@@ -40,7 +40,7 @@ To aid security review, TideLink documents why Windows privileges are requested:
 
 ## 5. Build, Verification & Signing Process
 
-- **Trusted build system**: All release and signing builds run exclusively on **GitHub-hosted Windows runners** (`windows-2025`) in `LuoMuQAQ/drcom4scut` (see [`.github/workflows/tidelink-windows.yml`](.github/workflows/tidelink-windows.yml)).
+- **Trusted build system**: All release and signing builds run exclusively on **GitHub-hosted Windows runners** (`windows-2025`) in `LuoMuQAQ/TideLink` (see [`.github/workflows/tidelink-windows.yml`](.github/workflows/tidelink-windows.yml)).
 - **Reproducible & audited inputs**: Dependencies are locked via `Cargo.lock` (`cargo --locked`), toolchain versions are pinned, and automated offline tests plus PE/manifest/icon/checksum tamper checks (`drcom4scut-rs/scripts/verify-native-release.py`, `test-verify-native-release.py`, `test-verify-source.py`) run before packaging.
 - **No local signing**: Private signing keys are never exported or stored on developer machines. Signing requests are submitted only from GitHub Actions artifacts via `actions/upload-artifact` and `signpath/github-action-submit-signing-request`, and production release signing requires explicit manual approval in SignPath.
 
@@ -68,7 +68,7 @@ For official releases signed through the SignPath Foundation program:
 
 ### 中文摘要
 
-本策略用于说明 **TideLink**（仓库 `LuoMuQAQ/drcom4scut`）的开源构建、隐私边界、权限用途与代码签名治理规则：
+本策略用于说明 **TideLink**（仓库 `LuoMuQAQ/TideLink`）的开源构建、隐私边界、权限用途与代码签名治理规则：
 - 本项目为纯开源项目（组合发行遵循 **GPL-3.0-or-later**），不含任何闭源组件、商业双许可或广告/遥测行为，亦不打包闭源 Npcap 安装包；
 - 账号密码仅使用 Windows DPAPI（当前用户作用域）本地加密保存，网络通信仅限于用户发起的校园网 802.1X/Dr.COM 认证及缺少驱动时从 `npcap.com` 官方下载并经 SHA-256 与 Authenticode 核验的 Npcap 安装程序；
 - 正式签名产物仅通过 GitHub 托管 Actions 流水线构建并提交 SignPath 云端 HSM 签名，私钥不落本地，且所有仓库与签名审批账号（`@LuoMuQAQ`）均强制启用 MFA。

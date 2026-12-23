@@ -33,5 +33,5 @@ TideLink 是原 Windows GUI 的延续，保留 drcom4scutGUI.exe 入口文件名
 版本与源码
 客户端版本为 @VERSION@。认证和界面在同一进程内运行，收起到托盘后继续保持连接。
 认证核心版本：patched 0.3.2，来源于 SeaLoong/drcom4scut 提交 ef20ae5c71744eb9e096f5e586713490ba01f4ee。
-正式发布的源码、校验清单和版本说明见 https://github.com/LuoMuQAQ/drcom4scut/releases
+正式发布的源码、校验清单和版本说明见 https://github.com/LuoMuQAQ/TideLink/releases
 许可证见 licenses 文件夹，文件校验值见 SHA256SUMS.txt。EXE 未代码签名。

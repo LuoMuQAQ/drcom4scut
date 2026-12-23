@@ -4,7 +4,7 @@
 > **TideLink** (formerly *drcom4scut Windows GUI*) is a free, open-source Windows x64 campus network authentication client (IEEE 802.1X EAPOL + Dr.COM UDP) for South China University of Technology (SCUT), written in Rust / Win32 and independently maintained from [`SeaLoong/drcom4scut`](https://github.com/SeaLoong/drcom4scut).  
 > - **License**: [GPL-3.0-or-later](drcom4scut-rs/LICENSE) (pure open source, no proprietary code, no bundled Npcap binary).  
 > - **Privacy**: No telemetry, analytics, ads, or third-party data transmission; credentials are encrypted locally with Windows DPAPI (`CurrentUser`).  
-> - **Security & Code Signing**: See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [SECURITY.md](SECURITY.md). Official releases are published on [GitHub Releases](https://github.com/LuoMuQAQ/drcom4scut/releases) with `SHA256SUMS` and source archives built via GitHub-hosted Actions.
+> - **Security & Code Signing**: See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [SECURITY.md](SECURITY.md). Official releases are published on [GitHub Releases](https://github.com/LuoMuQAQ/TideLink/releases) with `SHA256SUMS` and source archives built via GitHub-hosted Actions.
 
 ---
 
@@ -16,11 +16,11 @@ Windows 客户端采用 Win32 / GDI / GDI+ 自绘紧凑界面，认证、心跳�
 
 ## 下载和安装
 
-[下载安装版 TideLink-Setup-0.4.3.exe](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.3/TideLink-Setup-0.4.3.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `0.4.1` 及以前位于 `C:\Program Files\drcom4scutGUI` 的客户端会自动迁移数据并清理旧程序。
+[下载安装版 TideLink-Setup-0.4.3.exe](https://github.com/LuoMuQAQ/TideLink/releases/download/windows-v0.4.3/TideLink-Setup-0.4.3.exe)。新装默认安装到 `C:\Program Files\TideLink`，也可自行选择本地目录；旧版 `0.4.1` 及以前位于 `C:\Program Files\drcom4scutGUI` 的客户端会自动迁移数据并清理旧程序。
 
-[下载便携版 TideLink-Portable-0.4.3-win-x64.zip](https://github.com/LuoMuQAQ/drcom4scut/releases/download/windows-v0.4.3/TideLink-Portable-0.4.3-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
+[下载便携版 TideLink-Portable-0.4.3-win-x64.zip](https://github.com/LuoMuQAQ/TideLink/releases/download/windows-v0.4.3/TideLink-Portable-0.4.3-win-x64.zip)。请先退出旧客户端，完整解压后运行 `drcom4scutGUI.exe`。系统需已有兼容的 x64 Npcap / WinPcap 驱动。便携模式数据位于 `%LOCALAPPDATA%/drcom4scutGUI`，不会随解压目录移动。
 
-Windows 可执行文件未签名。可在 [0.4.3 发布页](https://github.com/LuoMuQAQ/drcom4scut/releases/tag/windows-v0.4.3) 下载对应源码和 SHA-256 校验清单。
+Windows 可执行文件未签名。可在 [0.4.3 发布页](https://github.com/LuoMuQAQ/TideLink/releases/tag/windows-v0.4.3) 下载对应源码和 SHA-256 校验清单。
 
 安装器自动检测兼容 x64 Npcap / WinPcap。缺少时从官网下载 Npcap 1.88，核验 SHA-256 与 Authenticode 后启动官方安装窗口。免费 Npcap 需要在官方窗口确认许可和安装，不能全静默安装；本项目不内嵌或再分发 Npcap 安装包。
 
