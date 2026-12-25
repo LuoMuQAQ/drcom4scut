@@ -4159,7 +4159,7 @@ pub(super) mod tests {
             let before = snapshot(&dest, true).unwrap();
             let prev = identity::load_state(&dest.join("install-state.json")).unwrap();
             let mut next = prev.clone();
-            next.version = "0.4.2".into();
+            next.version = crate::install::APP_VERSION.into();
             let mut tx = Transaction::begin_frozen(
                 &dest,
                 false,
@@ -4207,7 +4207,7 @@ pub(super) mod tests {
             let before = snapshot(&dest, true).unwrap();
             let prev = identity::load_state(&dest.join("install-state.json")).unwrap();
             let mut next = prev.clone();
-            next.version = "0.4.2".into();
+            next.version = crate::install::APP_VERSION.into();
             let mut tx = Transaction::begin_frozen(
                 &dest,
                 false,
